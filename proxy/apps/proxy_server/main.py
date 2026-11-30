@@ -885,6 +885,12 @@ class ProxyServer:
                 async def clear_memories(self, *_args, **_kwargs) -> bool:
                     return False
 
+                async def delete_memory(self, *_args, **_kwargs) -> bool:
+                    return False
+
+                async def cleanup_old_memories(self, *_args, **_kwargs) -> int:
+                    return 0
+
                 async def get_memory_stats(self, *_args, **_kwargs) -> dict:
                     return {"total_memories": 0, "backend": "sqlite-test"}
 
