@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # sqlx-sqlite 0.9.0 (uncompiled optional dep of sqlx; workspace uses sqlx-postgres only)
+    # pins libsqlite3-sys <0.38.0, so >=0.39.0 cannot be selected until sqlx updates.
+    "RUSTSEC-2026-0459",
+]

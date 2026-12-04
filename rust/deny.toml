@@ -5,6 +5,10 @@
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+ignore = [
+    # chrono is pulled transitively by sea-orm/sqlx-postgres; all versions carry unmaintained advisory
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 allow = [
