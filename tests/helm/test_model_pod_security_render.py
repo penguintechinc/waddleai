@@ -88,7 +88,10 @@ def test_huggingface_preset_for_llamacpp_ollama_preset_for_ollama():
     } <= set(llama)
     assert "registry.ollama.ai" not in llama
     assert "registry.ollama.ai" in ollama and "huggingface.co" not in ollama
-    assert not any(f.endswith("r2.cloudflarestorage.com") and f.startswith("*") for f in ollama)
+    assert not any(
+        f.startswith("*") and (f == "*r2.cloudflarestorage.com" or f.endswith(".r2.cloudflarestorage.com"))
+        for f in ollama
+    )
 
 
 def test_presets_are_off_when_disabled():
