@@ -9,15 +9,30 @@ import logging
 import random
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import anthropic
 import openai
 import tiktoken
+from anthropic.types import MessageParam, TextBlockParam
+from openai import AsyncStream
+from openai.types.chat import ChatCompletionChunk, ChatCompletionMessageParam
+
+from shared.security.credential_encryption import decrypt_credential
+
+# Optional dependency: google-genai. Pre-declared with a fallback-compatible
+# type so the `except` branch's `None` assignment is a plain variable
+# assignment rather than a reassignment of an imported module (which mypy
+# otherwise rejects as "Incompatible types in assignment").
+#
+# This declaration sits BELOW the last real import on purpose: it is not an
+# import, so ruff treats it as the end of the import section and flags anything
+# imported after it as E402.
+genai: Any | None
 
 try:
     from google import genai  # type: ignore[attr-defined]
@@ -28,8 +43,6 @@ try:
     import boto3
 except ImportError:
     boto3 = None
-
-from shared.security.credential_encryption import decrypt_credential
 
 logger = logging.getLogger(__name__)
 
@@ -283,10 +296,15 @@ class LLMConnector(ABC):
         pass
 
     @abstractmethod
-    async def stream_chat_completion(
+    def stream_chat_completion(
         self, messages: list[dict[str, str]], model: str, **kwargs
     ) -> AsyncIterator[StreamChunk]:
-        """Stream chat completion, yielding chunks with delta text and usage on final chunk."""
+        """Stream chat completion, yielding chunks with delta text and usage on final chunk.
+
+        Declared as a plain (non-async) method because every concrete override is an
+        async-generator function (`async def ... yield ...`): calling it returns the
+        AsyncIterator directly, with no `await` on the call itself.
+        """
         pass
 
     @abstractmethod
@@ -323,20 +341,52 @@ class OpenAIConnector(LLMConnector):
         }
         self.default_encoder = tiktoken.encoding_for_model("gpt-3.5-turbo")
 
+    # OpenAI reasoning families reject `max_tokens` (HTTP 400) and require
+    # `max_completion_tokens` instead. NOTE: for o-series/gpt-5 that limit also
+    # covers hidden reasoning tokens, so a very small caller `max_tokens` can
+    # return empty content with finish_reason="length".
+    _REASONING_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+
+    @classmethod
+    def _adapt_token_limit(cls, model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Return kwargs with ``max_tokens`` renamed for reasoning models.
+
+        Non-reasoning models (e.g. gpt-4o) are returned unchanged; an explicit
+        caller-supplied ``max_completion_tokens`` is never overwritten.
+        """
+        if "max_tokens" not in kwargs or not model.lower().startswith(
+            cls._REASONING_MODEL_PREFIXES
+        ):
+            return kwargs
+        adapted = dict(kwargs)
+        value = adapted.pop("max_tokens")
+        adapted.setdefault("max_completion_tokens", value)
+        return adapted
+
     async def chat_completion(
         self, messages: list[dict[str, str]], model: str, **kwargs
     ) -> tuple[str, dict[str, Any]]:
         """Generate OpenAI chat completion."""
+        kwargs = self._adapt_token_limit(model, kwargs)
         try:
             response = await self.client.chat.completions.create(
-                model=model, messages=messages, **kwargs
+                model=model,
+                messages=cast(list[ChatCompletionMessageParam], messages),
+                **kwargs,
             )
 
-            content = response.choices[0].message.content
-            usage_info = {
-                "input_tokens": response.usage.prompt_tokens,
-                "output_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
+            content = response.choices[0].message.content or ""
+            usage = response.usage
+            if usage is None:
+                raise ProviderServerError(
+                    provider="openai",
+                    model=model,
+                    message="OpenAI response missing usage data",
+                )
+            usage_info: dict[str, Any] = {
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
                 "model": response.model,
                 "finish_reason": response.choices[0].finish_reason,
                 "provider": "openai",
@@ -344,7 +394,7 @@ class OpenAIConnector(LLMConnector):
 
             # OpenAI caches automatically upstream; surface it if reported
             # (spec §6.3) -- additive, absent/malformed details -> 0.
-            details = getattr(response.usage, "prompt_tokens_details", None)
+            details = getattr(usage, "prompt_tokens_details", None)
             cached_tokens = getattr(details, "cached_tokens", 0) if details else 0
             usage_info["cached_tokens"] = cached_tokens if isinstance(cached_tokens, int) else 0
 
@@ -396,15 +446,20 @@ class OpenAIConnector(LLMConnector):
         final usage-bearing chunk. Without it streamed requests would meter zero
         tokens, bypassing quota and billing.
         """
+        kwargs = self._adapt_token_limit(model, kwargs)
         try:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
-            stream = await self.client.chat.completions.create(
+            raw_stream = await self.client.chat.completions.create(
                 model=model,
-                messages=messages,
+                messages=cast(list[ChatCompletionMessageParam], messages),
                 stream=True,
                 stream_options=stream_options,
                 **kwargs,
             )
+            # stream=True (with **kwargs present) defeats the SDK's overload
+            # resolution, widening the return type to a Union; the literal
+            # stream=True above guarantees the AsyncStream branch at runtime.
+            stream = cast(AsyncStream[ChatCompletionChunk], raw_stream)
             usage: dict[str, Any] | None = None
             async for chunk in stream:
                 if chunk.choices and chunk.choices[0].delta.content:
@@ -548,14 +603,23 @@ class XAIConnector(OpenAIConnector):
         """Generate xAI chat completion."""
         try:
             response = await self.client.chat.completions.create(
-                model=model, messages=messages, **kwargs
+                model=model,
+                messages=cast(list[ChatCompletionMessageParam], messages),
+                **kwargs,
             )
 
-            content = response.choices[0].message.content
-            usage_info = {
-                "input_tokens": response.usage.prompt_tokens,
-                "output_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
+            content = response.choices[0].message.content or ""
+            usage = response.usage
+            if usage is None:
+                raise ProviderServerError(
+                    provider="xai",
+                    model=model,
+                    message="xAI response missing usage data",
+                )
+            usage_info: dict[str, Any] = {
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
                 "model": response.model,
                 "finish_reason": response.choices[0].finish_reason,
                 "provider": "xai",
@@ -672,6 +736,15 @@ def _extract_anthropic_text(content: Any) -> str:
     return ""
 
 
+def _empty_failure_reason(stop_reason: str) -> str:
+    """Map an Anthropic stop_reason on an empty-text response to a failure_reason code."""
+    if stop_reason == "max_tokens":
+        return "output_budget_exhausted"
+    if stop_reason == "refusal":
+        return "refusal"
+    return f"empty_response_{stop_reason}"
+
+
 class AnthropicConnector(LLMConnector):
     """Anthropic Claude API connector."""
 
@@ -698,25 +771,65 @@ class AnthropicConnector(LLMConnector):
                 else:
                     user_messages.append(msg)
 
-            # Anthropic API call
-            response = await self.client.messages.create(
+            # Anthropic API call. `system` must be OMITTED when there is no
+            # system prompt: a literal None serializes to `"system": null`
+            # and Anthropic rejects it with HTTP 400 "system: Input should be
+            # a valid array" (the SDK only strips its own Omit sentinels).
+            create_kwargs: dict[str, Any] = {
+                "model": model,
+                "max_tokens": kwargs.get("max_tokens", 1000),
+                "messages": cast(list[MessageParam], user_messages),
+            }
+            if system_message:
+                create_kwargs["system"] = cast("str | Iterable[TextBlockParam]", system_message)
+            response = await self.client.messages.create(**create_kwargs)
+
+            # getattr rather than isinstance(..., TextBlock): duck-types the
+            # same way the rest of this module treats SDK response objects
+            # (e.g. _extract_anthropic_text below), so this still accepts
+            # test doubles that aren't real anthropic.types.TextBlock
+            # instances while satisfying the type checker.
+            # The API returns an ordered list of typed blocks; a thinking or
+            # tool_use block can precede the text, so scan all of them.
+            text_parts = [
+                t for block in response.content if (t := getattr(block, "text", None)) is not None
+            ]
+            content = "".join(text_parts)
+            empty_failure_reason: str | None = None
+            stop_reason = getattr(response, "stop_reason", None)
+            if not content:
+                # regression: refusal/empty-but-valid responses must meter real usage +
+                # return failure_reason, never raise/retry/discard-usage. The rule is
+                # "did we get a valid stop_reason?", not "is there text?": the outcome
+                # is deterministic and already billed upstream, so retrying only
+                # re-spends tokens. Only a response with NO stop_reason is anomalous.
+                block_types = [getattr(b, "type", type(b).__name__) for b in response.content]
+                if not stop_reason:
+                    logger.warning(
+                        "Anthropic response had no text and no stop_reason; block types=%s",
+                        block_types,
+                    )
+                    raise ProviderServerError(
+                        provider="anthropic",
+                        model=model,
+                        message="Anthropic response contained no text content block",
+                    )
+                empty_failure_reason = _empty_failure_reason(stop_reason)
+                logger.warning(
+                    "Anthropic response text-empty: stop_reason=%s; block types=%s",
+                    stop_reason,
+                    block_types,
+                )
+
+            # Real usage from the provider (billing/quota truth). The tiktoken
+            # estimate is only a loud fallback when the API genuinely omits it.
+            response_usage = getattr(response, "usage", None)
+            input_tokens, output_tokens = self._resolve_token_counts(
+                response_usage,
                 model=model,
-                max_tokens=kwargs.get("max_tokens", 1000),
-                system=system_message if system_message else None,
-                messages=user_messages,
+                estimate_input=lambda: self._estimate_input_tokens(system_message, user_messages),
+                estimate_output=lambda: len(self.token_estimator.encode(content)),
             )
-
-            content = response.content[0].text
-
-            # Estimate token usage (fallback for when the API doesn't report
-            # real usage -- see below). Content may be a block array (e.g.
-            # shared.cache.upstream's cache_control injection converts a
-            # string message to [{"type": "text", ...}]), not just a string.
-            input_text = system_message + " ".join(
-                _extract_anthropic_text(msg["content"]) for msg in user_messages
-            )
-            input_tokens = len(self.token_estimator.encode(input_text))
-            output_tokens = len(self.token_estimator.encode(content))
 
             usage_info = {
                 "input_tokens": input_tokens,
@@ -726,11 +839,12 @@ class AnthropicConnector(LLMConnector):
                 "finish_reason": response.stop_reason,
                 "provider": "anthropic",
             }
+            if empty_failure_reason:
+                usage_info["failure_reason"] = empty_failure_reason
 
             # Real prompt-cache usage fields (spec §6.3), when the API reports
             # them -- surfaced additively; existing keys above are unchanged
             # so this is safe for callers that don't know about caching yet.
-            response_usage = getattr(response, "usage", None)
             cache_creation = (
                 getattr(response_usage, "cache_creation_input_tokens", 0) if response_usage else 0
             )
@@ -768,6 +882,12 @@ class AnthropicConnector(LLMConnector):
                     status_code=status_code,
                 ) from e
             else:  # 4xx
+                # Server-side only: upstream reason must not reach the client.
+                logger.warning(
+                    "Anthropic completion 4xx: status=%s detail=%s",
+                    getattr(e, "status_code", None),
+                    str(getattr(e, "body", None) or getattr(e, "message", None))[:500],
+                )
                 raise ProviderClientError(
                     provider="anthropic",
                     model=model,
@@ -781,6 +901,54 @@ class AnthropicConnector(LLMConnector):
                 model=model,
                 message=f"Anthropic completion failed: {str(e)[:100]}",
             ) from e
+
+    def _estimate_input_tokens(self, system_message: str, user_messages: list[Any]) -> int:
+        """Estimate prompt tokens via tiktoken (fallback only; content may be a block array)."""
+        input_text = system_message + " ".join(
+            _extract_anthropic_text(msg["content"]) for msg in user_messages
+        )
+        return len(self.token_estimator.encode(input_text))
+
+    def _resolve_token_counts(
+        self,
+        usage: Any,
+        model: str,
+        estimate_input: Callable[[], int],
+        estimate_output: Callable[[], int],
+    ) -> tuple[int, int]:
+        """Return the provider's real (input, output) token counts.
+
+        Falls back to the tiktoken estimate ONLY when ``usage`` is absent or
+        lacks integer counts, and then fails loud (warning log + a
+        ``waddleai_proxy_usage_estimated_total`` increment) -- a silent
+        estimate would bill/meter guesses invisibly.
+        """
+        real_in = getattr(usage, "input_tokens", None) if usage is not None else None
+        real_out = getattr(usage, "output_tokens", None) if usage is not None else None
+        if (
+            isinstance(real_in, int)
+            and not isinstance(real_in, bool)
+            and isinstance(real_out, int)
+            and not isinstance(real_out, bool)
+        ):
+            return real_in, real_out
+        logger.warning(
+            "Anthropic response for %s lacked usage token counts; billing falls back to "
+            "tiktoken ESTIMATE",
+            model,
+        )
+        self._record_usage_estimated_metric()
+        return estimate_input(), estimate_output()
+
+    @staticmethod
+    def _record_usage_estimated_metric() -> None:
+        """Increment the usage-estimated fault counter; telemetry never fails a request."""
+        try:
+            from shared.utils.metrics import get_proxy_metrics
+
+            get_proxy_metrics().record_usage_estimated("anthropic")
+        except Exception:  # noqa: BLE001 -- telemetry must never fail the request
+            logger.debug("usage_estimated metric emission failed", exc_info=True)
 
     async def count_tokens(self, text: str, model: str) -> int:
         """Estimate tokens for Anthropic models."""
@@ -830,21 +998,56 @@ class AnthropicConnector(LLMConnector):
                 else:
                     user_messages.append(msg)
 
-            # Use streaming context manager
-            with self.client.messages.stream(
-                model=model,
-                max_tokens=kwargs.get("max_tokens", 1000),
-                system=system_message if system_message else None,
-                messages=user_messages,
-            ) as stream:
+            # `async with`, not `with`: anthropic's AsyncMessageStreamManager
+            # implements only __aenter__/__aexit__ (verified against the pinned
+            # anthropic 1.0.0). This was a plain `with` and therefore raised
+            # AttributeError on EVERY Anthropic streaming call -- swallowed by
+            # the `except Exception` below and re-raised as ProviderServerError,
+            # so it read as an upstream outage rather than a client-side defect.
+            streamed_parts: list[str] = []
+            # Omit `system` when empty (system=None -> JSON null -> HTTP 400).
+            stream_kwargs: dict[str, Any] = {
+                "model": model,
+                "max_tokens": kwargs.get("max_tokens", 1000),
+                "messages": cast(list[MessageParam], user_messages),
+            }
+            if system_message:
+                stream_kwargs["system"] = cast("str | Iterable[TextBlockParam]", system_message)
+            async with self.client.messages.stream(**stream_kwargs) as stream:
                 # Iterate through events asynchronously
                 async for event in stream:
                     # Check for content_block_delta events with text deltas
                     if hasattr(event, "type") and event.type == "content_block_delta":
                         if hasattr(event, "delta") and hasattr(event.delta, "text"):
+                            streamed_parts.append(event.delta.text)
                             yield StreamChunk(delta=event.delta.text, done=False)
-            # Anthropic streaming does not include final usage; send done=True signal
-            yield StreamChunk(delta="", usage=None, done=True)
+                # The final message carries the provider's real usage and stop
+                # reason; fetched inside the context so the stream is complete.
+                final_message = await stream.get_final_message()
+            # Same resolver as the non-streaming path: rejects bool/non-int,
+            # and on absence falls back to a tiktoken estimate of the prompt +
+            # streamed text with a loud log + counter (never meters zero).
+            input_tokens, output_tokens = self._resolve_token_counts(
+                getattr(final_message, "usage", None),
+                model=model,
+                estimate_input=lambda: self._estimate_input_tokens(system_message, user_messages),
+                estimate_output=lambda: len(self.token_estimator.encode("".join(streamed_parts))),
+            )
+            final_stop_reason = getattr(final_message, "stop_reason", None)
+            final_usage: dict[str, Any] = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "model": model,
+                "finish_reason": final_stop_reason or "stop",
+                "provider": "anthropic",
+            }
+            if not streamed_parts and final_stop_reason:
+                # regression: refusal/empty-but-valid responses must meter real usage +
+                # return failure_reason, never raise/retry/discard-usage
+                final_usage["failure_reason"] = _empty_failure_reason(final_stop_reason)
+                logger.warning("Anthropic stream text-empty: stop_reason=%s", final_stop_reason)
+            yield StreamChunk(delta="", usage=final_usage, done=True)
 
         except anthropic.APITimeoutError as e:
             raise ProviderTimeoutError(
@@ -869,6 +1072,12 @@ class AnthropicConnector(LLMConnector):
                     status_code=status_code,
                 ) from e
             else:  # 4xx
+                # Server-side only: upstream reason must not reach the client.
+                logger.warning(
+                    "Anthropic stream 4xx: status=%s detail=%s",
+                    getattr(e, "status_code", None),
+                    str(getattr(e, "body", None) or getattr(e, "message", None))[:500],
+                )
                 raise ProviderClientError(
                     provider="anthropic",
                     model=model,
@@ -913,6 +1122,8 @@ class GeminiConnector(LLMConnector):
     def __init__(self, name: str, config: dict[str, Any]):
         """Create the google-genai Client and a tiktoken-based token estimator."""
         super().__init__(name, config)
+        if genai is None:
+            raise RuntimeError("google-genai package not installed; GeminiConnector unavailable")
         self.client = genai.Client(api_key=self.api_key)
         # Gemini doesn't have tokenizers, so we estimate using tiktoken
         self.token_estimator = tiktoken.encoding_for_model("gpt-3.5-turbo")
@@ -949,39 +1160,54 @@ class GeminiConnector(LLMConnector):
                 "max_output_tokens": kwargs.get("max_tokens", 1024),
                 "temperature": kwargs.get("temperature", 0.7),
             }
+            if system_message:
+                # System prompt belongs in GenerateContentConfig, not a kwarg.
+                config_kwargs["system_instruction"] = system_message
             cached_content = kwargs.get("cached_content")
             if cached_content:
                 config_kwargs["cached_content"] = cached_content
+            if genai is None:
+                raise RuntimeError(
+                    "google-genai package not installed; GeminiConnector unavailable"
+                )
             generation_config = genai.types.GenerateContentConfig(**config_kwargs)
 
             # Call Gemini API
             response = await self.client.aio.models.generate_content(
                 model=f"models/{model}",
                 contents=gemini_messages,
-                system_prompt=system_message if system_message else None,
                 config=generation_config,
             )
 
             content = response.text
+            if content is None:
+                raise ProviderServerError(
+                    provider="gemini",
+                    model=model,
+                    message="Gemini response contained no text",
+                )
 
-            # Estimate token usage
+            usage_metadata = getattr(response, "usage_metadata", None)
             input_text = system_message + " ".join([msg["content"] for msg in messages])
-            input_tokens = len(self.token_estimator.encode(input_text))
-            output_tokens = len(self.token_estimator.encode(content))
+            input_tokens, output_tokens = self._resolve_token_counts(
+                usage_metadata,
+                model,
+                lambda: len(self.token_estimator.encode(input_text)),
+                lambda: len(self.token_estimator.encode(content)),
+            )
 
-            usage_info = {
+            usage_info: dict[str, Any] = {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "total_tokens": input_tokens + output_tokens,
                 "model": model,
-                "finish_reason": response.candidates[0].finish_reason.name
+                "finish_reason": getattr(response.candidates[0].finish_reason, "name", "unknown")
                 if response.candidates
                 else "unknown",
                 "provider": "gemini",
             }
 
             # Gemini CachedContent usage (spec §6.3), when reported.
-            usage_metadata = getattr(response, "usage_metadata", None)
             cached_count = (
                 getattr(usage_metadata, "cached_content_token_count", 0) if usage_metadata else 0
             )
@@ -1020,6 +1246,63 @@ class GeminiConnector(LLMConnector):
                     message=f"Gemini completion failed: {str(e)[:100]}",
                 ) from e
 
+    @staticmethod
+    def _int_or_zero(value: Any) -> int:
+        """Return ``value`` if it is a non-bool int, else 0 (absent/None optional counters)."""
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def _resolve_token_counts(
+        self,
+        usage_metadata: Any,
+        model: str,
+        estimate_input: Callable[[], int],
+        estimate_output: Callable[[], int],
+    ) -> tuple[int, int]:
+        """Return Gemini's real billed (input, output) token counts.
+
+        input = prompt + tool-use prompt; output = candidates + thoughts, raised so that
+        input + output is never below the reported ``total_token_count``.
+
+        Falls back to the tiktoken estimate ONLY when ``usage_metadata`` is
+        absent or lacks integer counts, and then fails loud (warning log plus a
+        ``waddleai_proxy_usage_estimated_total`` increment).
+        """
+        real_in = getattr(usage_metadata, "prompt_token_count", None)
+        real_out = getattr(usage_metadata, "candidates_token_count", None)
+        if (
+            isinstance(real_in, int)
+            and not isinstance(real_in, bool)
+            and isinstance(real_out, int)
+            and not isinstance(real_out, bool)
+        ):
+            extra_in = self._int_or_zero(
+                getattr(usage_metadata, "tool_use_prompt_token_count", None)
+            )
+            extra_out = self._int_or_zero(getattr(usage_metadata, "thoughts_token_count", None))
+            billed_in = real_in + extra_in
+            billed_out = real_out + extra_out  # thinking tokens are billed as output
+            total = getattr(usage_metadata, "total_token_count", None)
+            if (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and total > (billed_in + billed_out)
+            ):
+                # Never bill less than Google's reported total: put the gap on output.
+                billed_out += total - (billed_in + billed_out)
+            return billed_in, billed_out
+        logger.warning(
+            "Gemini response for %s lacked usage_metadata token counts; billing falls back "
+            "to tiktoken ESTIMATE",
+            model,
+        )
+        try:
+            from shared.utils.metrics import get_proxy_metrics
+
+            get_proxy_metrics().record_usage_estimated("gemini")
+        except Exception:  # noqa: BLE001 -- telemetry must never fail the request
+            logger.debug("usage_estimated metric emission failed", exc_info=True)
+        return estimate_input(), estimate_output()
+
     async def count_tokens(self, text: str, model: str) -> int:
         """Count tokens for Gemini models using the native API."""
         try:
@@ -1027,6 +1310,8 @@ class GeminiConnector(LLMConnector):
                 model=f"models/{model}",
                 contents=text,
             )
+            if response.total_tokens is None:
+                raise ValueError("Gemini count_tokens response had no total_tokens")
             return int(response.total_tokens)
         except Exception:
             # Fallback to tiktoken estimation if API call fails
@@ -1049,7 +1334,8 @@ class GeminiConnector(LLMConnector):
             async for model in response:
                 # Extract model name, e.g. "gemini-2.0-flash" from
                 # "publishers/google/models/gemini-2.0-flash"
-                model_id = model.name.split("/")[-1] if hasattr(model, "name") else model.id
+                name_val = getattr(model, "name", None)
+                model_id = name_val.split("/")[-1] if name_val else getattr(model, "id", "")
                 # Only include models in our configured model_list
                 if model_id in self.model_list:
                     models.append(
@@ -1121,22 +1407,63 @@ class GeminiConnector(LLMConnector):
                 "max_output_tokens": kwargs.get("max_tokens", 1024),
                 "temperature": kwargs.get("temperature", 0.7),
             }
+            if system_message:
+                # System prompt belongs in GenerateContentConfig, not a kwarg.
+                config_kwargs["system_instruction"] = system_message
             cached_content = kwargs.get("cached_content")
             if cached_content:
                 config_kwargs["cached_content"] = cached_content
+            if genai is None:
+                raise RuntimeError(
+                    "google-genai package not installed; GeminiConnector unavailable"
+                )
             generation_config = genai.types.GenerateContentConfig(**config_kwargs)
 
             # Stream Gemini content
+            last_usage: Any = None
+            streamed_text: list[str] = []
+            finish_reason = "unknown"
             async for chunk in await self.client.aio.models.generate_content_stream(
                 model=f"models/{model}",
                 contents=gemini_messages,
-                system_prompt=system_message if system_message else None,
                 config=generation_config,
             ):
+                chunk_usage = getattr(chunk, "usage_metadata", None)
+                if chunk_usage is not None:
+                    last_usage = chunk_usage  # cumulative; the last chunk is final
+                candidates = getattr(chunk, "candidates", None)
+                if isinstance(candidates, list | tuple) and candidates:
+                    fr = getattr(getattr(candidates[0], "finish_reason", None), "name", None)
+                    if fr:
+                        finish_reason = fr
                 if chunk.text:
+                    streamed_text.append(chunk.text)
                     yield StreamChunk(delta=chunk.text, done=False)
-            # Gemini streaming does not include final usage; send done=True signal
-            yield StreamChunk(delta="", usage=None, done=True)
+
+            input_text = system_message + " ".join(m["content"] for m in messages)
+            full_text = "".join(streamed_text)
+            input_tokens, output_tokens = self._resolve_token_counts(
+                last_usage,
+                model,
+                lambda: len(self.token_estimator.encode(input_text)),
+                lambda: len(self.token_estimator.encode(full_text)),
+            )
+            cached_count = getattr(last_usage, "cached_content_token_count", 0)
+            yield StreamChunk(
+                delta="",
+                usage={
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                    "model": model,
+                    "finish_reason": finish_reason,
+                    "provider": "gemini",
+                    "cached_content_token_count": cached_count
+                    if isinstance(cached_count, int)
+                    else 0,
+                },
+                done=True,
+            )
 
         except Exception as e:
             logger.error(f"Gemini stream failed: {e}")
@@ -1195,19 +1522,52 @@ class OllamaConnector(LLMConnector):
     """Ollama local LLM connector."""
 
     def __init__(self, name: str, config: dict[str, Any]):
-        """Open the aiohttp session used for every Ollama request and a tiktoken estimator."""
+        """Bind config and a tiktoken estimator; the HTTP session is opened lazily."""
         super().__init__(name, config)
-        self.session = aiohttp.ClientSession()
+        # Deliberately NOT `aiohttp.ClientSession()` here. Constructing one
+        # requires a running event loop, so an eager session made this class
+        # impossible to instantiate from sync code -- `RuntimeError: no running
+        # event loop` -- and, worse, bound the session to whichever loop
+        # happened to be running at construction, so reuse across loops failed
+        # later and further from the cause. Opened on first use instead, inside
+        # the loop that will actually drive the request.
+        self._session: aiohttp.ClientSession | None = None
 
         # Use OpenAI tokenizer for estimation
         self.token_estimator = tiktoken.encoding_for_model("gpt-3.5-turbo")
+
+    @property
+    def session(self) -> aiohttp.ClientSession:
+        """The HTTP session, opened on first use inside the running event loop.
+
+        Re-opens if a previous session was closed, so a connector stays usable
+        after an explicit close() rather than failing on a stale handle.
+
+        The closed check is `is True` rather than truthiness on purpose: an
+        injected test double's `.closed` is itself a Mock, which is truthy, so a
+        truthiness check would silently discard the injected session and open a
+        real one — turning a unit test into an outbound HTTP call.
+        """
+        if self._session is None or getattr(self._session, "closed", False) is True:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    @session.setter
+    def session(self, value: aiohttp.ClientSession | None) -> None:
+        """Allow a caller (in practice, a test) to inject or clear the session."""
+        self._session = value
+
+    @session.deleter
+    def session(self) -> None:
+        """Drop the session handle without closing it; `patch.object` needs this."""
+        self._session = None
 
     async def chat_completion(
         self, messages: list[dict[str, str]], model: str, **kwargs
     ) -> tuple[str, dict[str, Any]]:
         """Generate Ollama chat completion."""
         try:
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "stream": False,
@@ -1216,6 +1576,15 @@ class OllamaConnector(LLMConnector):
                     "num_predict": kwargs.get("max_tokens", -1),
                 },
             }
+            # Gemma 4 reasons by default, and its thinking tokens are billed
+            # against num_predict while appearing in NEITHER `response` nor
+            # `thinking` -- so a caller with a modest token budget gets an empty
+            # string back and no error. Callers that want structured output
+            # rather than reasoning pass think=False. Only sent when explicitly
+            # set, so models without a thinking mode are unaffected.
+            think = kwargs.get("think")
+            if think is not None:
+                payload["think"] = think
 
             async with self.session.post(
                 f"{self.endpoint_url}/api/chat",
@@ -1441,9 +1810,16 @@ class OllamaConnector(LLMConnector):
             }
 
     async def close(self):
-        """Close the HTTP session."""
-        if self.session:
-            await self.session.close()
+        """Close the HTTP session if one was ever opened.
+
+        Reads `_session` directly rather than the property: touching `session`
+        here would open a brand-new session purely in order to close it. The
+        closed check is `is not True` for the same reason the property uses
+        `is True` — an injected double's `.closed` is a truthy Mock, and plain
+        truthiness would skip closing it.
+        """
+        if self._session is not None and getattr(self._session, "closed", False) is not True:
+            await self._session.close()
 
 
 class LlamaCppConnector(LLMConnector):
@@ -1463,7 +1839,15 @@ class LlamaCppConnector(LLMConnector):
             self._headers["Authorization"] = f"Bearer {config['api_key']}"
 
     def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
+        """The HTTP session, opened on first use.
+
+        The closed check is `is True` rather than truthiness on purpose: an
+        injected test double's `.closed` is itself a Mock, which is truthy,
+        so a truthiness check would silently discard the injected session
+        and open a real one -- turning a unit test into an outbound HTTP
+        call. See OllamaConnector.session for the identical hazard.
+        """
+        if self._session is None or getattr(self._session, "closed", False) is True:
             self._session = aiohttp.ClientSession(headers=self._headers)
         return self._session
 
@@ -1668,8 +2052,13 @@ class LlamaCppConnector(LLMConnector):
             }
 
     async def close(self):
-        """Close the underlying aiohttp session, if one was opened."""
-        if self._session and not self._session.closed:
+        """Close the underlying aiohttp session, if one was opened.
+
+        The closed check is `is not True` for the same reason `_get_session`
+        uses `is True` -- an injected double's `.closed` is a truthy Mock,
+        and plain truthiness would skip closing it.
+        """
+        if self._session is not None and getattr(self._session, "closed", False) is not True:
             await self._session.close()
 
 
@@ -2020,6 +2409,7 @@ class LLMConnectionManager:
                     "tls_config": link.tls_config or {},
                 }
 
+                connector: LLMConnector
                 if link.provider == "openai":
                     connector = OpenAIConnector(link.name, config)
                 elif link.provider == "xai":
@@ -2044,7 +2434,7 @@ class LLMConnectionManager:
             except Exception as e:
                 logger.error(f"Failed to load connector {link.name}: {e}")
 
-    def _select_credential(self, link: object) -> str:
+    def _select_credential(self, link: Any) -> str:
         """Select an API key for link using the credential pool.
 
         Queries provider_credentials for enabled credentials belonging to the

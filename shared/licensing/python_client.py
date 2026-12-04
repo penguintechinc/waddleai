@@ -2,6 +2,17 @@
 
 This module provides a Python client for integrating with the PenguinTech License Server
 to validate licenses and check feature entitlements.
+
+``check_feature`` implements stale-while-error: once the normal 5-minute
+cache TTL expires, a license-server outage serves the last-known entitlement
+(regardless of that TTL) rather than hard-denying, up to
+``LICENSE_MAX_STALE_SECONDS`` old (default 7 days) -- a license-server
+outage must never lock out an already-entitled, paying tenant. Only a
+feature that was never successfully fetched, or whose cached entry has aged
+past the max-stale window, hard-denies. Kill switch:
+``waddleai.disable-license-stale-cache`` (unseen/OFF, the default, keeps
+this mechanism ON; ON reverts to the pre-fix behaviour of hard-denying on
+any request exception).
 """
 
 import logging
@@ -12,7 +23,53 @@ from typing import Any, Optional
 
 import requests
 
+from shared.utils.feature_flags import is_feature_enabled
+
 logger = logging.getLogger(__name__)
+
+_DISABLE_STALE_CACHE_FLAG = "waddleai.disable-license-stale-cache"
+
+_DEFAULT_MAX_STALE_SECONDS = 7 * 24 * 60 * 60  # 7 days
+
+_license_checks_counter: Any = None
+
+
+def _max_stale_seconds() -> float:
+    """``LICENSE_MAX_STALE_SECONDS`` env override, default 7 days."""
+    raw = os.getenv("LICENSE_MAX_STALE_SECONDS")
+    if raw is None:
+        return float(_DEFAULT_MAX_STALE_SECONDS)
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid LICENSE_MAX_STALE_SECONDS=%r, using default=%s",
+            raw,
+            _DEFAULT_MAX_STALE_SECONDS,
+        )
+        return float(_DEFAULT_MAX_STALE_SECONDS)
+
+
+def _record_license_check(result: str) -> None:
+    """Increment ``license_checks_total{result=...}``. Never raises."""
+    global _license_checks_counter
+    try:
+        if _license_checks_counter is None:
+            from shared.observability.metrics import get_meter
+
+            _license_checks_counter = get_meter().create_counter(
+                "license_checks_total",
+                unit="1",
+                description=(
+                    "License feature-entitlement checks by result: live (fresh "
+                    "fetch), stale (served past normal TTL during an outage), "
+                    "denied (hard denial), bypass (domain-based, recorded by "
+                    "the caller's penguin_licensing/domain_bypass integration)"
+                ),
+            )
+        _license_checks_counter.add(1, {"result": result})
+    except Exception as exc:  # noqa: BLE001 -- telemetry must never break licensing
+        logger.debug("license check telemetry emission failed: %s", exc)
 
 
 class FeatureNotAvailableError(Exception):
@@ -52,7 +109,9 @@ class PenguinTechLicenseClient:
         self.license_key = license_key
         self.product = product
         self.base_url = base_url or "https://license.penguintech.io"
-        self.server_id = None
+        # Populated by validate(); keepalive() needs it. Annotated so assigning
+        # the real id later is not an assignment of str to an inferred None.
+        self.server_id: str | None = None
         self.timeout = timeout
 
         self.session = requests.Session()
@@ -62,11 +121,18 @@ class PenguinTechLicenseClient:
                 "Content-Type": "application/json",
             }
         )
-        self.session.timeout = timeout
+        # No `self.session.timeout = timeout` here: requests.Session accepts the
+        # attribute but Session.request() never reads it (verified against
+        # requests 2.34.2), so it silently bought nothing and every call to the
+        # license server was unbounded -- a hung license.penguintech.io could
+        # block the caller indefinitely. The timeout is passed per-request
+        # below, which is the only form requests honours.
 
-        # Feature cache
-        self._feature_cache = {}
-        self._cache_timestamp = None
+        # Feature cache. Explicitly annotated: the empty-dict/None initialisers
+        # otherwise infer as dict[Any, Any] and None, so every later
+        # `self._cache_timestamp = time.time()` reads as assigning float to None.
+        self._feature_cache: dict[str, bool] = {}
+        self._cache_timestamp: float | None = None
         self._cache_ttl = 300  # 5 minutes
 
     @classmethod
@@ -105,7 +171,9 @@ class PenguinTechLicenseClient:
         """
         try:
             response = self.session.post(
-                f"{self.base_url}/api/v2/validate", json={"product": self.product}
+                f"{self.base_url}/api/v2/validate",
+                json={"product": self.product},
+                timeout=self.timeout,
             )
             response.raise_for_status()
 
@@ -129,6 +197,11 @@ class PenguinTechLicenseClient:
     def check_feature(self, feature: str, use_cache: bool = True) -> bool:
         """Check if a specific feature is enabled.
 
+        On a license-server outage (``requests.RequestException``), degrades
+        to the last-known entitlement for ``feature`` -- see the module
+        docstring for the stale-while-error contract and the
+        ``waddleai.disable-license-stale-cache`` kill switch.
+
         Args:
             feature: Feature name to check
             use_cache: Whether to use cached results
@@ -141,12 +214,14 @@ class PenguinTechLicenseClient:
         if use_cache and self._is_cache_valid():
             cached_result = self._feature_cache.get(feature)
             if cached_result is not None:
+                _record_license_check("live")
                 return cached_result
 
         try:
             response = self.session.post(
                 f"{self.base_url}/api/v2/features",
                 json={"product": self.product, "feature": feature},
+                timeout=self.timeout,
             )
             response.raise_for_status()
 
@@ -158,13 +233,60 @@ class PenguinTechLicenseClient:
                 # Cache the result
                 self._feature_cache[feature] = entitled
                 self._cache_timestamp = time.time()
+                _record_license_check("live")
                 return entitled
 
+            _record_license_check("live")
             return False
 
         except requests.RequestException as e:
-            logger.error(f"Feature check failed for {feature}: {e}")
+            if is_feature_enabled(_DISABLE_STALE_CACHE_FLAG, default=False):
+                # Kill switch ON: pre-fix behaviour, hard-deny, no stale serving.
+                logger.error(f"Feature check failed for {feature}: {e}")
+                _record_license_check("denied")
+                return False
+            return self._serve_stale_or_deny(feature, e)
+
+    def _serve_stale_or_deny(self, feature: str, error: Exception) -> bool:
+        """Stale-while-error fallback for :meth:`check_feature`.
+
+        Serves the last-known entitlement for ``feature`` -- regardless of
+        the normal 5-minute cache TTL -- as long as it is younger than
+        ``LICENSE_MAX_STALE_SECONDS``. Hard-denies only when ``feature`` was
+        never successfully fetched, or its cached entry has aged past that
+        window; a license-server outage must never lock out an
+        already-entitled, paying tenant.
+        """
+        cached_result = self._feature_cache.get(feature)
+        if cached_result is not None and self._cache_timestamp is not None:
+            age = time.time() - self._cache_timestamp
+            max_stale = _max_stale_seconds()
+            if age < max_stale:
+                logger.warning(
+                    "License server unreachable checking feature %s (%s); serving "
+                    "stale cached entitlement=%s (age=%.0fs, max_stale=%.0fs)",
+                    feature,
+                    error,
+                    cached_result,
+                    age,
+                    max_stale,
+                )
+                _record_license_check("stale")
+                return cached_result
+            logger.error(
+                "License server unreachable checking feature %s (%s); cached "
+                "entitlement is %.0fs old, past LICENSE_MAX_STALE_SECONDS=%.0fs -- denying",
+                feature,
+                error,
+                age,
+                max_stale,
+            )
+            _record_license_check("denied")
             return False
+
+        logger.error(f"Feature check failed for {feature} and no prior successful fetch: {error}")
+        _record_license_check("denied")
+        return False
 
     def keepalive(self, usage_data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send keepalive with optional usage statistics.
@@ -191,7 +313,9 @@ class PenguinTechLicenseClient:
             payload.update(usage_data)
 
         try:
-            response = self.session.post(f"{self.base_url}/api/v2/keepalive", json=payload)
+            response = self.session.post(
+                f"{self.base_url}/api/v2/keepalive", json=payload, timeout=self.timeout
+            )
             response.raise_for_status()
 
             return response.json()
@@ -295,7 +419,9 @@ def requires_feature(feature_name: str, client: PenguinTechLicenseClient | None 
     return decorator
 
 
-def initialize_licensing(license_key: str = None, product: str = None) -> dict[str, Any]:
+def initialize_licensing(
+    license_key: str | None = None, product: str | None = None
+) -> dict[str, Any]:
     """Initialize licensing system and validate license.
 
     Args:
@@ -312,13 +438,13 @@ def initialize_licensing(license_key: str = None, product: str = None) -> dict[s
     global _global_client
 
     # Use provided values or environment variables
-    license_key = license_key or os.getenv("LICENSE_KEY")
-    product = product or os.getenv("PRODUCT_NAME")
+    resolved_key = license_key or os.getenv("LICENSE_KEY")
+    resolved_product = product or os.getenv("PRODUCT_NAME")
 
-    if not license_key or not product:
+    if not resolved_key or not resolved_product:
         raise LicenseValidationError("LICENSE_KEY and PRODUCT_NAME are required")
 
-    _global_client = PenguinTechLicenseClient(license_key, product)
+    _global_client = PenguinTechLicenseClient(resolved_key, resolved_product)
     validation = _global_client.validate()
 
     logger.info(f"License valid for {validation['customer']} ({validation['tier']} tier)")
@@ -340,7 +466,7 @@ def check_feature(feature: str) -> bool:
     return client.check_feature(feature)
 
 
-def send_keepalive(usage_data: dict[str, Any] = None) -> bool:
+def send_keepalive(usage_data: dict[str, Any] | None = None) -> bool:
     """Send keepalive using the global client."""
     client = get_client()
     if not client:

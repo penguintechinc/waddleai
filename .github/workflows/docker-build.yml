@@ -62,6 +62,14 @@ on:
 permissions:
   contents: read
 
+# Serialize runs per event+ref. cancel-in-progress is PR-only: superseded PR
+# builds are safe to kill, but push/tag/release runs publish images and must
+# NEVER be cancelled (a tag's prereleased -> released events share a ref; a
+# cancel would kill a pending prod publish).
+concurrency:
+  group: docker-build-${{ github.event_name }}-${{ github.event.action }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME_PROXY: ${{ github.repository }}/proxy
@@ -225,12 +233,12 @@ jobs:
         fi
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: ${{ matrix.python-version }}
 
     - name: Cache pip dependencies
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
@@ -259,9 +267,16 @@ jobs:
         # no longer defaults to html (moved to `make test-unit` for local
         # dev only) so generating both never holds a second copy of the
         # coverage data in memory while torch/transformers are resident.
-        python -m pytest tests/unit/ -q --cov-report=xml
+        scripts/check_collected_floor.sh python3 tests/unit/ -q --cov-report=xml
       env:
         PYTHONPATH: ${{ github.workspace }}
+
+    - name: Run real-Valkey quota tests
+      run: |
+        python -m pytest tests/integration/quota -v --no-cov
+      env:
+        PYTHONPATH: ${{ github.workspace }}
+        REQUIRE_VALKEY_TESTS: "1"
 
     - name: Run security check (bandit)
       run: |
@@ -270,6 +285,16 @@ jobs:
         # a high-severity finding fails CI instead of being swallowed.
         bandit -r proxy services/management shared -ll -f json -o bandit-results.json || true
         bandit -r proxy services/management shared -lll
+
+    # G9/R1: scripts/check-licenses.sh (the `make test-security` OSI-license
+    # gate) previously ran locally only -- no workflow ever invoked it, so a
+    # forbidden-license dependency (AGPL/SSPL/BUSL/etc.) could merge
+    # unnoticed. Runs against the exact environment "Install dependencies"
+    # above just built, and has its own `set -euo pipefail` (no `|| true`
+    # here) so a violation fails this job -- which build-platform/release
+    # both gate on via `needs: [..., test, ...]`.
+    - name: Run OSI license gate (pip-licenses)
+      run: bash scripts/check-licenses.sh
 
     # OIDC (use_oidc) was tried first but Codecov rejected every upload with
     # "Repository not found" -- OIDC auth only verifies identity for a repo
@@ -292,6 +317,128 @@ jobs:
         files: ./coverage.xml
         flags: unittests
         name: codecov-umbrella
+
+  # The `test` job above only ever ran bandit -- `make test-security`'s
+  # gitleaks/pip-audit/npm-audit scanners (and the pip-licenses gate, already
+  # covered by the `test` job's own step) were CI-invisible: a repo-wide
+  # secrets scan, a Python dependency CVE audit, and a Node dependency CVE
+  # audit all existed as working local tooling that no workflow ever called
+  # (critical-rules.md Verification Integrity -- a gate nothing invokes is
+  # not a gate). This job runs the missing three via
+  # scripts/dependency-security-scan.sh -- the exact script `make
+  # test-security` also calls, so there is one implementation, not two
+  # (deliberately does NOT duplicate bandit, which the `test` job already
+  # gates).
+  #
+  # NOTE: as of this job's introduction, pip-audit and npm audit both report
+  # real findings on this branch (Python CVEs + 33 npm advisories incl. 1
+  # critical/11 high) -- this job is EXPECTED to be red until
+  # fix/dependency-cves lands; see that PR for the fix. Merge order: CVE fix
+  # first, then this PR, so the newly-wired gate goes green on first run
+  # instead of landing already broken.
+  dependency-security:
+    name: Dependency & secrets security scan
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      with:
+        python-version: '3.13'
+
+    - name: Install pip-audit
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        pip install 'pip-audit==2.10.1'
+
+    # Pinned to the exact version .pre-commit-config.yaml's gitleaks hook
+    # uses (rev v8.21.2) -- a version mismatch between the pre-commit hook
+    # and this CI gate would mean they can disagree on what counts as a
+    # leak. Binary fetched from the official GitHub release and verified
+    # against the published checksums file (supply-chain: official source +
+    # checksum verification, general.md Supply Chain Security), not a
+    # third-party Action.
+    - name: Install gitleaks (pinned v8.21.2)
+      run: |
+        set -euo pipefail
+        curl -sSL -o gitleaks.tar.gz \
+          https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+        echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  gitleaks.tar.gz" | sha256sum -c -
+        tar -xzf gitleaks.tar.gz gitleaks
+        sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+        rm -f gitleaks.tar.gz gitleaks
+
+    # No venv here -- scripts/dependency-security-scan.sh falls back to
+    # whatever `pip-audit` is on PATH when $VENV/bin/pip-audit doesn't exist,
+    # so this job doesn't need to install the full requirements sets just to
+    # run one tool. Real gate: no `|| true`, `set -euo pipefail` inside the
+    # script, non-zero exit fails this job, which build-platform/release both
+    # gate on via `needs:` below.
+    - name: Run dependency & secrets security scan (pip-audit, npm audit, gitleaks)
+      run: bash scripts/dependency-security-scan.sh
+
+  # Python lint and typing ran only in the local pre-commit hook and `make
+  # lint`, never in CI. mypy-baseline.txt drifted to 212 unrecorded errors
+  # behind that gap before anyone looked -- the same failure mode that rotted
+  # the webui suites below. This job closes it: ruff and the mypy ratchet now
+  # block the PR, so the baseline can only shrink.
+  lint:
+    name: Python lint and typing
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      with:
+        python-version: '3.13'
+
+    - name: Cache pip dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-lint-${{ hashFiles('**/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-lint-
+          ${{ runner.os }}-pip-
+
+    - name: Install dependencies
+      run: |
+        # The full runtime requirements, not just the linters: mypy resolves
+        # real imports, so a thin install would silently degrade every
+        # third-party type to Any and the gate would pass on nothing.
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install -r services/management/requirements.txt
+        pip install pytest pytest-asyncio
+        # Pinned to the same ruff the pre-commit hook uses
+        # (.pre-commit-config.yaml rev v0.16.2) -- a skew between the two
+        # means the hook and CI enforce different rule sets and neither can
+        # be satisfied at once. mypy comes pinned from requirements.txt.
+        pip install 'ruff==0.16.2'
+
+    - name: ruff check
+      run: ruff check proxy services shared scripts tests
+
+    - name: ruff format
+      run: ruff format --check proxy services shared scripts tests
+
+    - name: mypy ratchet gate
+      # Fails on any type error not already recorded in mypy-baseline.txt.
+      # The script asserts a non-zero checked-file count itself, so a broken
+      # module path fails loudly instead of reporting a clean run.
+      run: PY=python3 bash scripts/mypy-gate.sh
+      env:
+        PYTHONPATH: ${{ github.workspace }}
 
   # services/webui was only ever docker-built, so its JS lint and test suites
   # never ran anywhere. They rotted unnoticed to 19 lint errors and 17 failing
@@ -356,7 +503,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Python 3.13
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: '3.13'
 
@@ -412,12 +559,12 @@ jobs:
         persist-credentials: false
 
     - name: Set up Python 3.13
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: '3.13'
 
     - name: Cache pip dependencies
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
@@ -459,12 +606,12 @@ jobs:
         persist-credentials: false
 
     - name: Set up Python 3.13
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: '3.13'
 
     - name: Cache pip dependencies
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
@@ -504,12 +651,12 @@ jobs:
         persist-credentials: false
 
     - name: Set up Python 3.13
-      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: '3.13'
 
     - name: Cache pip dependencies
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
@@ -533,8 +680,119 @@ jobs:
       env:
         PYTHONPATH: ${{ github.workspace }}
 
+  # services/penguincode/tests/ had never been executed by CI. Root pytest.ini
+  # sets `testpaths = tests`, which only reaches the top-level suite, and no job
+  # pointed at the subtree -- so several hundred test functions, including the
+  # 2026-09-14 security audit regression set (grep shell injection, path
+  # containment, the destructive-command guard, refresh-token reuse), were
+  # documentation rather than a gate: reintroducing any of those bugs produced a
+  # green build.
+  #
+  # The subtree cannot be folded into the root `test` job. It carries its own
+  # pytest config (services/penguincode/pyproject.toml: asyncio_mode = auto,
+  # testpaths = ["tests"]) and its own dependency set that the root lockfile does
+  # not cover -- aiosqlite, ddgs, aiofiles, quart, hypercorn, chromadb and
+  # flask-security-too are all absent from requirements.txt, and
+  # services/penguincode/requirements.txt is a stale partial lock of three
+  # packages that nothing consumes. So this installs the package from its own
+  # pyproject, exactly as services/penguincode/Dockerfile.server does, which
+  # keeps the tested dependency set and the shipped one in step.
+  test-penguincode:
+    runs-on: ubuntu-latest
+    # T16: a real pgvector-enabled Postgres for the live vector/graph/knowledge-
+    # platform tests (tests/test_stores_*.py, tests/test_twire_live_integration.py,
+    # tests/integration/**) -- all gated on `TEST_DATABASE_URL` and previously
+    # CI-skipped for lack of one (see each file's own `requires_postgres` mark).
+    # `tests/integration/`'s own `pgvector_dsn` fixture prefers this exact env
+    # var over spinning up its own local-dev container, so the two never race.
+    services:
+      pgvector:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: penguincode-ci  # nosec B105 -- ephemeral CI service-container password, never real
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:penguincode-ci@localhost:5432/postgres
+      # CI runners have no Ollama/embedding model, so `make smoke-test`'s
+      # real-embedding docs-RAG gate cannot run here; this opt-out prints a
+      # loud SKIP banner instead of failing (exit 3). Developers and the
+      # beta/GPU environments run it for real by setting
+      # WADDLEAI_OLLAMA_EMBEDDING_URL (never set this flag there).
+      SMOKE_ALLOW_NO_OLLAMA: "1"
+    defaults:
+      run:
+        working-directory: services/penguincode
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      with:
+        python-version: '3.13'
+
+    - name: Cache pip dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-penguincode-${{ hashFiles('services/penguincode/pyproject.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-penguincode-
+          ${{ runner.os }}-pip-
+        lookup-only: true
+
+    - name: Install penguincode and its test dependencies
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        pip install -e '.[dev]'
+
+    # Ratchet gate (scripts/lint_gate.py via `make lint`, job default
+    # working-directory is services/penguincode): fails on any `ruff
+    # check`/`ruff format --check`/`mypy --strict` finding not already in
+    # the committed `.ruff-baseline.txt`/`.mypy-baseline.txt`. Replaces the
+    # old flake8/black/isort/mypy stack that was entirely `|| true`-masked
+    # and therefore never gated anything (critical-rules.md Verification
+    # Integrity) -- see docs/penguincode/CONTRIBUTING.md's "Lint Gate"
+    # section.
+    - name: Lint (ratchet gate)
+      run: make lint
+
+    # A suite that collects nothing exits 5 and would otherwise read as "no
+    # failures". Assert a real denominator before trusting the run.
+    - name: Verify the suite collects tests
+      run: |
+        set -euo pipefail
+        python -m pytest tests/ --collect-only -q > /tmp/penguincode-collect.txt
+        collected=$(grep -cE '^tests/.*::' /tmp/penguincode-collect.txt)
+        echo "Collected ${collected} test functions from services/penguincode/tests/"
+        # Floor, not an exact count: adding tests must never fail this step, but
+        # a collection that silently drops most of the suite must.
+        if [ "${collected}" -lt 400 ]; then
+          echo "::error::Expected at least 400 collected tests, got ${collected} - the subtree suite is not being collected"
+          exit 1
+        fi
+
+    - name: Run penguincode tests (coverage-gated)
+      # Two-tier gate (scripts/coverage_gate.py): 90% line+branch on the
+      # knowledge-platform modules, plus a whole-package ratchet floor
+      # (.coverage-floor) that can only move up. Replaces the old --no-cov,
+      # which meant this subtree had no coverage gate anywhere (the root
+      # .coveragerc measures shared/, proxy/ and services/management/, none
+      # of which this suite exercises).
+      run: make test-coverage
+
   build-platform:
-    needs: [determine-tier, test, test-webui, openapi-lint, test-contract, test-integration, test-e2e]
+    needs: [determine-tier, test, dependency-security, lint, test-webui, openapi-lint, test-contract, test-integration, test-e2e, test-penguincode]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -542,7 +800,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux/amd64, linux/arm64]
+        platform: [linux/amd64]
+        # amd64-only for now: the arm64 build lives in build-platform-arm64
+        # (gated by repo variable ENABLE_ARM64_BUILDS).
         # webui MUST stay in this base list, not live only in `include` below.
         # `include` entries whose keys don't already appear in the matrix
         # (webui previously had no `platform:` key) create one standalone
@@ -573,7 +833,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a  # v4
+      uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8  # v4.2.0
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4.2.0
@@ -602,17 +862,35 @@ jobs:
           type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-alpha,enable=${{ needs.determine-tier.outputs.tier == 'alpha' && needs.determine-tier.outputs.version_changed == 'true' }}
           type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-beta,enable=${{ needs.determine-tier.outputs.tier == 'beta' && needs.determine-tier.outputs.version_changed == 'true' }}
           type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-gamma,enable=${{ needs.determine-tier.outputs.tier == 'gamma' }}
-          type=raw,value=${{ needs.determine-tier.outputs.tag_prefix }}-${{ needs.determine-tier.outputs.epoch64 }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier != 'prod' }}
-          type=raw,value=${{ needs.determine-tier.outputs.release_tag }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier == 'prod' }}
-          type=sha,prefix=ci-${{ steps.arch.outputs.suffix }}-,format=long,enable=${{ github.event_name != 'pull_request' }}
+          type=raw,value=${{ needs.determine-tier.outputs.tag_prefix }}-${{ needs.determine-tier.outputs.epoch64 }}-${{ github.run_id }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier != 'prod' }}
+          type=raw,value=${{ needs.determine-tier.outputs.release_tag }}-${{ github.run_id }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier == 'prod' }}
+          type=raw,value=ci-${{ steps.arch.outputs.suffix }}-${{ github.sha }}-${{ github.run_id }},enable=${{ github.event_name != 'pull_request' }}
 
+    # provenance/sbom explicitly disabled -- root cause of the release-branch
+    # "manifest unknown" (integration-test pull) / "content ... not found"
+    # (merge-manifests imagetools create) failures: build-push-action v7's
+    # default provenance=true makes buildx attach a second "unknown/unknown"
+    # attestation manifest to the pushed index (docker/build-push-action#851,
+    # #764, #900; docker/buildx community discussion #45969). imagetools
+    # create then tries to copy that attestation manifest's blobs too, and a
+    # plain `docker pull`/`compose pull` of the tag can likewise resolve to
+    # the broken index -- both match exactly what CI showed: build-platform
+    # (proxy) reports success, but the very next pull/merge 404s on a blob,
+    # a different digest missing each retry (not simple read-after-write
+    # lag, which converges on the *same* digest). The proxy image is the
+    # one that surfaces it (multi-GB torch+spaCy layers stress the extra
+    # attestation write most), but the bug applies to every service pushed
+    # through this step, so it's disabled here for all of them.
     - name: Build and push Docker image for ${{ matrix.platform }}
-      uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f  # v7
+      id: build
+      uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
       with:
         context: ${{ matrix.context || '.' }}
         file: ${{ matrix.dockerfile || format('./{0}/Dockerfile', matrix.service) }}
         platforms: ${{ matrix.platform }}
         push: ${{ github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true' }}
+        provenance: false
+        sbom: false
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=${{ matrix.service }}-${{ steps.arch.outputs.suffix }}
@@ -621,15 +899,163 @@ jobs:
           BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
           VCS_REF=${{ github.sha }}
 
+    # G9/R1: SBOM generation re-enabled, but deliberately NOT via
+    # build-push-action's own `sbom: true` -- that's the exact
+    # attestation-manifest mechanism disabled above for the documented
+    # buildx bug. Syft scans the just-pushed image directly by digest
+    # (registry pull, reusing the docker/login-action session above),
+    # producing a standalone SPDX file with no OCI index/attestation
+    # involvement -- same coverage, none of the "manifest unknown" blast
+    # radius.
+    - name: Generate SBOM for ${{ matrix.service }} (${{ matrix.platform }})
+      if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+      uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26  # v0.24.2
+      with:
+        image: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}@${{ steps.build.outputs.digest }}
+        format: spdx-json
+        artifact-name: sbom-${{ matrix.service }}-${{ steps.arch.outputs.suffix }}.spdx.json
+        output-file: sbom-${{ matrix.service }}-${{ steps.arch.outputs.suffix }}.spdx.json
+        upload-release-assets: false
+
+  # arm64 builds disabled (amd64-first). Re-enable by setting repo variable ENABLE_ARM64_BUILDS=true.
+  # Mirror of build-platform for linux/arm64 only; pushes the same per-arch
+  # `-arm64` tags merge-manifests folds into the multi-arch index when enabled.
+  build-platform-arm64:
+    needs: [determine-tier, test, dependency-security, lint, test-webui, openapi-lint, test-contract, test-integration, test-e2e, test-penguincode]
+    if: ${{ vars.ENABLE_ARM64_BUILDS == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/arm64]
+        # webui MUST stay in this base list, not live only in `include` below.
+        # `include` entries whose keys don't already appear in the matrix
+        # (webui previously had no `platform:` key) create one standalone
+        # combination instead of merging into the platform x service cross
+        # product -- so webui built once, with `matrix.platform` unset, and
+        # never produced the `-amd64`/`-arm64` tags merge-manifests (and
+        # security-scan) already expect for it. Putting webui here first
+        # expands it across both platforms; the `include` entry below then
+        # merges context/dockerfile onto each of those two combinations,
+        # exactly as it already does for `management`.
+        service: [proxy, management, webui]
+        include:
+          - service: webui
+            context: ./services/webui
+            dockerfile: ./services/webui/Dockerfile
+          # management moved to services/ in the Phase-1 consolidation; the
+          # default ./{service}/Dockerfile no longer exists. Context stays the
+          # repo root so the image can COPY the shared/ package it imports.
+          - service: management
+            context: .
+            dockerfile: ./services/management/Dockerfile
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8  # v4.2.0
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4.2.0
+
+    - name: Log in to Container Registry
+      if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+      uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Determine arch suffix
+      id: arch
+      run: |
+        ARCH=${{ matrix.platform }}
+        SUFFIX=${ARCH#linux/}
+        echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
+
+    - name: Extract metadata for Docker
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+      with:
+        images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
+        tags: |
+          type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-alpha,enable=${{ needs.determine-tier.outputs.tier == 'alpha' && needs.determine-tier.outputs.version_changed == 'true' }}
+          type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-beta,enable=${{ needs.determine-tier.outputs.tier == 'beta' && needs.determine-tier.outputs.version_changed == 'true' }}
+          type=raw,value=v${{ needs.determine-tier.outputs.semver }}-${{ steps.arch.outputs.suffix }}-gamma,enable=${{ needs.determine-tier.outputs.tier == 'gamma' }}
+          type=raw,value=${{ needs.determine-tier.outputs.tag_prefix }}-${{ needs.determine-tier.outputs.epoch64 }}-${{ github.run_id }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier != 'prod' }}
+          type=raw,value=${{ needs.determine-tier.outputs.release_tag }}-${{ github.run_id }}-${{ steps.arch.outputs.suffix }},enable=${{ needs.determine-tier.outputs.tier == 'prod' }}
+          type=raw,value=ci-${{ steps.arch.outputs.suffix }}-${{ github.sha }}-${{ github.run_id }},enable=${{ github.event_name != 'pull_request' }}
+
+    # provenance/sbom explicitly disabled -- root cause of the release-branch
+    # "manifest unknown" (integration-test pull) / "content ... not found"
+    # (merge-manifests imagetools create) failures: build-push-action v7's
+    # default provenance=true makes buildx attach a second "unknown/unknown"
+    # attestation manifest to the pushed index (docker/build-push-action#851,
+    # #764, #900; docker/buildx community discussion #45969). imagetools
+    # create then tries to copy that attestation manifest's blobs too, and a
+    # plain `docker pull`/`compose pull` of the tag can likewise resolve to
+    # the broken index -- both match exactly what CI showed: build-platform
+    # (proxy) reports success, but the very next pull/merge 404s on a blob,
+    # a different digest missing each retry (not simple read-after-write
+    # lag, which converges on the *same* digest). The proxy image is the
+    # one that surfaces it (multi-GB torch+spaCy layers stress the extra
+    # attestation write most), but the bug applies to every service pushed
+    # through this step, so it's disabled here for all of them.
+    - name: Build and push Docker image for ${{ matrix.platform }}
+      id: build
+      uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
+      with:
+        context: ${{ matrix.context || '.' }}
+        file: ${{ matrix.dockerfile || format('./{0}/Dockerfile', matrix.service) }}
+        platforms: ${{ matrix.platform }}
+        push: ${{ github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true' }}
+        provenance: false
+        sbom: false
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha,scope=${{ matrix.service }}-${{ steps.arch.outputs.suffix }}
+        cache-to: type=gha,scope=${{ matrix.service }}-${{ steps.arch.outputs.suffix }},mode=max
+        build-args: |
+          BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          VCS_REF=${{ github.sha }}
+
+    # G9/R1: SBOM generation re-enabled, but deliberately NOT via
+    # build-push-action's own `sbom: true` -- that's the exact
+    # attestation-manifest mechanism disabled above for the documented
+    # buildx bug. Syft scans the just-pushed image directly by digest
+    # (registry pull, reusing the docker/login-action session above),
+    # producing a standalone SPDX file with no OCI index/attestation
+    # involvement -- same coverage, none of the "manifest unknown" blast
+    # radius.
+    - name: Generate SBOM for ${{ matrix.service }} (${{ matrix.platform }})
+      if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+      uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26  # v0.24.2
+      with:
+        image: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}@${{ steps.build.outputs.digest }}
+        format: spdx-json
+        artifact-name: sbom-${{ matrix.service }}-${{ steps.arch.outputs.suffix }}.spdx.json
+        output-file: sbom-${{ matrix.service }}-${{ steps.arch.outputs.suffix }}.spdx.json
+        upload-release-assets: false
+
   merge-manifests:
-    needs: [determine-tier, build-platform]
+    needs: [determine-tier, build-platform, build-platform-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     # Nothing to merge when build-platform didn't push (pre-alpha branches) --
     # the per-arch source tags below were never uploaded to the registry.
-    if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+    # build-platform-arm64 is skipped while ENABLE_ARM64_BUILDS is unset, so
+    # success() would skip this job too -- accept 'skipped' for arm64 explicitly.
+    if: ${{ !cancelled() && needs.build-platform.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.build-platform-arm64.result) && github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -708,12 +1134,47 @@ jobs:
       # read -ra does that explicitly into an array instead of relying on
       # unquoted expansion, so every use below can be quoted (shellcheck
       # SC2086) without breaking that split.
+      #
+      # Retry with backoff: observed on release/v0.2.X (runs 33210502668,
+      # 33210988359) that imagetools create intermittently fails with
+      # "httpReadSeeker: failed open: ... not found" on a blob that was
+      # just pushed by build-platform moments earlier in a different job --
+      # the failing arch flips between runs (amd64 in one, arm64 in the
+      # next), which rules out a real missing-image/tag-mismatch bug and
+      # points at GHCR read-after-write propagation lag between the
+      # build-platform push and this job's immediate copy. build-platform
+      # itself reports success and the arch tag exists moments later, so a
+      # bounded retry (not `|| true` -- this still fails the job hard if
+      # every attempt is exhausted) is the correct fix rather than
+      # papering over it or adding a `needs` that's already present.
       run: |
+        set -euo pipefail
         read -ra TAG_ARGS <<< "$STEPS_TAGS_OUTPUTS_TAGS"
-        docker buildx imagetools create "${TAG_ARGS[@]}" \
-          "${REGISTRY_IMAGE}:${STEPS_TAGS_OUTPUTS_SOURCE_TAG}-amd64" \
-          "${REGISTRY_IMAGE}:${STEPS_TAGS_OUTPUTS_SOURCE_TAG}-arm64"
+        max_attempts=5
+        delay=5
+        # Per-arch sources carry this run's id so a concurrent run on the
+        # same tier/epoch can never be combined with another run's images.
+        SOURCES=("${REGISTRY_IMAGE}:${STEPS_TAGS_OUTPUTS_SOURCE_TAG}-${RUN_ID}-amd64")
+        # arm64 disabled (amd64-first): include it only if build-platform-arm64
+        # actually succeeded in THIS run (job result, not a re-read of
+        # vars.ENABLE_ARM64_BUILDS, which could flip mid-run).
+        if [[ "$ARM64_RESULT" == "success" ]]; then
+          SOURCES+=("${REGISTRY_IMAGE}:${STEPS_TAGS_OUTPUTS_SOURCE_TAG}-${RUN_ID}-arm64")
+        fi
+        for attempt in $(seq 1 "$max_attempts"); do
+          if docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"; then
+            echo "imagetools create succeeded on attempt ${attempt}/${max_attempts}"
+            exit 0
+          fi
+          echo "::warning::imagetools create failed on attempt ${attempt}/${max_attempts} (likely GHCR blob-propagation race) -- retrying in ${delay}s"
+          sleep "$delay"
+          delay=$((delay * 2))
+        done
+        echo "::error::imagetools create failed after ${max_attempts} attempts"
+        exit 1
       env:
+        ARM64_RESULT: ${{ needs.build-platform-arm64.result }}
+        RUN_ID: ${{ github.run_id }}
         REGISTRY_IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
         STEPS_TAGS_OUTPUTS_TAGS: ${{ steps.tags.outputs.tags }}
         STEPS_TAGS_OUTPUTS_SOURCE_TAG: ${{ steps.tags.outputs.source_tag }}
@@ -725,7 +1186,7 @@ jobs:
   # here is a hard block (exit-code 1), unlike the SARIF-only, non-blocking
   # security-scan job below — Task 13 explicitly calls for a blocking gate.
   build-ollama-image:
-    needs: [determine-tier, test]
+    needs: [determine-tier, test, dependency-security, lint]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -744,7 +1205,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a  # v4
+      uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8  # v4.2.0
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4.2.0
@@ -757,6 +1218,10 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # Pre-gate push is a run-unique tag ONLY. The floating hardened/debug tags
+    # (and the prod version-suffixed tag) are applied by "Promote floating
+    # tags" below, strictly AFTER the Trivy gate passes -- a build failing
+    # HIGH/CRITICAL is never live at a floating tag. (Old note follows.)
     # Fixed floating tag (hardened/debug — matches spec §10.2's two named
     # tags exactly, consumed as-is by ollama.image.tag in values.yaml) plus
     # one immutable per-run tag the Trivy step below scans, so the gate
@@ -769,23 +1234,39 @@ jobs:
       with:
         images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_OLLAMA }}
         tags: |
-          type=raw,value=${{ matrix.target }}
-          type=raw,value=${{ matrix.target }}-v${{ needs.determine-tier.outputs.semver }},enable=${{ needs.determine-tier.outputs.tier == 'prod' }}
-          type=sha,prefix=ci-${{ matrix.target }}-,format=long,enable=${{ github.event_name != 'pull_request' }}
+          type=raw,value=ci-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
 
-    - name: Build and push ${{ matrix.target }} (multi-arch)
+    # provenance/sbom disabled for the same reason as build-platform above --
+    # same build-push-action version, same attestation-manifest bug class.
+    - name: Build and push ${{ matrix.target }}
       id: build
-      uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f  # v7
+      uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
       with:
         context: ./images/ollama
         file: ./images/ollama/Dockerfile
         target: ${{ matrix.target }}
-        platforms: linux/amd64,linux/arm64
+        # arm64 disabled (amd64-first). Re-enable by setting repo variable ENABLE_ARM64_BUILDS=true.
+        platforms: ${{ vars.ENABLE_ARM64_BUILDS == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
         push: ${{ github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true' }}
+        provenance: false
+        sbom: false
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=ollama-${{ matrix.target }}
         cache-to: type=gha,scope=ollama-${{ matrix.target }},mode=max
+
+    # G9/R1: see the equivalent step in build-platform above for why this
+    # goes through syft directly instead of build-push-action's own
+    # `sbom: true`.
+    - name: Generate SBOM for ollama (${{ matrix.target }})
+      if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+      uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26  # v0.24.2
+      with:
+        image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_OLLAMA }}@${{ steps.build.outputs.digest }}
+        format: spdx-json
+        artifact-name: sbom-ollama-${{ matrix.target }}.spdx.json
+        output-file: sbom-ollama-${{ matrix.target }}.spdx.json
+        upload-release-assets: false
 
     # Blocking gate (Task 13: "block on Trivy findings") — scans the exact
     # digest just pushed, ignoring only the documented, justified entries in
@@ -816,9 +1297,30 @@ jobs:
 
     - name: Upload Trivy scan results to GitHub Security tab
       if: always() && github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
-      uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4
+      uses: github/codeql-action/upload-sarif@5595ccaf912efad79be6eef63a5619ff05969be3  # v4.37.6
       with:
         sarif_file: 'trivy-results-ollama-${{ matrix.target }}.sarif'
+
+    # Promote only after the blocking Trivy gate above passed (a failed gate
+    # fails the job, so this step never runs). Retags the exact scanned
+    # digest -- no rebuild. Tier set is unchanged from before (every tier
+    # that pushes moves the floating tags); only the ORDER changed.
+    - name: Promote floating tags (post-gate)
+      if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
+      env:
+        IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_OLLAMA }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+        TARGET: ${{ matrix.target }}
+        TIER: ${{ needs.determine-tier.outputs.tier }}
+        SEMVER: ${{ needs.determine-tier.outputs.semver }}
+      run: |
+        set -euo pipefail
+        [[ -n "$DIGEST" ]] || { echo "::error::empty build digest -- refusing to promote"; exit 1; }
+        TAG_ARGS=(--tag "${IMAGE}:${TARGET}")
+        if [[ "$TIER" == "prod" ]]; then
+          TAG_ARGS+=(--tag "${IMAGE}:${TARGET}-v${SEMVER}")
+        fi
+        docker buildx imagetools create "${TAG_ARGS[@]}" "${IMAGE}@${DIGEST}"
 
   security-scan:
     needs: merge-manifests
@@ -834,22 +1336,36 @@ jobs:
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       if: github.event_name != 'pull_request'
       with:
-        image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:ci-amd64-${{ github.sha }}
+        image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:ci-amd64-${{ github.sha }}-${{ github.run_id }}
         format: 'sarif'
         output: 'trivy-results-${{ matrix.service }}.sarif'
         version: 'v0.69.3'
 
     - name: Upload Trivy scan results to GitHub Security tab
-      uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4
+      uses: github/codeql-action/upload-sarif@5595ccaf912efad79be6eef63a5619ff05969be3  # v4.37.6
       if: github.event_name != 'pull_request'
       with:
         sarif_file: 'trivy-results-${{ matrix.service }}.sarif'
 
   integration-test:
-    needs: merge-manifests
+    # Deliberately build-platform, not merge-manifests: this job's compose
+    # heredoc below pulls the per-arch ci-amd64-<sha>-<run_id> tags that build-platform
+    # pushes directly -- it never touches the multi-arch manifest that
+    # merge-manifests produces. needs: merge-manifests was a false
+    # dependency that let an unrelated manifest-merge failure (see the retry
+    # added on that job) skip this job on every recent release build, so
+    # integration-test had never actually run/validated on release despite
+    # the images it needs being ready.
+    needs: build-platform
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
-    continue-on-error: true
+    # R6: `continue-on-error: true` used to sit here undocumented, silently
+    # turning every step's hard failure (the internal `set -euo pipefail` /
+    # bounded-retry / no-`|| true` gating this job's own comments describe
+    # step by step) into an overall job "success" -- and `release`/`cleanup`
+    # below both gate on `needs: [..., integration-test]`, so a genuinely
+    # broken build could still cut a release. Removed: this is meant to be a
+    # real gate, not an advisory one.
     permissions:
       contents: read
       packages: read
@@ -872,7 +1388,7 @@ jobs:
         cat << EOF > docker-compose.test.yml
         services:
           proxy:
-            image: ${{ env.REGISTRY }}/${{ github.repository }}/proxy:ci-amd64-${{ github.sha }}
+            image: ${{ env.REGISTRY }}/${{ github.repository }}/proxy:ci-amd64-${{ github.sha }}-${{ github.run_id }}
             ports:
               # host 8000 -> container 8080: the app listens on 8080
               # (proxy/Dockerfile EXPOSE/CMD/HEALTHCHECK, k8s values.yaml
@@ -887,13 +1403,21 @@ jobs:
                 condition: service_healthy
 
           management:
-            image: ${{ env.REGISTRY }}/${{ github.repository }}/management:ci-amd64-${{ github.sha }}
+            image: ${{ env.REGISTRY }}/${{ github.repository }}/management:ci-amd64-${{ github.sha }}-${{ github.run_id }}
             ports:
               - "8001:8001"
             environment:
               - DATABASE_URL=postgresql://test:test@db:5432/waddleai_test
               - REDIS_URL=redis://redis:6379/0
               - JWT_SECRET_KEY=ci-test-secret-key-not-for-production
+              # The management service refuses to start without a
+              # credential-encryption key (audit-2026-09-14): it stores
+              # provider API keys, so a missing key is a deployment error, not
+              # a runtime one. Every real deployment has one -- the Helm chart
+              # generates it on first install -- so this smoke compose needs a
+              # throwaway equivalent or the container never comes up and the
+              # health-endpoint step below fails on a connection refusal.
+              - CREDENTIAL_ENCRYPTION_KEY=ci-test-credential-encryption-key-not-for-production
               - LOG_LEVEL=DEBUG
               - FLASK_ENV=testing
             depends_on:
@@ -923,8 +1447,31 @@ jobs:
               retries: 10
         EOF
 
+    # Pull separated from `up` with a bounded retry/backoff, mirroring
+    # merge-manifests' imagetools retry (same file, same GHCR-availability
+    # failure class -- see the provenance/sbom note on the build-platform
+    # push step above, which is the actual root cause). This is
+    # defense-in-depth for any remaining transient registry lag, not a
+    # substitute for that fix -- still fails the job hard (no `|| true`)
+    # once attempts are exhausted.
     - name: Start services
       run: |
+        set -euo pipefail
+        max_attempts=5
+        delay=5
+        for attempt in $(seq 1 "$max_attempts"); do
+          if docker compose -f docker-compose.test.yml pull; then
+            echo "docker compose pull succeeded on attempt ${attempt}/${max_attempts}"
+            break
+          fi
+          if [ "$attempt" -eq "$max_attempts" ]; then
+            echo "::error::docker compose pull failed after ${max_attempts} attempts"
+            exit 1
+          fi
+          echo "::warning::docker compose pull failed on attempt ${attempt}/${max_attempts} -- retrying in ${delay}s"
+          sleep "$delay"
+          delay=$((delay * 2))
+        done
         docker compose -f docker-compose.test.yml up -d
         sleep 45
 
@@ -995,7 +1542,7 @@ jobs:
         docker compose -f docker-compose.test.yml down -v
 
   release:
-    needs: [test, security-scan, integration-test]
+    needs: [test, dependency-security, security-scan, integration-test]
     runs-on: ubuntu-latest
     # github.ref for a `release` event is also refs/tags/<tag>, so this must
     # be scoped to push events specifically -- otherwise the new release:
@@ -1042,25 +1589,38 @@ jobs:
           --notes-file CHANGELOG.md
 
   cleanup:
-    needs: [test, security-scan, integration-test]
+    needs: [test, dependency-security, security-scan, integration-test]
     runs-on: ubuntu-latest
     if: always()
     permissions:
       packages: write
 
     steps:
+    # Age-guarded + paginated: only untagged versions older than 24h are
+    # deleted, so a just-pushed, transiently-untagged child digest of a live
+    # manifest index is never removed. Runs are serialized by the workflow
+    # concurrency group. Scope stays proxy-only.
     - name: Delete untagged images
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
       with:
         script: |
-          const response = await github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg({
-            package_type: 'container',
-            package_name: 'waddleai/proxy',
-            org: context.repo.owner,
-          });
+          const MIN_AGE_MS = 24 * 60 * 60 * 1000;
+          const now = Date.now();
+          const versions = await github.paginate(
+            github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg,
+            {
+              package_type: 'container',
+              package_name: 'waddleai/proxy',
+              org: context.repo.owner,
+              per_page: 100,
+            },
+          );
+          console.log(`Examined ${versions.length} package versions`);
 
-          for (const version of response.data) {
-            if (version.metadata.container.tags.length === 0) {
+          for (const version of versions) {
+            const tags = version.metadata.container.tags;
+            const ageMs = now - Date.parse(version.created_at);
+            if (tags.length === 0 && ageMs >= MIN_AGE_MS) {
               console.log(`Deleting untagged version: ${version.id}`);
               await github.rest.packages.deletePackageVersionForOrg({
                 package_type: 'container',

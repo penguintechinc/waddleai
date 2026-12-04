@@ -38,7 +38,7 @@ class ExplorerAgent(BaseAgent):
         self,
         ollama_client: OllamaClient,
         working_dir: str | None = None,
-        model: str = "llama3.2:3b",
+        model: str = "gemma4:12b-it-qat",
         config: AgentConfig | None = None,
         mcp_tools: tuple[dict, list] | None = None,
     ):
@@ -48,7 +48,7 @@ class ExplorerAgent(BaseAgent):
         Args:
             ollama_client: Ollama client instance
             working_dir: Working directory for file operations
-            model: Model to use (default: llama3.2:3b)
+            model: Model to use (default: gemma4:12b-it-qat)
             config: Optional custom config
             mcp_tools: Optional (tools_dict, tool_defs) from MCPToolManager
         """

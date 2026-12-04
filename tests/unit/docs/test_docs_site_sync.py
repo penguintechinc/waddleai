@@ -24,9 +24,14 @@ _SITE_DOCS = _DOCS / "docs-site" / "docs"
 # Pages that must stay byte-identical between the repo and the published site.
 _MIRRORED = (
     "api/openai-compatible.md",
+    "caching.md",
     "getting-started/installation.md",
     "integrations/claude-code.md",
     "integrations/vscode-extension.md",
+    # O2 observability fix (k8s-manifest-builder) -- new pages, mirrored from
+    # day one rather than left to fork later.
+    "operations/MONITORING.md",
+    "operations/SLOS.md",
 )
 
 # Known fork, deliberately not asserted: none currently. Add an entry here

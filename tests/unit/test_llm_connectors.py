@@ -3,7 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import anthropic
-import httpx
+import httpx2  # pinned openai==3.3.1/anthropic==1.0.0 build their exceptions on httpx2, not httpx
 import openai
 import pytest
 
@@ -535,7 +535,8 @@ class TestGeminiConnector:
             assert response == "Response"
             # Verify that system message was passed separately
             call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
-            assert call_kwargs["system_prompt"] == "You are helpful"
+            assert "system_prompt" not in call_kwargs
+            assert call_kwargs["config"].system_instruction == "You are helpful"
 
     @pytest.mark.asyncio
     async def test_chat_completion_error(self):
@@ -739,6 +740,42 @@ class TestOllamaConnector:
 
             assert result["status"] == "healthy"
             assert result["provider"] == "ollama"
+
+
+class TestOllamaConnectorLazySession:
+    """OllamaConnector.__init__ must not open its HTTP session eagerly.
+
+    # regression: gh-131
+    """
+
+    def test_construct_outside_running_loop_does_not_raise(self):
+        """Constructing from sync code (no running event loop) must succeed.
+
+        Pre-fix, __init__ called aiohttp.ClientSession() eagerly. Modern
+        aiohttp requires a running event loop at construction time
+        (asyncio.get_running_loop()), so any caller constructing
+        OllamaConnector(...) outside `async def` execution hit
+        `RuntimeError: no running event loop`. This is a plain sync test
+        function -- no @pytest.mark.asyncio, no running loop -- reproducing
+        exactly that caller shape.
+        """
+        config = {"endpoint_url": "http://localhost:11434", "api_key": "", "model_list": ["llama2"]}
+        connector = OllamaConnector("test-ollama", config)  # must not raise
+        assert connector._session is None
+
+    @pytest.mark.asyncio
+    async def test_session_created_lazily_on_first_use(self):
+        """The HTTP session is created on first access, inside a running loop, not before."""
+        config = {"endpoint_url": "http://localhost:11434", "api_key": "", "model_list": ["llama2"]}
+        connector = OllamaConnector("test-ollama", config)
+        assert connector._session is None
+
+        session = connector.session
+
+        assert connector._session is session
+        assert not session.closed
+
+        await connector.close()
 
 
 class TestLLMManager:
@@ -1157,6 +1194,44 @@ class TestLlamaCppConnector:
         assert result["status"] == "unhealthy"
         assert "connection refused" in result["error"]
 
+    def test_get_session_reuses_injected_mock_with_truthy_closed(self, connector):
+        """_get_session() must not discard an injected mock via truthiness.
+
+        A test double's `.closed` attribute is itself a Mock() unless
+        explicitly set to a bool, and Mock() is truthy. A plain
+        `if self._session.closed:` check (the pre-fix code) would treat
+        that truthy Mock as "yes, closed" and silently open a brand-new
+        real aiohttp.ClientSession(), discarding the injected double --
+        turning a unit test into a real outbound HTTP call. This is the
+        exact hazard OllamaConnector.session's docstring describes;
+        _get_session() must use the same `is True` check so an
+        un-configured Mock `.closed` is never mistaken for a real close.
+        """
+        injected = MagicMock()
+        # Deliberately NOT setting `.closed` to a real bool -- accessing it
+        # auto-creates a child Mock(), which is truthy but `is not True`.
+        connector._session = injected
+
+        session = connector._get_session()
+
+        assert session is injected
+
+    @pytest.mark.asyncio
+    async def test_close_closes_injected_mock_with_truthy_closed(self, connector):
+        """close() must not skip an injected mock via truthiness.
+
+        Mirrors the _get_session() hazard above on the teardown path: the
+        pre-fix `if self._session and not self._session.closed:` reduces to
+        `not <truthy Mock>`, which is always False, so close() would never
+        call .close() on an injected double.
+        """
+        injected = AsyncMock()
+        connector._session = injected
+
+        await connector.close()
+
+        injected.close.assert_awaited_once()
+
 
 class TestBedrockConnector:
     """Test AWS Bedrock connector."""
@@ -1552,13 +1627,15 @@ class TestStreamingConnectors:
             mock_client = AsyncMock()
             mock_anthropic.return_value = mock_client
 
-            # Create a proper sync context manager with async iteration support
+            # Async context manager + async iteration: anthropic's real
+            # AsyncMessageStreamManager implements only __aenter__/__aexit__,
+            # so a sync-CM mock here would let a `with` regression pass.
             class MockStreamContext:
-                def __enter__(self):
+                async def __aenter__(self):
                     return self
 
-                def __exit__(self, *args):
-                    pass
+                async def __aexit__(self, *args):
+                    return None
 
                 def __aiter__(self):
                     return self
@@ -1575,6 +1652,9 @@ class TestStreamingConnectors:
                     else:
                         raise StopAsyncIteration
 
+                async def get_final_message(self):
+                    return Mock(usage=Mock(input_tokens=5, output_tokens=2), stop_reason="end_turn")
+
             mock_client.messages.stream = Mock(return_value=MockStreamContext())
 
             config = {"api_key": "ant-key", "model_list": ["claude-3-haiku-20240307"]}
@@ -1587,6 +1667,8 @@ class TestStreamingConnectors:
             assert len(chunks) >= 2
             assert isinstance(chunks[0], StreamChunk)
             assert chunks[-1].done is True
+            assert chunks[-1].usage["input_tokens"] == 5
+            assert chunks[-1].usage["output_tokens"] == 2
 
     @pytest.mark.asyncio
     async def test_ollama_stream_chat_completion(self):
@@ -1831,41 +1913,41 @@ class TestStreamingUsageAccounting:
 
 def _openai_timeout_error() -> openai.APITimeoutError:
     """Build a real openai.APITimeoutError for exercising the connector's typed-error mapping."""
-    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
     return openai.APITimeoutError(request)
 
 
 def _openai_rate_limit_error() -> openai.RateLimitError:
     """Build a real openai.RateLimitError (HTTP 429) for typed-error mapping tests."""
-    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
-    response = httpx.Response(429, request=request)
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    response = httpx2.Response(429, request=request)
     return openai.RateLimitError("rate limited", response=response, body=None)
 
 
 def _openai_status_error(status_code: int) -> openai.APIStatusError:
     """Build a real openai.APIStatusError with the given status for typed-error mapping tests."""
-    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
-    response = httpx.Response(status_code, request=request)
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    response = httpx2.Response(status_code, request=request)
     return openai.APIStatusError("status error", response=response, body=None)
 
 
 def _anthropic_timeout_error() -> anthropic.APITimeoutError:
     """Build a real anthropic.APITimeoutError for typed-error mapping tests."""
-    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
     return anthropic.APITimeoutError(request)
 
 
 def _anthropic_rate_limit_error() -> anthropic.RateLimitError:
     """Build a real anthropic.RateLimitError (HTTP 429) for typed-error mapping tests."""
-    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    response = httpx.Response(429, request=request)
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(429, request=request)
     return anthropic.RateLimitError("rate limited", response=response, body=None)
 
 
 def _anthropic_status_error(status_code: int) -> anthropic.APIStatusError:
     """Build a real anthropic.APIStatusError with the given status for typed-error mapping tests."""
-    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    response = httpx.Response(status_code, request=request)
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(status_code, request=request)
     return anthropic.APIStatusError("status error", response=response, body=None)
 
 
@@ -2316,11 +2398,11 @@ class TestAnthropicConnectorErrorMapping:
         real_event = Mock(type="content_block_delta", delta=Mock(text="hi"))
 
         class MockStreamContext:
-            def __enter__(self):
+            async def __aenter__(self):
                 return self
 
-            def __exit__(self, *args):
-                pass
+            async def __aexit__(self, *args):
+                return None
 
             def __aiter__(self):
                 self._events = iter([other_event, no_text_event, real_event])
@@ -2331,6 +2413,9 @@ class TestAnthropicConnectorErrorMapping:
                     return next(self._events)
                 except StopIteration:
                     raise StopAsyncIteration from None
+
+            async def get_final_message(self):
+                return Mock(usage=Mock(input_tokens=3, output_tokens=1), stop_reason="end_turn")
 
         with patch("shared.utils.llm_connectors.anthropic.AsyncAnthropic") as mock_anthropic:
             client = AsyncMock()
@@ -3740,11 +3825,11 @@ class TestAnthropicConnectorRemainingBranches:
         """A system-role message is extracted and passed separately to messages.stream()."""
 
         class MockStreamContext:
-            def __enter__(self):
+            async def __aenter__(self):
                 return self
 
-            def __exit__(self, *args):
-                pass
+            async def __aexit__(self, *args):
+                return None
 
             def __aiter__(self):
                 self._events = iter([])
@@ -3755,6 +3840,9 @@ class TestAnthropicConnectorRemainingBranches:
                     return next(self._events)
                 except StopIteration:
                     raise StopAsyncIteration from None
+
+            async def get_final_message(self):
+                return Mock(usage=Mock(input_tokens=3, output_tokens=1), stop_reason="end_turn")
 
         with patch("shared.utils.llm_connectors.anthropic.AsyncAnthropic") as mock_anthropic:
             client = AsyncMock()
@@ -3821,7 +3909,8 @@ class TestGeminiConnectorRemainingBranches:
             ]
 
         call_kwargs = client.aio.models.generate_content_stream.call_args.kwargs
-        assert call_kwargs["system_prompt"] == "be nice"
+        assert "system_prompt" not in call_kwargs
+        assert mock_config.call_args.kwargs["system_instruction"] == "be nice"
         assert mock_config.call_args.kwargs["cached_content"] == "cachedContents/xyz"
         assert chunks[-1].done is True
 

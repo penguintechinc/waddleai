@@ -49,6 +49,18 @@ def test_no_require_role_outside_tests() -> None:
             rel = path.relative_to(REPO_ROOT).as_posix()
             if "/tests/" in f"/{rel}" or "penguincode" in rel:
                 continue
+            # Per-worktree/per-service venvs (services/*/.venv, per
+            # backend-python.md) live under services/ and contain
+            # third-party source that is not this project's app code -- a
+            # venv is gitignored and never present in a clean checkout, but
+            # any local run following the documented "create a fresh venv
+            # per worktree" workflow puts one here, and third-party test
+            # fixtures (e.g. joblib's intentionally-non-UTF-8 encoding
+            # fixtures) would otherwise crash this scan with a
+            # UnicodeDecodeError unrelated to anything this test checks.
+            _venv_dirs = {".venv", "venv", "site-packages", "node_modules"}
+            if any(part in _venv_dirs for part in path.parts):
+                continue
             for lineno, line in enumerate(path.read_text().splitlines(), start=1):
                 if decorator_re.match(line) or import_re.match(line) or def_re.match(line):
                     hits.append(f"{rel}:{lineno}: {line.strip()}")
@@ -78,6 +90,9 @@ _B_TIER_SCOPES = {
     Permission.SECURITY_BYPASS_GRANT_WRITE.value,
     Permission.USAGE_READ_BY_USER.value,
     Permission.USER_MANAGE.value,
+    # Not part of the OIDC-scope migration (new feature, model-access-policy
+    # design spec §8) but enumerated by the same generic route scan below.
+    Permission.MODEL_ACCESS_POLICY_WRITE.value,
 }
 
 # The complete set of migrated route scopes -- the route enumeration below
@@ -97,15 +112,28 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.OLLAMA_MODEL_ADMIN.value,
     Permission.PROVIDER_ADMIN.value,
     Permission.QUOTA_ORG_UPDATE.value,
+    Permission.QUOTA_ADMIN.value,
     Permission.ROUTING_ASSIGNMENT_ADMIN.value,
     Permission.ROUTING_DRY_RUN_ADMIN.value,
     Permission.ROUTING_POLICY_DELETE.value,
     Permission.SECURITY_POLICY_ADMIN.value,
+    Permission.MODEL_ACCESS_POLICY_DELETE.value,
+    # Not a require_role migration: the teams subsystem's org-layer scope (POST /teams).
+    # Team-layer routes authorize via ``_team_authz.authorize_team`` on live membership
+    # instead, so they carry no ``_required_scopes`` -- ``test_teams_routes.py`` enumerates them.
+    Permission.TEAM_ORG_ADMIN.value,
 }
 
-_EXPECTED_ROUTE_COUNT = 110  # audited require_role call sites, both migration waves:
+_EXPECTED_ROUTE_COUNT = 124  # audited require_role call sites, both migration waves,
+#   +4 net-new (not a require_role migration; +1 teams: POST /teams -> TEAM_ORG_ADMIN):
 #   94 from the original OIDC migration, +16 from branches cut before it landed
-#   (6 fleet, 9 hook_rules, 1 hook_metrics).
+#   (6 fleet, 9 hook_rules, 1 hook_metrics), +3 from the model-access-policy
+#   CRUD blueprint (POST/PUT -> MODEL_ACCESS_POLICY_WRITE, DELETE ->
+#   MODEL_ACCESS_POLICY_DELETE; GET/GET-by-id are require_auth only).
+#   +3 pooled-quota org pool/team pool routes (GET/PUT org-pool, PUT team pool -> QUOTA_ORG_UPDATE).
+#   +3 pooled-quota overrides (GET/POST/DELETE -> QUOTA_ORG_UPDATE).
+#   +2 pooled-quota conversion rates (GET/PUT -> QUOTA_ADMIN, admin-only).
+#   +2 pooled-quota usage/rebuild (GET usage, POST rebuild -> QUOTA_ORG_UPDATE).
 
 
 def _concrete_path(rule_str: str) -> str:

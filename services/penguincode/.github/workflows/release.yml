@@ -62,7 +62,7 @@ jobs:
           Edit `config.yaml` to configure:
           - Ollama models and endpoints
           - Research engine selection
-          - Memory layer (ChromaDB, Qdrant, or PGVector)
+          - Memory layer (PGVector -- the shared WaddleAI Postgres pgvector store; ChromaDB was removed platform-wide, T9)
           - GPU settings and rate limiting
 
           ### Requirements
@@ -71,7 +71,8 @@ jobs:
           - **Python**: 3.12+ (for CLI)
           - **Node.js**: 18+ (for extension development)
           - **Recommended Models**:
-            - `llama3.2:3b` - Research and orchestration
+            - `gemma4:e4b` - Default for research and orchestration
+            - `gemma4:12b-it-qat` - Recommended for complex ops like coding
             - `qwen2.5-coder:7b` - Code execution
             - `deepseek-coder:6.7b` - Planning and debugging
             - `nomic-embed-text` - Embeddings for memory

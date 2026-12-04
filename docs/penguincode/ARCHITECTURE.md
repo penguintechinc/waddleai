@@ -73,6 +73,38 @@ penguincode/client/
 └── auth.py              # Token storage and refresh
 ```
 
+## Chat Session Storage
+
+`ChatService` (`CreateSession`/`Chat`/`GetHistory`/`CloseSession`) persists
+session state to the shared `penguincode` Postgres schema
+(`penguincode_cli/sessions/store.py`, table `chat_sessions` --
+`db/migrations/0007_chat_sessions.sql`) rather than an in-process dict.
+This closes a High-severity cross-pod gap: prod runs `replicas=3`, and
+with per-process state a session created on one pod 404'd on every other
+pod, and any rolling deploy dropped every in-flight session. Any pod can
+now serve any RPC for any session -- `Chat` loads the persisted
+conversation at the start of the call and saves it back after the turn,
+never holding a DB connection open across the LLM call itself.
+
+- **Scope**: a session is visible to its own tenant AND its owning user
+  only (never team- or tenant-shared) -- derived from the caller's
+  WaddleAI JWT `ScopeContext`, now required by default for every
+  `ChatService` RPC (same RS256 gate `KnowledgeService`/`LessonsService`
+  already enforce, see [`CONFIGURATION.md`](./CONFIGURATION.md#chatservice-rs256-gate)).
+  Falls back to a fixed single-tenant scope keyed by the legacy HS256
+  token's `sub` only when the `penguincode.disable-chat-rs256-gate` opt-out
+  kill switch is ON -- an emergency rollback, not the steady-state default.
+- **TTL**: `PENGUINCODE_SESSION_TTL_SECONDS` (default 24h) -- refreshed on
+  every `Chat`/update; a background sweeper
+  (`PENGUINCODE_SESSION_SWEEP_INTERVAL_SECONDS` /
+  `_SWEEP_BATCH_SIZE`) deletes expired rows in bounded batches.
+  See [`CONFIGURATION.md`](./CONFIGURATION.md#chat-session-storage).
+- **Kill switch**: the `penguincode.disable-shared-sessions` PostHog flag
+  (opt-out, unseen/OFF = the shared-Postgres mechanism is active) reverts
+  to an in-process-only store as an emergency rollback.
+- **Observability**: `active_sessions` gauge + `session_store_duration_seconds`
+  histogram (label: `op`), emitted from `penguincode_cli/sessions/metrics.py`.
+
 ## Tool Execution Model
 
 In remote mode, tools execute **locally on the client** for security:
@@ -200,6 +232,49 @@ auth:
      │  6. New access_token                  │
      │◀──────────────────────────────────────│
 ```
+
+## Ollama-Embedding Bulkhead
+
+The in-cluster Ollama instance serves two fundamentally different workload
+shapes from one process: real-time chat completions (low-latency,
+interactive) and bulk embedding (document/code indexing, GraphRAG query
+embedding, mem0 memory embedder) -- high-throughput, bursty. With no QoS
+separation between them, a document-indexing job can saturate Ollama's
+GPU/CPU and degrade or time out live chat requests cluster-wide.
+
+```
+                 ┌──────────────────────┐
+  chat requests ─┤  Ollama (chat)       │  always the single shared instance
+                 │  OLLAMA_API_URL      │
+                 └──────────────────────┘
+
+  default (PENGUINCODE_EMBEDDING_OLLAMA_URL unset): embedding calls
+  share the SAME instance above -- today's behavior, unchanged.
+
+  opt-in bulkhead (PENGUINCODE_EMBEDDING_OLLAMA_URL set):
+                 ┌──────────────────────┐
+  doc/code index ─┤  Ollama (embeddings) │  dedicated Deployment
+  GraphRAG query ─┤  OLLAMA_EMBEDDING_   │  (k8s/helm/waddleai's
+  mem0 embedder  ─┤  OLLAMA_URL          │   ollamaEmbeddings.enabled)
+                 └──────────────────────┘
+```
+
+- **Opt-in, safe-by-default**: unset `PENGUINCODE_EMBEDDING_OLLAMA_URL` (or
+  an unset/disabled `ollamaEmbeddings` Helm value) means embedding calls
+  fall back to the single chat-serving Ollama exactly as before -- nothing
+  changes unless you explicitly configure the dedicated endpoint.
+- **Resolution**: `config.settings.resolve_embedding_url()` is the single
+  fallback chokepoint every embedding call site uses (doc indexing,
+  GraphRAG, mem0 memory) -- see
+  [`docs/penguincode/CONFIGURATION.md`](CONFIGURATION.md#ollama-embedding-bulkhead-penguincode_embedding_ollama_url)
+  for the env var and
+  [`docs/penguincode/k8s-deployment.md`](k8s-deployment.md) for the Helm
+  deployment.
+- **Observability**: every embedding call emits
+  `penguincode.embedding_call.duration`/`.events` (OTel), labeled
+  `endpoint=chat_ollama` or `endpoint=embedding_ollama` -- so saturation of
+  each instance is independently visible rather than conflated into one
+  signal.
 
 ## Security Considerations
 

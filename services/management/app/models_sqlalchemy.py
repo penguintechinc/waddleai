@@ -11,7 +11,9 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -21,14 +23,23 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    func,
     text,
 )
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import DeclarativeBase, relationship
 
 logger = logging.getLogger(__name__)
 
-Base = declarative_base()
+
+class Base(DeclarativeBase):
+    """Declarative base for every ORM model in the management schema.
+
+    SQLAlchemy 2.0's class-based base, not the legacy ``declarative_base()``
+    factory: the factory returns a value mypy cannot use as a base class, so
+    every model below raised "Invalid base class" plus "not valid as a type".
+    Runtime behaviour (``Base.metadata``, ``Column``-style attributes) is
+    unchanged -- ``declarative_base()`` is itself a shim over this in 2.0.
+    """
 
 
 class Organization(Base):
@@ -72,6 +83,151 @@ class User(Base):
     last_login_ip = Column(String(50))
     current_login_ip = Column(String(50))
     login_count = Column(Integer, default=0)
+    # Headless/service-account auth (H1, docs/superpowers/specs/2026-07-09-
+    # waddleai-platform-spec.md §14.6). A service-account owner still yields
+    # the same (role, organization_id, managed_orgs) claim shape --
+    # shared/auth/rbac.py::_build_user_context never reads either field, so
+    # scope derivation is unaffected. Both exist purely for seat-metering
+    # exclusion (shared/licensing/seats.py) and audit display.
+    is_service_account = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # Free-form but documented: "ci", "agent" are customer-provisioned
+    # machine identities (billable seats); "health-check", "migration-runner"
+    # are WaddleAI's own internal plumbing (see
+    # shared/licensing/seats.py::INTERNAL_SERVICE_KINDS) and never a seat.
+    service_kind = Column(String(50), nullable=True)
+
+
+class Team(Base):
+    """A team nested under one organization (tenant): the authz tier between org and user."""
+
+    __tablename__ = "teams"
+    __table_args__ = (UniqueConstraint("organization_id", "name", name="uq_teams_org_name"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    name = Column(String(255), nullable=False)
+    enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TeamMember(Base):
+    """A user's membership and role (owner/admin/member/viewer) in exactly one team per tenant.
+
+    ``organization_id`` is denormalized from the team purely so
+    ``UNIQUE(user_id, organization_id)`` can enforce "one team per (user, tenant)" (D2).
+    """
+
+    __tablename__ = "team_members"
+    __table_args__ = (
+        UniqueConstraint("user_id", "organization_id", name="uq_team_members_user_org"),
+        UniqueConstraint("team_id", "user_id", name="uq_team_members_team_user"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    team_role = Column(String(20), nullable=False)  # owner | admin | member | viewer
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaOrgPool(Base):
+    """Per-tenant credit pool + anchored 30-day cycle start (pooled-quota spec §5, D3/D6).
+
+    A row exists per org (migration 026 backfills it ``enabled = false``); enforcement is a
+    no-op until an admin sets the anchor, pool, and enables it.
+    """
+
+    __tablename__ = "quota_org_pool"
+    __table_args__ = (UniqueConstraint("org_id", name="uq_quota_org_pool_org"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    org_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    cycle_anchor_date = Column(Date, nullable=True)
+    pool_credits = Column(BigInteger, nullable=False, default=0)
+    enabled = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaTeamPool(Base):
+    """A team's sub-pool and lendable shared buffer, in WaddleAI-token credits (spec §5, D3/D4)."""
+
+    __tablename__ = "quota_team_pool"
+    __table_args__ = (
+        UniqueConstraint("team_id", name="uq_quota_team_pool_team"),
+        Index("ix_quota_team_pool_org", "organization_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    pool_credits = Column(BigInteger, nullable=False, default=0)
+    shared_buffer_credits = Column(BigInteger, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaUserReservation(Base):
+    """A user's private guaranteed credits (never lent) and optional daily sub-cap (spec §5, D4)."""
+
+    __tablename__ = "quota_user_reservation"
+    __table_args__ = (
+        UniqueConstraint("user_id", "organization_id", name="uq_quota_user_res_user_org"),
+        Index("ix_quota_user_res_team", "team_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    guaranteed_credits = Column(BigInteger, nullable=False, default=0)
+    daily_subcap = Column(BigInteger, nullable=True)
+
+
+class QuotaOverride(Base):
+    """A hard cap keyed by user and/or model and/or provider; further-restricts only (spec D5)."""
+
+    __tablename__ = "quota_override"
+    __table_args__ = (
+        CheckConstraint(
+            "user_id IS NOT NULL OR model IS NOT NULL OR provider IS NOT NULL",
+            name="ck_quota_override_has_dimension",
+        ),
+        Index("ix_quota_override_org", "organization_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    model = Column(String(255), nullable=True)
+    provider = Column(String(100), nullable=True)
+    cap_credits = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaUsageLedger(Base):
+    """Durable per-scope, per-cycle credit rollup: reporting + Valkey counter rebuild (spec §5).
+
+    ``scope_type`` is ``user`` (reservation consumption), ``team_buffer`` or ``override``.
+    """
+
+    __tablename__ = "quota_usage_ledger"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_type", "scope_id", "organization_id", "cycle_index",
+            name="uq_quota_ledger_scope_cycle",
+        ),
+        Index("ix_quota_ledger_org_cycle", "organization_id", "cycle_index"),
+    )  # fmt: skip
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scope_type = Column(String(20), nullable=False)
+    scope_id = Column(Integer, nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    cycle_index = Column(Integer, nullable=False)
+    credits_used = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(DateTime, default=datetime.utcnow)
 
 
 class APIKey(Base):
@@ -100,6 +256,11 @@ class APIKey(Base):
     # embedding_cache/schema_dedup). NULL = feature defaults apply.
     # See shared/memory/config.py::resolve_proxy_memory_config.
     proxy_memory = Column(JSON, nullable=True)
+    # Acting team (teams spec D3): the team a request authenticated by this key acts
+    # in. NULL = teamless (legacy/unassigned). Backfilled by migration 024_teams.
+    team_id = Column(
+        Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class AIProvider(Base):
@@ -318,6 +479,12 @@ class VirtualKey(Base):
     expires_at = Column(DateTime)
     last_used = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # The proxy-auth ``api_keys`` row minted alongside this key (teams spec D10 /
+    # issue #303) so revoke/rotate/disable here can reach the credential the proxy
+    # actually authenticates. NULL = legacy key that never authenticated at the proxy.
+    api_key_id = Column(
+        Integer, ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class TokenUsage(Base):
@@ -326,7 +493,16 @@ class TokenUsage(Base):
     __tablename__ = "token_usage"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    # Vestigial (gh-207): points at virtual_keys, a table nothing under
+    # shared/ or proxy/ ever writes through this request path -- the
+    # pipeline's MeterStage/TokenBudgetStage key off ctx.user.vkey_id, an
+    # attribute UserContext (shared/auth/rbac.py) never sets, so that write
+    # path is inert. Left in place rather than dropped -- see migration
+    # 020_token_usage_api_key_id's docstring; not removed in this PR.
     virtual_key_id = Column(Integer, ForeignKey("virtual_keys.id"))
+    # The column shared/utils/token_manager.py (the live runtime writer)
+    # actually reads/writes -- added by migration 020_token_usage_api_key_id.
+    api_key_id = Column(Integer, ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"))
     organization_id = Column(Integer, ForeignKey("organizations.id"))
     date = Column(DateTime)  # Date for this usage record
@@ -354,7 +530,11 @@ class UsageCache(Base):
     __tablename__ = "usage_cache"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    # Vestigial (gh-207) -- see the identical note on TokenUsage.virtual_key_id above.
     virtual_key_id = Column(Integer, ForeignKey("virtual_keys.id"))
+    # The column shared/utils/token_manager.py actually reads/writes --
+    # added by migration 020_token_usage_api_key_id.
+    api_key_id = Column(Integer, ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True)
     organization_id = Column(Integer, ForeignKey("organizations.id"))
     period = Column(String(20), nullable=False)  # daily, monthly
     period_start = Column(DateTime, nullable=False)
@@ -368,6 +548,9 @@ class TokenConversionRate(Base):
     """Per-provider-model cost rates used to convert LLM tokens into WaddleAI token accounting."""
 
     __tablename__ = "token_conversion_rates"
+    __table_args__ = (
+        UniqueConstraint("provider", "model", name="uq_token_conversion_rates_provider_model"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     provider = Column(String(100), nullable=False)
@@ -467,6 +650,12 @@ class SecurityLog(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
     virtual_key_id = Column(Integer, ForeignKey("virtual_keys.id"))
+    # gh-213: shared/security/prompt_security.py (_log_threat / the rate-limit
+    # read) and the PyDAL runtime model only ever read/write ``api_key_id``
+    # (FK api_keys, same as gh-207's token_usage fix). ``virtual_key_id`` is
+    # left in place, unread by any runtime path. Added by migration
+    # 023_schema_drift_gh213.
+    api_key_id = Column(Integer, ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"))
     organization_id = Column(Integer, ForeignKey("organizations.id"))
     request_hash = Column(String(255))
@@ -506,6 +695,12 @@ class MemoryEmbedding(Base):
     embedding_json = Column(
         Text
     )  # JSON-serialized float array; replaced by pgvector column after extension is confirmed
+    # gh-213: the native ``embedding vector(768)`` column PgvectorMemoryStore
+    # writes is intentionally NOT declared here -- a pgvector type would make
+    # create_all() fail on a Postgres without the extension (and on SQLite).
+    # init_schema() adds it via ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``
+    # when pgvector is available; migration 023_schema_drift_gh213 does the
+    # same for already-provisioned databases that never got it.
     role = Column(String(50), nullable=False)  # user, assistant
     created_at = Column(DateTime, default=datetime.utcnow)
     metadata_ = Column("metadata", JSON, default=dict)
@@ -858,6 +1053,37 @@ class ModelAlias(Base):
     )
 
 
+class ModelAccessPolicy(Base):
+    """Per-tenant model-access block rule (model-access-policy design spec §3.3).
+
+    Every row is a deny/block rule keyed by ``scope_type``/``scope_ref``
+    (``global``/``org``/``user``/``key``, same polymorphic-scope convention
+    as ``CacheConfig``/``hook_rules``) plus a ``model_pattern`` (exact id or
+    glob). ``action`` governs what a match does: ``reject`` (default) blocks
+    the request outright; ``reroute`` serves ``fallback_model`` instead. See
+    ``shared.security.model_access.ModelAccessPolicyResolver`` for the
+    narrowest-scope-wins resolution logic and
+    ``services.management.app.api.v1.model_access_policies`` for the CRUD
+    surface. Proxy-side enforcement is a separate follow-up branch.
+    """
+
+    __tablename__ = "model_access_policies"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scope_type = Column(String(10), nullable=False)  # 'global' | 'org' | 'user' | 'key'
+    scope_ref = Column(String(255), nullable=True)  # NULL only for scope_type='global'
+    model_pattern = Column(String(255), nullable=False)
+    action = Column(String(10), nullable=False, default="reject", server_default="reject")
+    fallback_model = Column(String(255), nullable=True)
+    reason = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (Index("idx_map_scope", "scope_type", "scope_ref", "enabled"),)
+
+
 class RoutingRuleV2(Base):
     """Stage-1 heuristic routing rules (§7.2): cheap, deterministic, no LLM.
 
@@ -994,7 +1220,12 @@ class ContentFilterAuditLog(Base):
     __tablename__ = "content_filter_audit_log"
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
-    timestamp = Column(DateTime, nullable=False, default=datetime.utcnow)
+    # gh-207: server_default is load-bearing, not decorative -- this table
+    # is written through PyDAL against get_db()'s *reflected* Table object
+    # in production (shared/security/content_filter.py), where the
+    # Python-side `default=` below never applies (it only fires through the
+    # SQLAlchemy ORM insert path). See migration 020_token_usage_api_key_id.
+    timestamp = Column(DateTime, nullable=False, default=datetime.utcnow, server_default=func.now())
     phase = Column(String(10), nullable=False)  # 'input', 'output'
     user_id = Column(
         Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
@@ -1019,7 +1250,9 @@ class ContentFilterAuditLog(Base):
         nullable=True,
     )
     intent_categories = Column(JSON, nullable=True)  # Intent-classifier per-category verdicts
-    degraded = Column(Boolean, nullable=False, default=False)  # True if fail_mode=degrade fired
+    # True if fail_mode=degrade fired (gh-207: server_default is load-bearing --
+    # see the identical note on `timestamp` above).
+    degraded = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     bypass_grant_id = Column(
         Integer,
         ForeignKey("security_bypass_grants.id", ondelete="SET NULL", name="fk_cfal_bypass_grant"),
@@ -1263,6 +1496,42 @@ class LocalVectorPoint(Base):
     )
 
 
+class AuditLog(Base):
+    """Admin-action audit trail: one row per state-changing /api/v1 request (G10).
+
+    Records who (``user_id`` -- a reference to the identity table, never the raw
+    username, per the PII-tokenization boundary), what (method + path +
+    resource id), when, and the outcome (HTTP status). Written by the
+    ``app.audit`` after-request middleware, never by individual handlers.
+    """
+
+    __tablename__ = "audit_log"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # server_default is load-bearing: the middleware inserts through PyDAL
+    # against get_db()'s reflected Table, where the Python-side default never
+    # fires (same rationale as ContentFilterAuditLog.timestamp, gh-207).
+    created_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, server_default=func.now()
+    )
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    method = Column(String(10), nullable=False)  # POST | PUT | PATCH | DELETE
+    path = Column(String(512), nullable=False)
+    resource_id = Column(String(255), nullable=True)
+    status_code = Column(Integer, nullable=False)
+
+    __table_args__ = (
+        Index("idx_audit_log_created_at", "created_at"),
+        Index("idx_audit_log_user", "user_id", "created_at"),
+        Index("idx_audit_log_org", "organization_id", "created_at"),
+    )
+
+
 def init_schema(database_url: str):
     """Initialize database schema using SQLAlchemy.
 
@@ -1344,10 +1613,27 @@ def init_schema(database_url: str):
                     "WITH (lists = 100)"
                 )
             )
+            # regression: headless-auth (H1) -- these two CREATE INDEX
+            # statements were previously concatenated into a single `text()`
+            # call with no statement separator ("...vector_cosine_ops)CREATE
+            # INDEX..."), which psycopg2 rejects outright as a syntax error.
+            # init_schema() is the sole schema-bootstrap path on a genuinely
+            # fresh database (gh-207 defect 4), so this raised on every real
+            # first-time deploy with pgvector available, aborting init_schema()
+            # before it returned -- caught here only because this branch's
+            # live-Postgres regression test (tests/integration/
+            # test_ha_h1_service_account_seats.py) actually calls init_schema()
+            # against a real Postgres container; every other caller either
+            # mocks the engine or runs against sqlite (vector_available=False,
+            # so this block never executed).
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS idx_rce_prompt_embedding_hnsw "
                     "ON response_cache_entries USING hnsw (prompt_embedding vector_cosine_ops)"
+                )
+            )
+            conn.execute(
+                text(
                     "CREATE INDEX IF NOT EXISTS docs_cache_pages_emb_idx "
                     "ON docs_cache_pages USING ivfflat (embedding vector_cosine_ops) "
                     "WITH (lists = 100)"

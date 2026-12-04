@@ -27,7 +27,9 @@ permanently wrong. The `running_app` fixture below forces a fresh
 regardless of import order -- see its docstring for the full mechanics.
 """
 
+import dataclasses
 import importlib
+import json
 import os
 import tempfile
 
@@ -44,6 +46,7 @@ from quart import Response  # noqa: E402
 from werkzeug.exceptions import HTTPException  # noqa: E402
 
 from proxy.apps.proxy_server import main as proxy_main  # noqa: E402
+from proxy.apps.proxy_server.grpc_server import CallerIdentity  # noqa: E402
 from proxy.apps.proxy_server.pipeline import PipelineContext  # noqa: E402
 from shared.auth.penguin_auth import verify_token  # noqa: E402
 from shared.auth.rbac import AuthenticationError, Role, UserContext  # noqa: E402
@@ -145,7 +148,7 @@ class TestStartupWiring:
         assert server.mcp_server is not None
 
     async def test_pipeline_stage_order(self, running_app):
-        """_build_pipeline() assembles the documented 12-stage order."""
+        """_build_pipeline() assembles the documented 13-stage order."""
         names = [stage.name for stage in proxy_main.proxy_server.pipeline.stages]
         assert names == [
             "auth",
@@ -157,6 +160,7 @@ class TestStartupWiring:
             "dedup",
             "cache",
             "routing",
+            "quota",
             "dispatch",
             "security_out",
             "meter",
@@ -206,33 +210,47 @@ class TestBuildPipelineModeBranches:
 
 
 class TestFeatureFlagsHelper:
-    """The locally-defined FeatureFlagsHelper wraps feature_flags.is_feature_enabled()."""
+    """FeatureFlagsHelper resolves via the shared PostHog wrapper.
 
-    async def test_delegates_with_distinct_id_fallback_to_server(self, running_app, monkeypatch):
+    The distinct_id is passed through, falling back to the "server" identity
+    when None.
+
+    Rewritten for the caching/fail-closed helper (release-audit-2026-09-23):
+    resolution now goes through feature_flag_cache, not a direct delegation to
+    the module-level is_feature_enabled symbol.
+    """
+
+    async def test_distinct_id_fallback_to_server(self, running_app, monkeypatch):
         """A None distinct_id falls back to the literal "server" identity."""
-        calls = []
+        from proxy.apps.proxy_server import feature_flag_cache as ffc
 
-        def fake_is_feature_enabled(flag_key, distinct_id, default=False):
-            calls.append((flag_key, distinct_id, default))
-            return True
+        calls: list[tuple[str, str]] = []
 
-        monkeypatch.setattr(proxy_main, "is_feature_enabled", fake_is_feature_enabled)
-        result = proxy_main.proxy_server.features.is_feature_enabled("some.flag")
-        assert result is True
-        assert calls == [("some.flag", "server", False)]
+        class _Recorder:
+            def feature_enabled(self, flag_key, distinct_id):
+                calls.append((flag_key, distinct_id))
+                return True
 
-    async def test_delegates_with_explicit_distinct_id(self, running_app, monkeypatch):
+        monkeypatch.setattr(ffc, "_get_posthog_client", lambda: _Recorder())
+        helper = ffc.FeatureFlagsHelper()
+        assert helper.is_feature_enabled("some.flag") is True
+        assert calls == [("some.flag", "server")]
+
+    async def test_explicit_distinct_id(self, running_app, monkeypatch):
         """An explicit distinct_id is passed through untouched (no "server" fallback)."""
-        calls = []
+        from proxy.apps.proxy_server import feature_flag_cache as ffc
 
-        def fake_is_feature_enabled(flag_key, distinct_id, default=False):
-            calls.append((flag_key, distinct_id, default))
-            return False
+        calls: list[tuple[str, str]] = []
 
-        monkeypatch.setattr(proxy_main, "is_feature_enabled", fake_is_feature_enabled)
-        result = proxy_main.proxy_server.features.is_feature_enabled("flag.x", "user-42")
-        assert result is False
-        assert calls == [("flag.x", "user-42", False)]
+        class _Recorder:
+            def feature_enabled(self, flag_key, distinct_id):
+                calls.append((flag_key, distinct_id))
+                return False
+
+        monkeypatch.setattr(ffc, "_get_posthog_client", lambda: _Recorder())
+        helper = ffc.FeatureFlagsHelper()
+        assert helper.is_feature_enabled("flag.x", "user-42") is False
+        assert calls == [("flag.x", "user-42")]
 
 
 # ---------------------------------------------------------------------------
@@ -522,11 +540,13 @@ class TestChatCompletions:
         assert resp.status_code == 400
         assert body["error"]["type"] == "error"
 
-    async def test_malformed_body_returns_500(self, running_app):
-        """A non-JSON body raises inside request.get_json(); the broad except maps it to 500.
+    async def test_malformed_body_returns_400(self, running_app):
+        """A non-JSON body is now rejected with a 400 in the OpenAI error envelope.
 
-        Matches tests/contract/test_proxy_contract.py's documented current
-        (non-idealized) behavior for this exact input.
+        # regression: audit-2026-09-14-wave2 -- previously the BadRequest from
+        # request.get_json() was caught by the outer `except` and reported as a
+        # generic 500 (a documented bug the old snapshot pinned). Input
+        # validation now returns a format-correct 400 before any pipeline work.
         """
         client = running_app.test_client()
         resp = await client.post(
@@ -534,7 +554,72 @@ class TestChatCompletions:
             headers={**_bearer_headers(), "Content-Type": "application/json"},
             data=b"not-json",
         )
-        assert resp.status_code == 500
+        assert resp.status_code == 400
+        body = await resp.get_json()
+        assert body["error"]["type"] == "invalid_request_error"
+
+    async def test_missing_messages_returns_400(self, running_app):
+        """A JSON body without `messages` is rejected with a 400, not passed to the pipeline.
+
+        # regression: audit-2026-09-14-wave2
+        """
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo"},
+        )
+        assert resp.status_code == 400
+        body = await resp.get_json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "messages" in body["error"]["message"]
+
+    # regression: ops O7-b (true SSE streaming)
+    async def test_stream_true_returns_real_sse_not_buffered_json(self, running_app):
+        """`stream: true` now returns a live text/event-stream response, not one JSON blob."""
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={
+                "model": "gpt-3.5-turbo",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["Content-Type"].startswith("text/event-stream")
+        assert resp.headers["X-Accel-Buffering"] == "no"
+
+        chunks = [c async for c in resp.iter_encode()]
+        body = b"".join(chunks)
+        frames = body.split(b"\n\n")[:-1]  # trailing split artifact after the last \n\n
+        assert len(frames) > 2  # incremental: role+content chunk, final usage chunk, [DONE]
+        assert frames[-1] == b"data: [DONE]"
+        assert b"chat.completion.chunk" in body
+        assert proxy_main._STUB_COMPLETION_TEXT.encode() in body
+
+    # regression: ops O7-b (true SSE streaming kill-switch)
+    async def test_stream_true_falls_back_to_buffered_json_when_kill_switch_on(
+        self, running_app, monkeypatch
+    ):
+        """`waddleai.disable-sse-streaming` ON restores the pre-existing buffered-JSON behavior."""
+        monkeypatch.setenv("WADDLEAI_FLAG_DISABLE_SSE_STREAMING", "1")
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={
+                "model": "gpt-3.5-turbo",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["Content-Type"].startswith("application/json")
+        body = await resp.get_json()
+        assert body["object"] == "chat.completion"
+        assert body["choices"][0]["message"]["content"] == proxy_main._STUB_COMPLETION_TEXT
 
 
 # ---------------------------------------------------------------------------
@@ -1256,12 +1341,23 @@ class TestMemoryStats:
     """GET /api/memory/stats."""
 
     async def test_success_returns_stats_dict(self, running_app):
-        """Returns whatever the memory manager reports (fail-closed defaults against sqlite)."""
+        """Returns the memory stats projected onto the reviewed key set.
+
+        # regression: audit-2026-09-14-wave2 -- the response is built from an
+        # explicit allowlist, so a field added to get_memory_stats() cannot leak.
+        """
         client = running_app.test_client()
         resp = await client.get("/api/memory/stats", headers=_bearer_headers())
         assert resp.status_code == 200
         body = await resp.get_json()
         assert isinstance(body, dict)
+        assert set(body.keys()) == {
+            "total_memories",
+            "average_content_length",
+            "daily_counts",
+            "oldest_memory",
+            "newest_memory",
+        }
 
     async def test_get_memory_stats_exception_returns_500(self, running_app, monkeypatch):
         """A get_memory_stats() exception maps to 500."""
@@ -1313,12 +1409,25 @@ class TestUsageEndpoint:
     """GET /api/usage."""
 
     async def test_success_returns_usage_stats(self, running_app):
-        """Returns the token manager's usage stats for the caller's API key."""
+        """Returns the token manager's usage stats projected onto the reviewed key set.
+
+        # regression: audit-2026-09-14-wave2 -- the response is now built from an
+        # explicit allowlist so no field added to get_usage_stats() can escape.
+        """
         client = running_app.test_client()
         resp = await client.get("/api/usage", headers=_bearer_headers())
         assert resp.status_code == 200
         body = await resp.get_json()
         assert isinstance(body, dict)
+        assert set(body.keys()) == {
+            "total_waddleai_tokens",
+            "total_llm_input_tokens",
+            "total_llm_output_tokens",
+            "total_requests",
+            "llm_breakdown",
+            "daily_usage",
+            "average_daily",
+        }
 
     async def test_get_usage_stats_exception_returns_500(self, running_app, monkeypatch):
         """A get_usage_stats() exception maps to 500."""
@@ -1336,7 +1445,12 @@ class TestQuotaEndpoint:
     """GET /api/quota."""
 
     async def test_success_returns_quota_ok_and_info(self, running_app):
-        """Returns quota_ok plus the daily/monthly quota breakdown."""
+        """Returns quota_ok plus the daily/monthly quota breakdown, no `**` splat leak.
+
+        # regression: audit-2026-09-14-wave2 -- the response is built from an
+        # explicit key allowlist instead of splatting whatever check_quota()
+        # returned, so no unreviewed key can escape.
+        """
         client = running_app.test_client()
         resp = await client.get("/api/quota", headers=_bearer_headers())
         body = await resp.get_json()
@@ -1344,6 +1458,7 @@ class TestQuotaEndpoint:
         assert "quota_ok" in body
         assert "daily" in body
         assert "monthly" in body
+        assert set(body.keys()) <= {"quota_ok", "daily", "monthly", "error"}
 
     async def test_check_quota_exception_returns_500(self, running_app, monkeypatch):
         """A check_quota() exception maps to 500."""
@@ -1398,6 +1513,28 @@ class TestClaudeMessages:
         assert body["usage"]["input_tokens"] == 12
         assert body["usage"]["output_tokens"] == 11
 
+    # regression: ops O7-b (true SSE streaming)
+    async def test_stream_true_returns_real_sse_event_sequence(self, running_app):
+        """`stream: true` on /v1/messages returns the live Anthropic SSE event sequence."""
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "hello world"}],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["Content-Type"].startswith("text/event-stream")
+
+        chunks = [c async for c in resp.iter_encode()]
+        body = b"".join(chunks)
+        assert body.startswith(b"event: message_start")
+        assert b"event: message_stop" in body
+        assert proxy_main._STUB_COMPLETION_TEXT.encode() in body
+
     async def test_prompt_injection_is_blocked_with_400(self, running_app):
         """A message matching the built-in prompt-injection pattern is blocked pre-dispatch."""
         client = running_app.test_client()
@@ -1421,15 +1558,38 @@ class TestClaudeMessages:
         assert resp.status_code == 400
         assert body["error"]["type"] == "invalid_request_error"
 
-    async def test_malformed_body_returns_500(self, running_app):
-        """A non-JSON body raises inside request.get_json(); the broad except maps it to 500."""
+    async def test_malformed_body_returns_400(self, running_app):
+        """A non-JSON body is now rejected with a 400 in the Anthropic error envelope.
+
+        # regression: audit-2026-09-14-wave2 -- previously surfaced as a generic
+        # 500 (documented bug the old snapshot pinned); validation now returns a
+        # format-correct 400 before any pipeline work.
+        """
         client = running_app.test_client()
         resp = await client.post(
             "/v1/messages",
             headers={**_bearer_headers(), "Content-Type": "application/json"},
             data=b"not-json",
         )
-        assert resp.status_code == 500
+        assert resp.status_code == 400
+        body = await resp.get_json()
+        assert body["error"]["type"] == "invalid_request_error"
+
+    async def test_missing_messages_returns_400(self, running_app):
+        """A JSON body without `messages` is rejected with a 400 before the pipeline runs.
+
+        # regression: audit-2026-09-14-wave2
+        """
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={"model": "claude-3-sonnet-20240229", "max_tokens": 100},
+        )
+        assert resp.status_code == 400
+        body = await resp.get_json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "messages" in body["error"]["message"]
 
     async def test_cache_flag_enabled_adds_waddleai_usage_block(self, running_app, monkeypatch):
         """With waddleai.response_cache on, usage.waddleai is populated (§6.4), never omitted.
@@ -1571,3 +1731,656 @@ class TestCountTokensEndpoint:
             data=b"not-json",
         )
         assert resp.status_code == 500
+
+
+class TestReleaseAudit20260923Handlers:
+    """Handler-level regressions for the 2026-09-23 proxy data-plane audit."""
+
+    # regression: release-audit-2026-09-23
+    async def test_count_tokens_redacts_before_connector(self, running_app, monkeypatch):
+        """count_tokens routes the prompt through PII redaction before any provider call.
+
+        Some connectors' count_tokens make a real upstream network call, so raw
+        prompt text must be redacted first.
+        """
+        from shared.security.content_filter import FilterResult
+
+        async def fake_filter_input(text, user_id=None, org_id=None, ip=None):
+            return FilterResult(
+                allowed=True,
+                action="redact",
+                violations=[],
+                filtered_text="[REDACTED:SSN]",
+                auditor_used=False,
+            )
+
+        monkeypatch.setattr(
+            proxy_main.proxy_server.content_filter, "filter_input", fake_filter_input
+        )
+        monkeypatch.setattr(
+            proxy_main.proxy_server.request_router,
+            "select_provider",
+            lambda model: ("stub", model),
+        )
+
+        captured: dict = {}
+        stub = proxy_main.proxy_server.llm_manager.connectors["stub"]
+
+        async def capturing_count_tokens(messages, model=None, **kwargs):
+            captured["messages"] = messages
+            return 12
+
+        monkeypatch.setattr(stub, "count_tokens", capturing_count_tokens)
+
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages/count_tokens",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "my ssn is 123-45-6789"}],
+            },
+        )
+        assert resp.status_code == 200
+        sent = json.dumps(captured["messages"])
+        # The connector saw the REDACTED text, never the raw secret.
+        assert "123-45-6789" not in sent
+        assert "[REDACTED:SSN]" in sent
+
+    # regression: release-audit-2026-09-23
+    async def test_tokens_metric_carries_no_per_user_label(self, running_app, monkeypatch):
+        """waddleai_tokens_total must not be labelled by raw user_id (unbounded cardinality)."""
+        captured: dict = {}
+
+        def capturing_record_llm_request(provider, model, status, token_usage):
+            captured["token_usage"] = token_usage
+
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics, "record_llm_request", capturing_record_llm_request
+        )
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert "user" not in captured["token_usage"]  # per-user label removed
+        assert "organization" in captured["token_usage"]  # bounded org label kept
+
+    # regression: release-audit-2026-09-23
+    async def test_chat_error_log_uses_tokenized_identity_not_username(
+        self, running_app, monkeypatch
+    ):
+        """The chat error path logs the tokenized id/api_key_id, never the raw username."""
+        errors: list = []
+
+        def capture_error(event, **kw):
+            errors.append((event, kw))
+
+        async def boom(ctx):
+            raise RuntimeError("dispatch exploded")
+
+        monkeypatch.setattr(proxy_main.proxy_server.pipeline, "run", boom)
+        monkeypatch.setattr(proxy_main.logger, "error", capture_error)
+
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 500
+        chat_err = [kw for ev, kw in errors if ev == "Chat completion failed"]
+        assert chat_err, "expected a 'Chat completion failed' error log"
+        kw = chat_err[0]
+        assert "username" not in kw and "user" not in kw  # no raw username field
+        assert "user_id" in kw
+
+    # regression: release-audit-2026-09-23
+    def test_caller_identity_has_no_username_field(self):
+        """The gRPC identity carries UUID/id only -- raw username never propagates."""
+        names = {f.name for f in dataclasses.fields(CallerIdentity)}
+        assert "username" not in names
+        assert {"user_id", "organization_id"} <= names
+
+    # regression: release-audit-2026-09-23
+    async def test_chat_completions_sheds_with_429_when_at_capacity(self, running_app, monkeypatch):
+        """A full concurrency limiter makes the dispatch endpoint return 429."""
+        from proxy.apps.proxy_server.main import ConcurrencyLimiter
+
+        # A limit of 1 that is already fully occupied: the next request is shed.
+        full = ConcurrencyLimiter(limit=1)
+        assert full.try_enter() is True  # occupy the only slot
+        monkeypatch.setattr(proxy_main.proxy_server, "request_limiter", full)
+
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 429
+        body = await resp.get_json()
+        assert body["error"]["type"] == "overloaded_error"
+        # regression: ops O10 follow-up -- the shed response now advertises Retry-After.
+        assert int(resp.headers["Retry-After"]) > 0
+
+    # regression: ops O10 follow-up
+    async def test_overload_retry_after_is_env_configurable(self, running_app, monkeypatch):
+        """PROXY_OVERLOAD_RETRY_AFTER_SECONDS controls the advertised Retry-After value."""
+        from proxy.apps.proxy_server.main import ConcurrencyLimiter
+
+        monkeypatch.setitem(proxy_main.proxy_server.config, "overload_retry_after_seconds", 7)
+        full = ConcurrencyLimiter(limit=1)
+        assert full.try_enter() is True
+        monkeypatch.setattr(proxy_main.proxy_server, "request_limiter", full)
+
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "7"
+
+    # regression: release-audit-2026-09-23
+    async def test_chat_completions_allows_within_capacity(self, running_app, monkeypatch):
+        """With free slots the endpoint serves normally and releases the slot."""
+        limiter = proxy_main.ConcurrencyLimiter(limit=5)
+        monkeypatch.setattr(proxy_main.proxy_server, "request_limiter", limiter)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert limiter.active == 0  # slot released in finally
+
+    # regression: release-audit-2026-09-23 / gh-216
+    async def test_meter_stage_wired_behind_metering_flag(self, running_app):
+        """The assembled pipeline gates MeterStage behind waddleai.metering (default OFF)."""
+        from proxy.apps.proxy_server.pipeline import METERING_FLAG
+
+        meter = next(s for s in proxy_main.proxy_server.pipeline.stages if s.name == "meter")
+        assert meter.flag == METERING_FLAG  # explicit disable, not a silent dead gate (gh-216)
+
+
+# ---------------------------------------------------------------------------
+# Release-audit-2026-10-02 (ops O1-a/O1-c/O4/O6/O10): bounded endpoint
+# labels, LLM/provider latency histogram, body-size cap, and
+# ConcurrencyLimiter observability.
+# ---------------------------------------------------------------------------
+
+
+class TestAfterRequestMetricsEndpointLabel:
+    """after_request_metrics() labels `endpoint` with the matched route TEMPLATE (ops O1-a)."""
+
+    async def test_static_route_uses_its_own_path_as_template(self, running_app, monkeypatch):
+        """A static route's template is just its own path."""
+        calls = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics, "record_request", lambda **kw: calls.append(kw)
+        )
+        client = running_app.test_client()
+        resp = await client.get("/healthz")
+        assert resp.status_code == 200
+        assert calls[-1]["endpoint"] == "/healthz"
+
+    async def test_parametrized_route_uses_template_not_concrete_id(self, running_app, monkeypatch):
+        """DELETE /mem0/memories/<id> records the route template, never the concrete id.
+
+        Regardless of what status code the handler itself returns (memory
+        manager may not be wired in this fixture), the metrics middleware
+        must never see the raw id in the `endpoint` label -- that was the
+        exact unbounded-cardinality bug (release-audit-2026-10-02, ops O1-a).
+        mem0_bp is mounted at the `/mem0` url_prefix (see mem0_api.py).
+        """
+        calls = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics, "record_request", lambda **kw: calls.append(kw)
+        )
+        client = running_app.test_client()
+        await client.delete("/mem0/memories/999999999", headers=_bearer_headers())
+        assert calls[-1]["endpoint"] == "/mem0/memories/<memory_id>"
+        assert "999999999" not in calls[-1]["endpoint"]
+
+    async def test_unmatched_route_falls_back_to_unmatched_label(self, running_app, monkeypatch):
+        """A 404 (no route matched at all, post-auth) records the bounded `unmatched` literal."""
+        calls = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics, "record_request", lambda **kw: calls.append(kw)
+        )
+        client = running_app.test_client()
+        resp = await client.get("/this-route-does-not-exist-at-all", headers=_bearer_headers())
+        assert resp.status_code == 404
+        assert calls[-1]["endpoint"] == "unmatched"
+
+
+class TestLlmLatencyWiring:
+    """chat_completions()/claude_messages() call record_llm_latency on both success and failure."""
+
+    async def test_chat_completions_records_success_latency(self, running_app, monkeypatch):
+        """A successful dispatch records status="success" with the resolved provider/model."""
+        captured = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_llm_latency",
+            lambda **kw: captured.append(kw),
+        )
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert len(captured) == 1
+        assert captured[0]["status"] == "success"
+        assert captured[0]["provider"] == "stub"
+        assert isinstance(captured[0]["duration"], float)
+
+    async def test_chat_completions_records_error_latency_on_blocked_dispatch(
+        self, running_app, monkeypatch
+    ):
+        """A blocked pipeline run with ctx.provider already set still records latency as an error.
+
+        DispatchStage sets ctx.provider before any of its failure branches
+        run, so a dispatch failure is exactly as measurable as a success
+        (release-audit-2026-10-02, ops O1-c) -- previously only the 2xx
+        path was ever recorded at all.
+        """
+        captured = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_llm_latency",
+            lambda **kw: captured.append(kw),
+        )
+
+        async def fake_run(ctx):
+            ctx.blocked = True
+            ctx.status_code = 502
+            ctx.block_reason = "provider_error_502"
+            ctx.provider = "stub"
+            ctx.model = "gpt-3.5-turbo"
+            return ctx
+
+        monkeypatch.setattr(proxy_main.proxy_server.pipeline, "run", fake_run)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 502
+        assert captured == [
+            {
+                "provider": "stub",
+                "model": "gpt-3.5-turbo",
+                "status": "error",
+                "duration": captured[0]["duration"],
+            }
+        ]
+
+    async def test_chat_completions_skips_latency_when_no_provider_was_selected(
+        self, running_app, monkeypatch
+    ):
+        """A pre-dispatch block (no provider ever selected) records no latency sample."""
+        captured = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_llm_latency",
+            lambda **kw: captured.append(kw),
+        )
+
+        async def fake_run(ctx):
+            ctx.blocked = True
+            ctx.status_code = 503
+            ctx.block_reason = "no_available_providers"
+            # ctx.provider stays None -- DispatchStage never reached selection.
+            return ctx
+
+        monkeypatch.setattr(proxy_main.proxy_server.pipeline, "run", fake_run)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 503
+        assert captured == []
+
+    async def test_claude_messages_records_success_latency(self, running_app, monkeypatch):
+        """The Anthropic-shape endpoint records latency symmetrically with chat_completions."""
+        captured = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_llm_latency",
+            lambda **kw: captured.append(kw),
+        )
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(captured) == 1
+        assert captured[0]["status"] == "success"
+
+    async def test_claude_messages_records_error_latency_on_blocked_dispatch(
+        self, running_app, monkeypatch
+    ):
+        """Symmetric with chat_completions' blocked+provider-set latency recording."""
+        captured = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_llm_latency",
+            lambda **kw: captured.append(kw),
+        )
+
+        async def fake_run(ctx):
+            ctx.blocked = True
+            ctx.status_code = 504
+            ctx.block_reason = "provider_error_504"
+            ctx.provider = "stub"
+            ctx.model = "claude-3-sonnet-20240229"
+            return ctx
+
+        monkeypatch.setattr(proxy_main.proxy_server.pipeline, "run", fake_run)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 504
+        assert captured and captured[0]["status"] == "error" and captured[0]["provider"] == "stub"
+
+
+class TestMaxContentLength:
+    """app.config["MAX_CONTENT_LENGTH"] (ops O6): oversized bodies get a 413, proxy error shape."""
+
+    async def test_oversized_body_returns_413_with_standard_envelope(
+        self, running_app, monkeypatch
+    ):
+        """A body over the configured cap is rejected before any route handler runs.
+
+        Quart's test client doesn't set a Content-Length header for its
+        `json=` convenience kwarg (it transfers the body unframed), so
+        `_enforce_max_body_size`'s header check -- the thing that keeps a
+        real oversized request from ever reaching chat_completions()'s own
+        broad `except Exception` -- never fires without one. A raw `data=`
+        payload with an explicit Content-Length mirrors what every real
+        HTTP client sends for a bounded JSON body.
+        """
+        monkeypatch.setitem(proxy_main.app.config, "MAX_CONTENT_LENGTH", 64)
+        payload = json.dumps(
+            {"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "x" * 1000}]}
+        ).encode()
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                **_bearer_headers(),
+                "Content-Type": "application/json",
+                "Content-Length": str(len(payload)),
+            },
+            data=payload,
+        )
+        assert resp.status_code == 413
+        body = await resp.get_json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "too large" in body["error"]["message"].lower()
+
+    async def test_body_within_limit_is_unaffected(self, running_app, monkeypatch):
+        """The default cap (10 MiB) never interferes with a normal small request."""
+        monkeypatch.setitem(proxy_main.app.config, "MAX_CONTENT_LENGTH", 10 * 1024 * 1024)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+
+
+class TestConcurrencyLimiterObservability:
+    """ConcurrencyLimiter wiring into the inflight gauge / rejections counter (ops O10)."""
+
+    async def test_successful_request_updates_inflight_gauge_and_releases_it(
+        self, running_app, monkeypatch
+    ):
+        """The gauge reflects the reserved slot during the request and 0 again after release."""
+        observed = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "set_inflight_requests",
+            lambda count: observed.append(count),
+        )
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert observed == [1, 0]  # entered (1 active), then released (0 active)
+
+    async def test_shed_request_increments_rejection_counter(self, running_app, monkeypatch):
+        """A 429-shed request increments the bounded, caller-literal rejection counter."""
+        from proxy.apps.proxy_server.main import ConcurrencyLimiter
+
+        full = ConcurrencyLimiter(limit=1)
+        assert full.try_enter() is True  # occupy the only slot
+        monkeypatch.setattr(proxy_main.proxy_server, "request_limiter", full)
+        rejections = []
+        monkeypatch.setattr(
+            proxy_main.proxy_server.metrics,
+            "record_concurrency_rejection",
+            lambda **kw: rejections.append(kw),
+        )
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_bearer_headers(),
+            json={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 429
+        assert rejections == [{"endpoint": "/v1/chat/completions"}]
+
+    async def test_claude_messages_sheds_with_429_when_at_capacity(self, running_app, monkeypatch):
+        """/v1/messages sheds load identically to /v1/chat/completions (symmetric coverage)."""
+        from proxy.apps.proxy_server.main import ConcurrencyLimiter
+
+        full = ConcurrencyLimiter(limit=1)
+        assert full.try_enter() is True
+        monkeypatch.setattr(proxy_main.proxy_server, "request_limiter", full)
+        client = running_app.test_client()
+        resp = await client.post(
+            "/v1/messages",
+            headers=_bearer_headers(),
+            json={
+                "model": "claude-3-sonnet-20240229",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 429
+        body = await resp.get_json()
+        assert body["error"]["type"] == "overloaded_error"
+
+
+class TestValkeyClientPoolBounds:
+    """redis.from_url(...) call sites apply bounded pool kwargs (ops O4).
+
+    Both call sites (`ProxyServer.startup()`'s `memory_valkey` and
+    `_build_pipeline()`'s shared `valkey`) pass the identical
+    `**_valkey_client_kwargs()` -- the `startup()` site isn't independently
+    re-exercisable here (REDIS_URL="" in this fixture's env makes it raise
+    and fall back to None, and re-running all of startup() just to test one
+    line isn't worth the cost), so this class proves the shared helper
+    itself (`test_valkey_client_kwargs_...`) and one live call site
+    (`_build_pipeline()`'s, below) -- source review confirms the other site
+    uses the same helper identically.
+    """
+
+    def test_valkey_client_kwargs_are_env_tunable_with_sane_defaults(self, monkeypatch):
+        """Every knob reads its own env var and falls back to a sane default."""
+        for key in (
+            "PROXY_VALKEY_MAX_CONNECTIONS",
+            "PROXY_VALKEY_SOCKET_TIMEOUT_SECONDS",
+            "PROXY_VALKEY_SOCKET_CONNECT_TIMEOUT_SECONDS",
+            "PROXY_VALKEY_HEALTH_CHECK_INTERVAL_SECONDS",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        kwargs = proxy_main._valkey_client_kwargs()
+        assert kwargs == {
+            "max_connections": 50,
+            "socket_timeout": 5.0,
+            "socket_connect_timeout": 5.0,
+            "health_check_interval": 30,
+        }
+
+        monkeypatch.setenv("PROXY_VALKEY_MAX_CONNECTIONS", "25")
+        assert proxy_main._valkey_client_kwargs()["max_connections"] == 25
+
+    async def test_build_pipeline_token_budget_valkey_client_has_bounded_pool(
+        self, running_app, monkeypatch
+    ):
+        """The TokenBudgetStage's real (non-mock) Valkey client has the bounded pool.
+
+        Forces the "production" metering branch (same technique as
+        `test_non_test_mode_uses_real_metering_buffer`) with a resolvable
+        REDIS_URL so `_build_pipeline()`'s `valkey = redis.from_url(...)`
+        actually succeeds instead of falling back to None.
+        """
+        monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+        monkeypatch.setattr(proxy_main, "_TEST_MODE", False)
+        pipeline = proxy_main.proxy_server._build_pipeline()
+        token_stage = next(s for s in pipeline.stages if s.name == "token_budget")
+        valkey = token_stage.token_limiter.valkey
+        assert valkey is not None
+        assert (
+            valkey.connection_pool.max_connections
+            == proxy_main._valkey_client_kwargs()["max_connections"]
+        )
+
+
+class _FakeQuotaEngine:
+    """Records reserve/reconcile/release; returns a programmed reserve outcome."""
+
+    def __init__(self, outcome):
+        self.outcome, self.reserved, self.reconciled, self.released = outcome, [], [], []
+        self.token_manager = proxy_main.proxy_server.token_manager
+
+    async def reserve(self, user, model, messages):
+        self.reserved.append(model)
+        return self.outcome
+
+    async def reconcile(self, reservation, **kw):
+        self.reconciled.append((reservation, kw))
+
+    async def release(self, reservation):
+        self.released.append(reservation)
+
+
+class TestPooledQuotaWiring:
+    """QuotaStage + the _finalize reconcile hook, end to end through the real Quart app."""
+
+    @staticmethod
+    def _arm(monkeypatch, outcome, flag="1"):
+        """Install a fake engine on the stage and server, set the flag, reset the flag cache."""
+        fake = _FakeQuotaEngine(outcome)
+        stage = next(s for s in proxy_main.proxy_server.pipeline.stages if s.name == "quota")
+        monkeypatch.setattr(stage, "engine", fake)
+        monkeypatch.setattr(proxy_main.proxy_server, "quota_engine", fake)
+        monkeypatch.setenv("WADDLEAI_FLAG_POOLED_QUOTA", flag)
+        proxy_main.proxy_server.features._cache.clear()
+        return fake
+
+    async def _post(self, running_app):
+        """POST a minimal authenticated chat completion."""
+        payload = {"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}]}
+        return await running_app.test_client().post(
+            "/v1/chat/completions", headers=_bearer_headers(), json=payload
+        )
+
+    async def test_denied_request_is_429_and_never_reconciled(self, running_app, monkeypatch):
+        """A quota deny answers 429 with the stable message; nothing is reconciled."""
+        from shared.quota.types import QuotaOutcome
+
+        fake = self._arm(monkeypatch, QuotaOutcome(blocked=True, reason="quota_exhausted"))
+        resp = await self._post(running_app)
+        body = await resp.get_json()
+        assert resp.status_code == 429
+        assert body["error"]["message"] == "Token quota exhausted for the current billing cycle"
+        assert fake.reconciled == []
+
+    async def test_admitted_request_is_reconciled_once_with_actual_credits(
+        self, running_app, monkeypatch
+    ):
+        """_finalize reconciles the reservation with the credits process_usage computed."""
+        from shared.quota.types import QuotaOutcome, QuotaReservation
+
+        res = QuotaReservation("rid", 1, 1, 1, 0, 5, 5, 0, "gpt-3.5-turbo")
+        fake = self._arm(monkeypatch, QuotaOutcome(blocked=False, reservation=res))
+        resp = await self._post(running_app)
+        body = await resp.get_json()
+        assert resp.status_code == 200
+        ((reservation, kw),) = fake.reconciled
+        assert reservation is res and fake.released == []
+        assert kw["actual_credits"] == body["usage"]["waddleai_tokens"]
+        assert kw["provider"] not in ("", "unknown") and kw["cache_hit"] is False
+
+    async def test_reconcile_failure_does_not_fail_the_response(self, running_app, monkeypatch):
+        """An engine that raises on reconcile still yields the user's 200."""
+        from shared.quota.types import QuotaOutcome, QuotaReservation
+
+        res = QuotaReservation("rid", 1, 1, 1, 0, 5, 5, 0, "gpt-3.5-turbo")
+        fake = self._arm(monkeypatch, QuotaOutcome(blocked=False, reservation=res))
+
+        async def _boom(reservation, **kw):
+            raise RuntimeError("valkey down")
+
+        monkeypatch.setattr(fake, "reconcile", _boom)
+        resp = await self._post(running_app)
+        assert resp.status_code == 200
+
+    async def test_finalize_error_after_dispatch_charges_actual_not_refund(
+        self, running_app, monkeypatch
+    ):
+        """Usage processing failing AFTER tokens were consumed reconciles actual, never releases."""
+        from shared.quota.types import QuotaOutcome, QuotaReservation
+
+        res = QuotaReservation("rid", 1, 1, 1, 0, 5, 5, 0, "gpt-3.5-turbo")
+        fake = self._arm(monkeypatch, QuotaOutcome(blocked=False, reservation=res))
+
+        def _boom(*a, **k):
+            raise RuntimeError("usage db down")
+
+        monkeypatch.setattr(proxy_main.proxy_server.token_manager, "process_usage", _boom)
+        await self._post(running_app)
+        ((reservation, kw),) = fake.reconciled
+        assert reservation is res and fake.released == []
+        assert kw["actual_credits"] > 0 and kw["cache_hit"] is False
+
+    async def test_flag_off_never_reserves(self, running_app, monkeypatch):
+        """With waddleai.pooled_quota OFF the engine is never consulted and the request succeeds."""
+        from shared.quota.types import QuotaOutcome
+
+        fake = self._arm(
+            monkeypatch, QuotaOutcome(blocked=True, reason="quota_exhausted"), flag="0"
+        )
+        resp = await self._post(running_app)
+        assert resp.status_code == 200 and fake.reserved == []

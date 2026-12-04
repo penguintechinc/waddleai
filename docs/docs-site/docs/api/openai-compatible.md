@@ -65,15 +65,15 @@ Prefix the `model` field with a provider name to pin **both** the provider and t
 ```python
 model = "anthropic:claude-opus-5-1m"  # this model, from Anthropic directly
 model = "bedrock:claude-opus-5-1m"  # the same model, via AWS Bedrock
-model = "ollama:gemma4:e2b"  # local Ollama
-model = "gemma4:e2b"  # no provider pinned — WaddleAI routes
+model = "ollama:gemma4:e4b"  # local Ollama
+model = "gemma4:e4b"  # no provider pinned — WaddleAI routes
 ```
 
 This matters because naming a model does not determine who serves it. The same Claude model is reachable through Anthropic direct, AWS Bedrock and GCP Vertex, each with different data residency, contractual terms, quota pools and pricing. Without a pin, WaddleAI chooses.
 
 It works in the plain `model` field rather than a header, so any OpenAI-compatible SDK supports it with no special handling.
 
-**Parsing**: the prefix is treated as a provider **only if it exactly matches a known provider** — `openai`, `anthropic`, `ollama`, `llamacpp`, `gemini`, `bedrock`, `azure_openai`, `cohere`, `xai` — and only the first colon is split on. Otherwise the whole string is the model name. That rule is why `gemma4:e2b` still resolves as a model: Ollama tags contain colons natively, and there is no provider called `gemma4`.
+**Parsing**: the prefix is treated as a provider **only if it exactly matches a known provider** — `openai`, `anthropic`, `ollama`, `llamacpp`, `gemini`, `bedrock`, `azure_openai`, `cohere`, `xai` — and only the first colon is split on. Otherwise the whole string is the model name. That rule is why `gemma4:e4b` still resolves as a model: Ollama tags contain colons natively, and there is no provider called `gemma4`.
 
 **A pin disables substitution.** If the pinned provider is unavailable the request fails with a typed error rather than being served by another provider — pinning is usually a data-residency or contractual decision, and silently substituting would fail open on exactly that constraint. Org allow-lists and capability checks still apply; a pin cannot reach a provider your org is not permitted to use.
 
@@ -159,6 +159,26 @@ data: {"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1699896916
 
 data: [DONE]
 ```
+
+This is a genuine live stream end-to-end: `data: ...` frames are forwarded to the
+client as the upstream provider produces them (`Content-Type: text/event-stream`,
+`Cache-Control: no-cache`, `X-Accel-Buffering: no`), not buffered and sent as a single
+blob. PII/sensitive-content output filtering and billing still run once the stream
+completes, so a filtered or blocked response can only be caught after the fact for
+already-streamed content — the same tradeoff every other LLM gateway's streaming makes.
+`POST /v1/messages` streams the equivalent Anthropic SSE event sequence
+(`message_start` → `content_block_start` → `content_block_delta` (`text_delta`) →
+`content_block_stop` → `message_delta` → `message_stop`) instead of
+`chat.completion.chunk` framing.
+
+A mid-stream upstream failure ends the response with one terminal error event
+(`data: {"error": {...}}` for `/v1/chat/completions`, an `event: error` frame for
+`/v1/messages`) and closes the connection — no `[DONE]`/`message_stop` follows an error.
+
+Operators can force the legacy fully-buffered-JSON behavior for `stream: true`
+requests (pre-streaming behavior, useful as a rollback lever) via the
+`waddleai.disable-sse-streaming` PostHog flag — unset/OFF (the default) means true
+streaming is active.
 
 ## Models
 
@@ -280,6 +300,8 @@ There is no `GET /api/security/threats` endpoint — no security-alerts API exis
 
 Per-org request-rate limiting is enforced at the network layer via a Cilium `CiliumEnvoyConfig` local-rate-limit filter (`services/management/app/services/cilium_policy.py`), not inside the application. The proxy does **not** emit `X-RateLimit-*` response headers — do not build client logic around them. Token budgets (daily/monthly, per key/user/org) are enforced in-app via `TokenBudgetStage` and surface as a `429` with `error.message` describing the exceeded limit (see Error Responses above); there is no dedicated requests-per-minute counter independent of Cilium's edge enforcement.
 
+> **Known gap (gh-216):** `TokenBudgetStage` and `MeterStage` both gate on `ctx.user.vkey_id`, which the current `UserContext` never carries, so token-budget enforcement and usage metering are effectively **inert** today. `MeterStage` is now explicitly gated OFF behind the `waddleai.metering` PostHog flag (default OFF) rather than left as a silent dead gate; `TokenBudgetStage` shares the same root cause and its fix is deferred under the same issue. Do not rely on in-app token-budget `429`s until gh-216 lands.
+
 ## Error Codes
 
 | Status | Meaning |
@@ -288,12 +310,12 @@ Per-org request-rate limiting is enforced at the network layer via a Cilium `Cil
 | 401 | Missing/invalid Authorization header or API key |
 | 403 | Missing organization/tenant context, or admin permission required |
 | 404 | Unknown route (includes `/v1/completions`, `/v1/embeddings` — not implemented) |
-| 429 | Token/quota budget exceeded |
+| 429 | Token/quota budget exceeded, or the proxy shed the request under load (`error.type: "overloaded_error"`) |
 | 500 | Internal server error |
 | 502 | Upstream LLM provider error |
 | 504 | Upstream LLM provider timeout |
 
-There is no separate machine-readable `error.type`/`error.code` taxonomy (e.g. `quota_exceeded`, `invalid_api_key`) — `error.type` is always the literal string `"error"`; branch on HTTP status instead.
+There is no separate machine-readable `error.type`/`error.code` taxonomy (e.g. `quota_exceeded`, `invalid_api_key`) — `error.type` is always the literal string `"error"`, except the load-shed `429` above (`"overloaded_error"`); branch on HTTP status for everything else. The load-shed `429` always carries a `Retry-After` header (seconds, env-configurable via `PROXY_OVERLOAD_RETRY_AFTER_SECONDS`, default `1`) — honor it before retrying.
 
 ## Best Practices
 

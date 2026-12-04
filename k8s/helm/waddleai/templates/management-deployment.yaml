@@ -8,7 +8,17 @@ metadata:
     {{- include "waddleai.labels" . | nindent 4 }}
     app.kubernetes.io/component: management
 spec:
+  {{- if .Values.migrations.enabled }}
+  # Must exceed the wait-for-schema-head gate timeout so the gate's own message surfaces.
+  progressDeadlineSeconds: {{ add (int .Values.migrations.waitForHead.timeoutSeconds) 300 }}
+  {{- end }}
+  # Omitted entirely when autoscaling is enabled -- otherwise every `helm
+  # upgrade` resets replicas back to replicaCount and fights the HPA's own
+  # scaling decisions (see authoring-helm-charts skill: "HPA fighting a
+  # pinned replica count").
+  {{- if not .Values.management.autoscaling.enabled }}
   replicas: {{ .Values.management.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "waddleai.selectorLabels" . | nindent 6 }}
@@ -24,6 +34,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "waddleai.serviceAccountName" . }}
+      {{- with .Values.management.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ . }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
@@ -53,10 +66,17 @@ spec:
             capabilities:
               drop:
                 - ALL
+        {{- include "waddleai.waitForSchemaHead" . | nindent 8 }}
       containers:
         - name: management
+          # trivy KSV-0014. readOnlyRootFilesystem is forced on here rather
+          # than in values.yaml because .Values.securityContext is shared with
+          # migration-job.yaml; the writable paths this service needs are
+          # mounted as emptyDir below. Operators can still override the whole
+          # context via .Values.management.securityContext.
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- $ctx := mergeOverwrite (deepCopy .Values.securityContext) (dict "readOnlyRootFilesystem" true) (.Values.management.securityContext | default dict) }}
+            {{- toYaml $ctx | nindent 12 }}
           image: {{ include "waddleai.management.image" . }}
           imagePullPolicy: {{ .Values.management.image.pullPolicy }}
           ports:
@@ -74,6 +94,11 @@ spec:
               value: "6379"
             - name: REDIS_URL
               value: "redis://{{ include "waddleai.fullname" . }}-valkey:6379/0"
+            # O9: drives services/management/Dockerfile's CMD
+            # (`hypercorn ... --workers ${HYPERCORN_WORKERS}`) -- was a
+            # hardcoded `--workers 2`.
+            - name: HYPERCORN_WORKERS
+              value: {{ .Values.management.workers | default 2 | quote }}
             {{- with include "waddleai.publicHost" . }}
             - name: WADDLEAI_PUBLIC_HOST
               value: {{ . | quote }}
@@ -86,6 +111,12 @@ spec:
                   key: {{ .key }}
             {{- end }}
             {{- if .Values.ollama.enabled }}
+            # Canonical Ollama endpoint (config-hygiene ops-audit 2026-10-09;
+            # see docs/deployment/CONFIGURATION.md "Ollama endpoints" table).
+            # OLLAMA_HOST kept alongside, DEPRECATED, for any consumer not
+            # yet migrated to the canonical/legacy resolver chain.
+            - name: WADDLEAI_OLLAMA_URL
+              value: "http://{{ include "waddleai.fullname" . }}-ollama:{{ .Values.ollama.service.port }}"
             - name: OLLAMA_HOST
               value: "http://{{ include "waddleai.fullname" . }}-ollama:{{ .Values.ollama.service.port }}"
             {{- end }}
@@ -123,8 +154,48 @@ spec:
             timeoutSeconds: {{ .Values.management.readinessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.management.readinessProbe.failureThreshold }}
           {{- end }}
+          {{- if .Values.management.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.management.startupProbe.httpGet.path }}
+              port: {{ .Values.management.startupProbe.httpGet.port }}
+            initialDelaySeconds: {{ .Values.management.startupProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.management.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.management.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.management.startupProbe.failureThreshold }}
+          {{- end }}
+          {{- with .Values.management.preStopSleepSeconds }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ . }}"]
+          {{- end }}
           resources:
             {{- toYaml .Values.management.resources | nindent 12 }}
+          # Writable paths under a read-only root filesystem. /tmp is load
+          # bearing: app/services/coderag_worker.py works out of
+          # tempfile.gettempdir(). The other three are the directories the
+          # image creates and chowns to the app user at build time
+          # (services/management/Dockerfile), i.e. the image's own declaration
+          # of what it expects to write at runtime.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: app-logs
+              mountPath: /app/logs
+            - name: app-databases
+              mountPath: /app/databases
+            - name: app-config-marchproxy
+              mountPath: /app/config/marchproxy
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: app-logs
+          emptyDir: {}
+        - name: app-databases
+          emptyDir: {}
+        - name: app-config-marchproxy
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

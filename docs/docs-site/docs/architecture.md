@@ -38,7 +38,7 @@ WaddleAI is a sophisticated LLM proxy server with intelligent routing, memory in
 │  └─────────────────────────────────────────────────────────────┘ │
 │  ┌─────────────────────────────────────────────────────────────┐ │
 │  │  Intelligent Routing Layer                                  │ │
-│  │  ● Routing LLM (llama3.2:1b / o1-mini)                    │ │
+│  │  ● Routing LLM (gemma4:e4b minimum / o1-mini)              │ │
 │  │  ● Redis-based routing instructions                        │ │
 │  │  ● Request classification (programming, analysis, chat)    │ │
 │  │  ● Model selection hierarchy (request → key → user → org)  │ │
@@ -59,7 +59,7 @@ WaddleAI is a sophisticated LLM proxy server with intelligent routing, memory in
      │              │              │              │
      ▼              ▼              ▼              ▼
 ┌─────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────┐
-│ Redis   │  │ PostgreSQL│  │ ChromaDB │  │ LLM Providers│
+│ Redis   │  │ PostgreSQL│  │ pgvector │  │ LLM Providers│
 │ Cache   │  │ Database  │  │ (mem0)   │  │ ● OpenAI     │
 │         │  │           │  │          │  │ ● Anthropic  │
 │ Routing │  │ Users     │  │ Memory   │  │ ● Ollama     │
@@ -111,7 +111,7 @@ WaddleAI is a sophisticated LLM proxy server with intelligent routing, memory in
 **Purpose**: Smart model selection based on request type
 
 **Components**:
-- **Routing LLM**: Fast model (llama3.2:1b or o1-mini) for classification
+- **Routing LLM**: Fast model (gemma4:e4b minimum, or o1-mini) for classification
 - **Redis Cache**: Stores routing instructions and decisions
 - **Classification Engine**: Analyzes requests to determine type
 - **Model Selection Hierarchy**:
@@ -129,7 +129,7 @@ Analysis query → GPT-4
 Simple chat → Ollama (local, fast)
 ```
 
-### 4. Memory Integration (mem0 + ChromaDB)
+### 4. Memory Integration (mem0 + pgvector)
 
 **Purpose**: Context retention and conversation history
 
@@ -164,7 +164,9 @@ Simple chat → Ollama (local, fast)
 
 1. **Client Request** → Proxy Server
 2. **XDP Layer** (optional) → Packet filtering and rate limiting
-3. **Authentication** → API key validation
+3. **Authentication** → API key validation (Valkey-backed lookup cache in front of the
+   DB, keyed by the key's non-secret `key_id`; bcrypt verification still runs on every
+   request, hit or miss — see [API-Key Auth Cache](#api-key-auth-cache) below)
 4. **Security Scan** → Prompt injection detection
 5. **Quota Check** → Verify user/org limits
 6. **Model Selection**:
@@ -174,7 +176,7 @@ Simple chat → Ollama (local, fast)
    - Use routing LLM if needed
 7. **Provider Request** → Send to selected LLM
 8. **Response Processing** → Token counting, logging
-9. **Memory Storage** → Save to ChromaDB (if enabled)
+9. **Memory Storage** → Save to pgvector (if enabled)
 10. **Client Response** → Return to client
 
 ### Token Tracking Flow
@@ -192,6 +194,32 @@ WaddleAI Tokens: 1500 × 1.2 (markup) = 1800
 LLM Tokens: 1500 (actual)
 Cost: $0.015 (calculated)
 ```
+
+### API-Key Auth Cache
+
+**Purpose**: Keep the proxy's hottest data-plane read (verifying a `wa-`/`sk-`
+API key on every request) off the Hypercorn event loop and off the database
+on repeat traffic.
+
+**Design**:
+- The DB lookup and the bcrypt verify both run on a dedicated, bounded
+  `ThreadPoolExecutor` (`PROXY_AUTH_EXECUTOR_WORKERS`, default 8) — never
+  inline on the request coroutine, and never the default `asyncio.to_thread`
+  pool shared with the rest of the process.
+- A Valkey-backed cache fronts the DB read, keyed by the key's non-secret
+  `key_id` segment (never the secret, never a hash of it). A cache hit still
+  bcrypt-verifies the request's secret against the cached hash — only the DB
+  round trip is skipped. Falls back to an in-process cache when Valkey is
+  unreachable; never fails open to "allowed."
+- `last_used` is written at most once per key per
+  `PROXY_AUTH_LAST_USED_INTERVAL_SECONDS` (default 60s), in the background —
+  never on the request path.
+- Kill switch: the `waddleai.disable-auth-cache` feature flag bypasses the
+  cache (DB lookup still executor-offloaded); unseen/OFF keeps the cache on.
+- Revocation: `DELETE /api/v1/proxy-keys/{key_id}` on the management API
+  disables the key and best-effort-invalidates its Valkey entry. The cache
+  TTL (`PROXY_AUTH_CACHE_TTL_SECONDS`, default 60s) bounds the worst-case
+  staleness when that invalidation itself cannot reach Valkey.
 
 ## Security Architecture
 
@@ -211,7 +239,7 @@ WaddleAI's LLM proxy architecture introduces threat vectors beyond traditional w
 
 | Threat | Component at Risk | Status |
 |--------|------------------|--------|
-| **Indirect Prompt Injection** | mem0/ChromaDB memory injection | Requires hardening |
+| **Indirect Prompt Injection** | mem0/pgvector memory injection | Requires hardening |
 | **Semantic Cache Poisoning** | Redis routing cache | Requires hardening |
 | **Insecure Output Handling** | All LLM response paths | Requires output guardrail layer |
 
@@ -234,7 +262,7 @@ WaddleAI's LLM proxy architecture introduces threat vectors beyond traditional w
 docker-compose -f docker-compose.env.yml up
 ```
 
-**Includes**: All services, PostgreSQL, Redis, ChromaDB, Prometheus, Grafana
+**Includes**: All services, PostgreSQL, Redis, Prometheus, Grafana
 
 ### 2. Production (Kubernetes)
 
@@ -296,7 +324,7 @@ docker-compose -f docker-compose.env.yml up
 | **Management Portal** | py4web, Tailwind CSS, Alpine.js |
 | **Database** | PostgreSQL + PyDAL |
 | **Cache** | Redis |
-| **Memory** | ChromaDB + mem0 |
+| **Memory** | pgvector + mem0 |
 | **Acceleration** | XDP/eBPF, AF_XDP |
 | **Monitoring** | Prometheus, Grafana |
 | **Documentation** | MkDocs Material |

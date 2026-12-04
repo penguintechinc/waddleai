@@ -16,7 +16,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
@@ -30,8 +31,10 @@ if PROXY_SERVER_DIR not in sys.path:
     sys.path.insert(0, PROXY_SERVER_DIR)
 
 from proxy.apps.proxy_server.grpc_server import (  # noqa: E402
+    CALLER_CREDENTIAL_METADATA_KEY,
     SUPPORTED_API_VERSIONS,
     ApiVersionRouter,
+    CallerIdentity,
     GrpcAuthInterceptor,
     ServerComponents,
     WaddleAIServiceServicer,
@@ -42,10 +45,40 @@ from proxy.apps.proxy_server.grpc_server import (  # noqa: E402
     start_grpc_server,
     waddleai_pb2,
 )
-from shared.agents.security_agent import SecurityDecision  # noqa: E402
-from shared.agents.usage_tracker import UsageAck  # noqa: E402
-from shared.routing.grpc_adapter import RouteEvaluation  # noqa: E402
-from shared.utils.memory_integration import ConversationContext, MemoryEntry  # noqa: E402
+from shared.agents.security_agent import SecurityAgent, SecurityDecision  # noqa: E402
+from shared.agents.usage_tracker import UsageAck, UsageTracker  # noqa: E402
+from shared.routing.grpc_adapter import RouteEvaluation, RoutingEngineRouteEvaluator  # noqa: E402
+from shared.utils.memory_integration import (  # noqa: E402
+    ConversationContext,
+    MemoryEntry,
+    WaddleAIMemoryManager,
+)
+
+# ---------------------------------------------------------------------------
+# Verified-caller identity fixtures
+# ---------------------------------------------------------------------------
+
+#: Credential the default FakeServicerContext presents in call metadata.
+TEST_CREDENTIAL = "wa-test-credential"
+
+#: Identity the fake resolver derives from TEST_CREDENTIAL. Deliberately
+#: different from every user_id/organization_id the request bodies below
+#: carry, so any test that accidentally trusts the body fails loudly.
+TEST_IDENTITY = CallerIdentity(user_id=7001, organization_id=4200, api_key_id=555)
+
+
+def fake_identity_resolver(credential: str) -> CallerIdentity:
+    """Resolve TEST_CREDENTIAL to TEST_IDENTITY; reject anything else."""
+    if credential != TEST_CREDENTIAL:
+        raise ValueError(f"unknown credential: {credential}")
+    return TEST_IDENTITY
+
+
+def _components(**kwargs: Any) -> ServerComponents:
+    """Build ServerComponents with the fake identity resolver wired by default."""
+    kwargs.setdefault("identity_resolver", fake_identity_resolver)
+    return ServerComponents(**kwargs)
+
 
 # ---------------------------------------------------------------------------
 # Hand-written fakes (no spec-less MagicMock)
@@ -71,12 +104,24 @@ class AbortedError(Exception):
 
 
 class FakeServicerContext:
-    """Hand-written stand-in for grpc.ServicerContext (spec limited to used methods)."""
+    """Hand-written stand-in for grpc.ServicerContext (spec limited to used methods).
 
-    def __init__(self) -> None:
-        """Start with no status set."""
+    Defaults to carrying a per-caller credential in call metadata, matching a
+    correctly-configured AILB; pass ``metadata=[]`` to model a caller that
+    sends none.
+    """
+
+    def __init__(self, metadata: list[tuple[str, str]] | None = None) -> None:
+        """Start with no status set and the given (default: valid) call metadata."""
         self.code: grpc.StatusCode | None = None
         self.details: str | None = None
+        self._metadata: list[tuple[str, str]] = (
+            [(CALLER_CREDENTIAL_METADATA_KEY, TEST_CREDENTIAL)] if metadata is None else metadata
+        )
+
+    def invocation_metadata(self) -> list[tuple[str, str]]:
+        """Return the call metadata, as grpc.ServicerContext does."""
+        return self._metadata
 
     def set_code(self, code: grpc.StatusCode) -> None:
         """Record the status code the servicer set."""
@@ -207,6 +252,31 @@ class FakeMemoryManager:
         return self.context_result
 
 
+# ServerComponents' fields are typed against the concrete production classes
+# (no Protocol exists to type these hand-written fakes against structurally),
+# so each fake is cast at the _components() call boundary below.
+
+
+def _as_routing_agent(fake: FakeRoutingAgent) -> RoutingEngineRouteEvaluator:
+    """Cast: FakeRoutingAgent structurally stands in for RoutingEngineRouteEvaluator."""
+    return cast(RoutingEngineRouteEvaluator, fake)
+
+
+def _as_security_agent(fake: FakeSecurityAgent) -> SecurityAgent:
+    """Cast: FakeSecurityAgent structurally stands in for SecurityAgent."""
+    return cast(SecurityAgent, fake)
+
+
+def _as_usage_tracker(fake: FakeUsageTracker) -> UsageTracker:
+    """Cast: FakeUsageTracker structurally stands in for UsageTracker."""
+    return cast(UsageTracker, fake)
+
+
+def _as_memory_manager(fake: FakeMemoryManager) -> WaddleAIMemoryManager:
+    """Cast: FakeMemoryManager structurally stands in for WaddleAIMemoryManager."""
+    return cast(WaddleAIMemoryManager, fake)
+
+
 class _BareMemoryEntry:
     """Object with none of MemoryEntry's optional attributes -- exercises hasattr fallbacks."""
 
@@ -325,7 +395,7 @@ class TestEvaluateRoute:
 
     def test_unavailable_when_routing_agent_not_configured(self) -> None:
         """No routing_agent configured -> UNAVAILABLE and an empty response."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.EvaluateRoute(
@@ -346,7 +416,7 @@ class TestEvaluateRoute:
                 reasoning="complex prompt",
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(routing_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(routing_agent=_as_routing_agent(agent)))
         ctx = FakeServicerContext()
         request = waddleai_pb2.RouteRequest(
             api_version="v1", prompt="explain quantum computing", tool_type="general"
@@ -362,7 +432,7 @@ class TestEvaluateRoute:
     def test_internal_error_sets_status_and_empty_response(self) -> None:
         """Agent exception -> INTERNAL status and an empty RouteResponse."""
         agent = FakeRoutingAgent(exc=RuntimeError("engine down"))
-        servicer = WaddleAIServiceServicer(ServerComponents(routing_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(routing_agent=_as_routing_agent(agent)))
         ctx = FakeServicerContext()
 
         response = servicer.EvaluateRoute(
@@ -370,6 +440,7 @@ class TestEvaluateRoute:
         )
 
         assert ctx.code == grpc.StatusCode.INTERNAL
+        assert ctx.details is not None
         assert "engine down" in ctx.details
         assert response.recommended_model == ""
 
@@ -384,7 +455,7 @@ class TestEvaluateSecurity:
 
     def test_unavailable_when_security_agent_not_configured(self) -> None:
         """No security_agent configured -> UNAVAILABLE and an empty response."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.EvaluateSecurity(
@@ -406,7 +477,7 @@ class TestEvaluateSecurity:
                 matched_patterns=["ignore previous instructions"],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(security_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(security_agent=_as_security_agent(agent)))
         ctx = FakeServicerContext()
         request = waddleai_pb2.SecurityRequest(
             api_version="v1", raw_command="rm -rf /", tool_type="bash"
@@ -431,7 +502,7 @@ class TestEvaluateSecurity:
                 matched_patterns=[],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(security_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(security_agent=_as_security_agent(agent)))
         ctx = FakeServicerContext()
 
         response = servicer.EvaluateSecurity(
@@ -440,8 +511,8 @@ class TestEvaluateSecurity:
 
         assert response.threat_type == ""
 
-    def test_valid_numeric_user_id_is_parsed(self) -> None:
-        """Numeric string user_id is converted to int before being passed to the agent."""
+    def test_user_id_comes_from_the_verified_credential(self) -> None:
+        """user_id handed to the agent is the credential's, not the request body's."""
         agent = FakeSecurityAgent(
             result=SecurityDecision(
                 safe=True,
@@ -452,17 +523,17 @@ class TestEvaluateSecurity:
                 matched_patterns=[],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(security_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(security_agent=_as_security_agent(agent)))
         ctx = FakeServicerContext()
 
         servicer.EvaluateSecurity(
             waddleai_pb2.SecurityRequest(api_version="v1", raw_command="cmd", user_id="42"), ctx
         )
 
-        assert agent.calls[0]["user_id"] == 42
+        assert agent.calls[0]["user_id"] == TEST_IDENTITY.user_id
 
-    def test_non_numeric_user_id_falls_back_to_none(self) -> None:
-        """Non-numeric user_id string -> ValueError caught, user_id passed as None."""
+    def test_user_id_is_none_when_no_credential_is_presented(self) -> None:
+        """Without a credential the body's user_id is dropped, not parsed and trusted."""
         agent = FakeSecurityAgent(
             result=SecurityDecision(
                 safe=True,
@@ -473,11 +544,11 @@ class TestEvaluateSecurity:
                 matched_patterns=[],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(security_agent=agent))
-        ctx = FakeServicerContext()
+        servicer = WaddleAIServiceServicer(_components(security_agent=_as_security_agent(agent)))
+        ctx = FakeServicerContext(metadata=[])
 
         servicer.EvaluateSecurity(
-            waddleai_pb2.SecurityRequest(api_version="v1", raw_command="cmd", user_id="not-an-int"),
+            waddleai_pb2.SecurityRequest(api_version="v1", raw_command="cmd", user_id="42"),
             ctx,
         )
 
@@ -486,7 +557,7 @@ class TestEvaluateSecurity:
     def test_internal_error_sets_status_and_empty_response(self) -> None:
         """Agent exception -> INTERNAL status and an empty SecurityResponse."""
         agent = FakeSecurityAgent(exc=ValueError("scanner unavailable"))
-        servicer = WaddleAIServiceServicer(ServerComponents(security_agent=agent))
+        servicer = WaddleAIServiceServicer(_components(security_agent=_as_security_agent(agent)))
         ctx = FakeServicerContext()
 
         response = servicer.EvaluateSecurity(
@@ -494,6 +565,7 @@ class TestEvaluateSecurity:
         )
 
         assert ctx.code == grpc.StatusCode.INTERNAL
+        assert ctx.details is not None
         assert "scanner unavailable" in ctx.details
         assert response.safe is False
 
@@ -508,7 +580,7 @@ class TestStoreTurn:
 
     def test_unavailable_when_memory_manager_not_configured(self) -> None:
         """No memory_manager configured -> UNAVAILABLE and success=False."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.StoreTurn(
@@ -521,7 +593,7 @@ class TestStoreTurn:
     def test_persists_and_returns_ack(self) -> None:
         """Success path stores the turn and echoes success=True; defaults model/provider."""
         mgr = FakeMemoryManager(store_turn_result=True)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
         request = waddleai_pb2.StoreTurnRequest(
             api_version="v1",
@@ -537,8 +609,8 @@ class TestStoreTurn:
 
         assert response.success is True
         call = mgr.store_turn_calls[0]
-        assert call["user_id"] == 7
-        assert call["organization_id"] == 0
+        assert call["user_id"] == TEST_IDENTITY.user_id
+        assert call["organization_id"] == TEST_IDENTITY.organization_id
         assert call["session_id"] == "sess-1"
         assert call["metadata"]["model"] == "gpt-4"
         assert call["metadata"]["provider"] == "openai"
@@ -546,7 +618,7 @@ class TestStoreTurn:
     def test_empty_session_id_becomes_none(self) -> None:
         """Empty session_id string is normalised to None before delegating."""
         mgr = FakeMemoryManager(store_turn_result=True)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         servicer.StoreTurn(
@@ -558,7 +630,7 @@ class TestStoreTurn:
     def test_metadata_setdefault_preserves_explicit_model_key(self) -> None:
         """Explicit metadata['model'] is not overwritten by request.model (setdefault semantics)."""
         mgr = FakeMemoryManager(store_turn_result=True)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
         request = waddleai_pb2.StoreTurnRequest(api_version="v1", user_message="hi", model="gpt-4")
         request.metadata["model"] = "already-set"
@@ -570,7 +642,7 @@ class TestStoreTurn:
     def test_manager_returns_false_is_forwarded(self) -> None:
         """Manager returning success=False (not an exception) is forwarded as-is."""
         mgr = FakeMemoryManager(store_turn_result=False)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.StoreTurn(
@@ -583,7 +655,7 @@ class TestStoreTurn:
     def test_internal_error_sets_status_and_success_false(self) -> None:
         """Manager exception -> INTERNAL status and success=False."""
         mgr = FakeMemoryManager(store_turn_exc=RuntimeError("db unavailable"))
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.StoreTurn(
@@ -591,6 +663,7 @@ class TestStoreTurn:
         )
 
         assert ctx.code == grpc.StatusCode.INTERNAL
+        assert ctx.details is not None
         assert "db unavailable" in ctx.details
         assert response.success is False
 
@@ -605,7 +678,7 @@ class TestGetContext:
 
     def test_unavailable_when_memory_manager_not_configured(self) -> None:
         """No memory_manager configured -> UNAVAILABLE and an empty response."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.GetContext(
@@ -627,7 +700,7 @@ class TestGetContext:
                 conversation_summary=None,
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.GetContext(
@@ -648,7 +721,7 @@ class TestGetContext:
                 relevant_memories=[],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         servicer.GetContext(waddleai_pb2.GetContextRequest(api_version="v1", limit=0), ctx)
@@ -666,7 +739,7 @@ class TestGetContext:
                 relevant_memories=[],
             )
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         servicer.GetContext(waddleai_pb2.GetContextRequest(api_version="v1", limit=3), ctx)
@@ -676,12 +749,13 @@ class TestGetContext:
     def test_internal_error_sets_status_and_empty_response(self) -> None:
         """Manager exception -> INTERNAL status and an empty GetContextResponse."""
         mgr = FakeMemoryManager(context_exc=RuntimeError("vector store down"))
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.GetContext(waddleai_pb2.GetContextRequest(api_version="v1"), ctx)
 
         assert ctx.code == grpc.StatusCode.INTERNAL
+        assert ctx.details is not None
         assert "vector store down" in ctx.details
         assert list(response.memories) == []
 
@@ -696,7 +770,7 @@ class TestSearchMemories:
 
     def test_unavailable_when_memory_manager_not_configured(self) -> None:
         """No memory_manager configured -> UNAVAILABLE and an empty response."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.SearchMemories(
@@ -720,7 +794,7 @@ class TestSearchMemories:
             relevance_score=0.88,
         )
         mgr = FakeMemoryManager(memory_store=FakeMemoryStore(results=[entry]))
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.SearchMemories(
@@ -740,7 +814,7 @@ class TestSearchMemories:
         """limit<=0 and threshold<=0.0 fall back to defaults (10, 0.7)."""
         store = FakeMemoryStore(results=[])
         mgr = FakeMemoryManager(memory_store=store)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         servicer.SearchMemories(
@@ -754,7 +828,7 @@ class TestSearchMemories:
         """Positive limit/threshold values are forwarded unchanged."""
         store = FakeMemoryStore(results=[])
         mgr = FakeMemoryManager(memory_store=store)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         servicer.SearchMemories(
@@ -771,7 +845,7 @@ class TestSearchMemories:
         """Store exception -> INTERNAL status and an empty SearchMemoriesResponse."""
         store = FakeMemoryStore(exc=RuntimeError("index corrupt"))
         mgr = FakeMemoryManager(memory_store=store)
-        servicer = WaddleAIServiceServicer(ServerComponents(memory_manager=mgr))
+        servicer = WaddleAIServiceServicer(_components(memory_manager=_as_memory_manager(mgr)))
         ctx = FakeServicerContext()
 
         response = servicer.SearchMemories(
@@ -779,6 +853,7 @@ class TestSearchMemories:
         )
 
         assert ctx.code == grpc.StatusCode.INTERNAL
+        assert ctx.details is not None
         assert "index corrupt" in ctx.details
         assert list(response.results) == []
 
@@ -793,7 +868,7 @@ class TestReportUsage:
 
     def test_unavailable_when_usage_tracker_not_configured(self) -> None:
         """No usage_tracker configured -> UNAVAILABLE and a rejected UsageAck."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
 
         response = servicer.ReportUsage(
@@ -809,7 +884,7 @@ class TestReportUsage:
         tracker = FakeUsageTracker(
             result=UsageAck(accepted=True, quota_exceeded=False, message="recorded")
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(usage_tracker=tracker))
+        servicer = WaddleAIServiceServicer(_components(usage_tracker=_as_usage_tracker(tracker)))
         ctx = FakeServicerContext()
         request = waddleai_pb2.UsageReport(
             api_version="v1",
@@ -831,7 +906,10 @@ class TestReportUsage:
         report = tracker.calls[0]
         assert report.input_tokens == 100
         assert report.total_tokens == 150
-        assert report.api_key_id == "key-1"
+        # Identity fields come from the verified credential; the body's
+        # user_id="u1"/api_key_id="key-1" are ignored.
+        assert report.user_id == str(TEST_IDENTITY.user_id)
+        assert report.api_key_id == str(TEST_IDENTITY.api_key_id)
         assert report.latency_ms == pytest.approx(250.0)
 
     def test_zero_latency_becomes_none(self) -> None:
@@ -839,7 +917,7 @@ class TestReportUsage:
         tracker = FakeUsageTracker(
             result=UsageAck(accepted=True, quota_exceeded=False, message="ok")
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(usage_tracker=tracker))
+        servicer = WaddleAIServiceServicer(_components(usage_tracker=_as_usage_tracker(tracker)))
         ctx = FakeServicerContext()
 
         servicer.ReportUsage(
@@ -849,17 +927,20 @@ class TestReportUsage:
         assert tracker.calls[0].latency_ms is None
 
     def test_empty_optional_fields_become_none(self) -> None:
-        """Empty api_key_id/provider/request_id strings are normalised to None."""
+        """Empty provider/request_id strings are normalised to None.
+
+        api_key_id is excluded: it is now sourced from the verified credential
+        rather than from the (empty) request body field.
+        """
         tracker = FakeUsageTracker(
             result=UsageAck(accepted=True, quota_exceeded=False, message="ok")
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(usage_tracker=tracker))
+        servicer = WaddleAIServiceServicer(_components(usage_tracker=_as_usage_tracker(tracker)))
         ctx = FakeServicerContext()
 
         servicer.ReportUsage(waddleai_pb2.UsageReport(api_version="v1", user_id="u1"), ctx)
 
         report = tracker.calls[0]
-        assert report.api_key_id is None
         assert report.provider is None
         assert report.request_id is None
 
@@ -868,7 +949,7 @@ class TestReportUsage:
         tracker = FakeUsageTracker(
             result=UsageAck(accepted=False, quota_exceeded=True, message="quota exceeded")
         )
-        servicer = WaddleAIServiceServicer(ServerComponents(usage_tracker=tracker))
+        servicer = WaddleAIServiceServicer(_components(usage_tracker=_as_usage_tracker(tracker)))
         ctx = FakeServicerContext()
 
         response = servicer.ReportUsage(
@@ -881,7 +962,7 @@ class TestReportUsage:
     def test_internal_error_sets_status_and_rejected_ack(self) -> None:
         """Tracker exception -> INTERNAL status and an ack embedding the error message."""
         tracker = FakeUsageTracker(exc=RuntimeError("quota service down"))
-        servicer = WaddleAIServiceServicer(ServerComponents(usage_tracker=tracker))
+        servicer = WaddleAIServiceServicer(_components(usage_tracker=_as_usage_tracker(tracker)))
         ctx = FakeServicerContext()
 
         response = servicer.ReportUsage(
@@ -960,7 +1041,7 @@ class TestMemoryEntriesToProto:
             content="text",
             metadata={},
             embedding=None,
-            created_at="2026-01-01T00:00:00",
+            created_at="2026-01-01T00:00:00",  # type: ignore[arg-type]
         )
 
         proto_entries = _memory_entries_to_proto([entry])
@@ -1031,7 +1112,7 @@ class TestServerLifecycle:
         """port=0 lets the OS assign a free port; the returned server is running and stoppable."""
         server = start_grpc_server(
             port=0,
-            server_components=ServerComponents(),
+            server_components=_components(),
             max_workers=2,
             grpc_auth_token="test-token",  # noqa: S106 -- fixed test value, not a real secret
         )
@@ -1058,7 +1139,7 @@ class TestServerLifecycle:
 
         server = run_grpc_in_thread(
             port=0,
-            components=ServerComponents(),
+            components=_components(),
             max_workers=2,
             grpc_auth_token="tok",  # noqa: S106 -- test value
         )
@@ -1074,6 +1155,138 @@ class TestServerLifecycle:
             assert grpc_thread.daemon is True
         finally:
             server.stop(grace=None)
+
+
+# ---------------------------------------------------------------------------
+# gRPC server hardening (O9/O6) -- worker pool size, message-size limits,
+# and the message-limits opt-out kill-switch
+# ---------------------------------------------------------------------------
+
+
+class TestGrpcServerHardening:
+    """`start_grpc_server`'s env-driven worker pool size and message limits."""
+
+    def test_explicit_max_workers_wins_over_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An explicit `max_workers=` argument is never overridden by the env var."""
+        monkeypatch.setenv("PROXY_GRPC_MAX_WORKERS", "99")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                max_workers=3,
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        executor = mocked_server.call_args[0][0]
+        assert executor._max_workers == 3
+
+    def test_max_workers_resolves_from_env_when_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`max_workers=None` resolves the thread-pool size from PROXY_GRPC_MAX_WORKERS."""
+        monkeypatch.setenv("PROXY_GRPC_MAX_WORKERS", "17")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                max_workers=None,
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        executor = mocked_server.call_args[0][0]
+        assert executor._max_workers == 17
+
+    def test_defaults_to_ten_workers_when_nothing_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No explicit arg and no env var falls back to the pre-hardening literal (10)."""
+        monkeypatch.delenv("PROXY_GRPC_MAX_WORKERS", raising=False)
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                max_workers=None,
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        executor = mocked_server.call_args[0][0]
+        assert executor._max_workers == 10
+
+    def test_message_limits_default_to_four_mebibytes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unconfigured message limits default to 4 MiB on both receive and send."""
+        monkeypatch.delenv("PROXY_GRPC_MAX_MESSAGE_BYTES", raising=False)
+        monkeypatch.delenv("WADDLEAI_FLAG_DISABLE_GRPC_MESSAGE_LIMITS", raising=False)
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        _, kwargs = mocked_server.call_args
+        options = dict(kwargs["options"])
+        assert options["grpc.max_receive_message_length"] == 4 * 1024 * 1024
+        assert options["grpc.max_send_message_length"] == 4 * 1024 * 1024
+
+    def test_message_limits_respect_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PROXY_GRPC_MAX_MESSAGE_BYTES overrides the 4 MiB default."""
+        monkeypatch.setenv("PROXY_GRPC_MAX_MESSAGE_BYTES", "2048")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        _, kwargs = mocked_server.call_args
+        options = dict(kwargs["options"])
+        assert options["grpc.max_receive_message_length"] == 2048
+
+    def test_message_limits_kill_switch_yields_empty_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The opt-out kill-switch reverts to grpc-core defaults (no options set)."""
+        monkeypatch.setenv("WADDLEAI_FLAG_DISABLE_GRPC_MESSAGE_LIMITS", "true")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        _, kwargs = mocked_server.call_args
+        assert kwargs["options"] == []
+
+    def test_env_int_falls_back_on_non_numeric_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A non-numeric env value falls back to the default rather than crashing startup."""
+        monkeypatch.setenv("PROXY_GRPC_MAX_WORKERS", "not-a-number")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        executor = mocked_server.call_args[0][0]
+        assert executor._max_workers == 10
+
+    def test_env_int_falls_back_on_non_positive_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A non-positive env value falls back to the default rather than disabling limits."""
+        monkeypatch.setenv("PROXY_GRPC_MAX_MESSAGE_BYTES", "-1")
+        with patch("proxy.apps.proxy_server.grpc_server.grpc.server") as mocked_server:
+            mocked_server.return_value = MagicMock()
+            start_grpc_server(
+                port=0,
+                server_components=_components(),
+                grpc_auth_token="tok",  # noqa: S106 -- test value
+            )
+        _, kwargs = mocked_server.call_args
+        options = dict(kwargs["options"])
+        assert options["grpc.max_receive_message_length"] == 4 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -1102,7 +1315,7 @@ class TestApiVersionRouting:
         self, method_name: str, request_cls: type
     ) -> None:
         """Default (unset) api_version -> UNIMPLEMENTED naming the empty value."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
         method = getattr(servicer, method_name)
 
@@ -1118,7 +1331,7 @@ class TestApiVersionRouting:
         self, method_name: str, request_cls: type
     ) -> None:
         """An unrecognised api_version (e.g. 'v2') -> UNIMPLEMENTED naming the value."""
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
         method = getattr(servicer, method_name)
 
@@ -1137,7 +1350,7 @@ class TestApiVersionRouting:
         With no configured component, the version check never masks the
         real not-configured behaviour.
         """
-        servicer = WaddleAIServiceServicer(ServerComponents())
+        servicer = WaddleAIServiceServicer(_components())
         ctx = FakeServicerContext()
         method = getattr(servicer, method_name)
 
@@ -1190,3 +1403,30 @@ class TestApiVersionRouting:
             wrapped(None, waddleai_pb2.RouteRequest(api_version="v1"), ctx)
 
         assert exc_info.value.details == "api_version v1 not supported"
+
+
+class TestStartGrpcServerWiresTracingInterceptor:
+    """start_grpc_server() must register TracingServerInterceptor (ops O1-d)."""
+
+    def test_tracing_interceptor_is_registered(self, monkeypatch) -> None:
+        """grpc.server() is called with a TracingServerInterceptor in its list."""
+        from proxy.apps.proxy_server import grpc_server as grpc_server_module
+        from shared.observability.grpc_tracing import TracingServerInterceptor
+
+        seen: dict[str, Any] = {}
+        real_server = grpc.server
+
+        def _spy(executor: Any, *, interceptors: Any = None, **kwargs: Any) -> Any:
+            seen["interceptors"] = interceptors
+            return real_server(executor, interceptors=interceptors, **kwargs)
+
+        monkeypatch.setattr(grpc_server_module.grpc, "server", _spy)
+        server = start_grpc_server(
+            port=0,
+            server_components=None,
+            grpc_auth_token="tok",  # noqa: S106 -- test value
+        )
+        try:
+            assert any(isinstance(i, TracingServerInterceptor) for i in seen["interceptors"])
+        finally:
+            server.stop(grace=None)

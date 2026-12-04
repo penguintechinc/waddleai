@@ -5,9 +5,12 @@ Shared database models for both proxy and management servers.
 
 import os
 from datetime import date, datetime
+from typing import Any
 
 from penguin_dal import DAL, Field
 from sqlalchemy import text
+
+from shared.security.credential_encryption import encrypt_credential, is_encrypted
 
 # Fixed key for the Postgres session-level advisory lock taken in
 # _define_tables_serialized() below. Any int64 works here -- it has no
@@ -156,6 +159,79 @@ def define_tables(db):
         Field("enabled", "boolean", default=True),
     )
 
+    # Teams (teams subsystem spec §4). The proxy reads ``team_members`` at auth time to
+    # resolve ``UserContext.team_role`` and ``api_keys.team_id`` for the acting team, so
+    # both need a runtime definition here. SQLAlchemy (models_sqlalchemy.py) stays the schema
+    # authority; the composite UNIQUE constraints live only there and in Alembic 024_teams.
+    _define_table_if_absent(
+        db,
+        "teams",
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("name", "string", notnull=True),
+        Field("enabled", "boolean", default=True),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "team_members",
+        Field("team_id", "reference teams", notnull=True),
+        Field("user_id", "reference users", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("team_role", "string", notnull=True),  # owner, admin, member, viewer
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+
+    # Elastic pooled quota (spec §5). The proxy reads the four config tables and writes the
+    # ledger; SQLAlchemy stays the schema authority (composite UNIQUE/CHECK live only there
+    # and in Alembic 026_pooled_quota).
+    _define_table_if_absent(
+        db,
+        "quota_org_pool",
+        Field("org_id", "reference organizations", notnull=True),
+        Field("cycle_anchor_date", "date"),
+        Field("pool_credits", "bigint", default=0),
+        Field("enabled", "boolean", default=False),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_team_pool",
+        Field("team_id", "reference teams", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("pool_credits", "bigint", default=0),
+        Field("shared_buffer_credits", "bigint", default=0),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_user_reservation",
+        Field("team_id", "reference teams", notnull=True),
+        Field("user_id", "reference users", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("guaranteed_credits", "bigint", default=0),
+        Field("daily_subcap", "bigint"),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_override",
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("user_id", "reference users"),
+        Field("model", "string"),
+        Field("provider", "string"),
+        Field("cap_credits", "bigint", notnull=True),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_usage_ledger",
+        Field("scope_type", "string", notnull=True),
+        Field("scope_id", "integer", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("cycle_index", "integer", notnull=True),
+        Field("credits_used", "bigint", default=0),
+        Field("updated_at", "datetime", default=datetime.utcnow),
+    )
+
     # API Keys with Usage Limits
     _define_table_if_absent(
         db,
@@ -176,6 +252,7 @@ def define_tables(db):
         Field("permissions", "json"),  # Scoped permissions
         Field("allowed_endpoints", "list:string"),  # Endpoint restrictions
         Field("api_access_level", "string"),  # admin_api, management_api, proxy_api
+        Field("team_id", "reference teams"),  # Acting team (spec D3); NULL = teamless
     )
 
     # Connection Links (LLM Providers)
@@ -190,6 +267,14 @@ def define_tables(db):
         Field("name", unique=True, notnull=True),
         Field("provider", "string", notnull=True),  # ollama, anthropic, openai
         Field("endpoint_url", notnull=True),
+        # SECURITY (finding #33): stores the BYOK provider credential. PyDAL's
+        # "password" type is DISPLAY-masking only, NOT at-rest encryption. The
+        # value persisted here MUST be enc:-prefixed ciphertext produced by
+        # shared.security.credential_encryption.encrypt_credential -- never a
+        # bare plaintext key. Write ONLY via insert_connection_link() /
+        # update_connection_link_api_key() below, which encrypt for you; the
+        # proxy read path (shared/utils/llm_connectors.py::_select_credential)
+        # calls decrypt_credential to recover the plaintext for provider calls.
         Field("api_key", "password"),
         Field("model_list", "json"),
         Field("rate_limits", "json"),
@@ -229,7 +314,7 @@ def define_tables(db):
         db,
         "conversation_memory_configs",
         Field("name", notnull=True),
-        Field("provider", "string", default="mem0"),  # mem0, chromadb
+        Field("provider", "string", default="mem0"),  # mem0, pgvector
         Field("connection_string"),
         Field("api_key", "password"),
         Field("collection_name"),
@@ -243,7 +328,7 @@ def define_tables(db):
         db,
         "rag_configs",
         Field("name", notnull=True),
-        Field("provider", "string", default="supabase"),  # supabase, qdrant, chromadb
+        Field("provider", "string", default="supabase"),  # supabase, qdrant, pgvector
         Field("connection_string"),
         Field("api_key", "password"),
         Field("collection_name"),
@@ -380,6 +465,12 @@ def define_tables(db):
         Field("auditor_used", "boolean", default=False),
         Field("auditor_decision", "string"),  # 'block', 'allow', NULL if not invoked
         Field("request_id", "string"),  # For correlation with proxy logs
+        # Added by migration 011_security_v2.py; missing here entirely
+        # (not just missing a default) until gh-207 -- needed because
+        # shared/security/content_filter.py's _log_filter_event now sets
+        # this explicitly on every insert (see migration
+        # 020_token_usage_api_key_id).
+        Field("degraded", "boolean", default=False),
     )
 
     # Content Filter Configuration (key-value store for auditor settings)
@@ -492,6 +583,41 @@ def define_tables(db):
     )
 
     return db
+
+
+def insert_connection_link(db: DAL, *, api_key: str | None = None, **fields: Any) -> int:
+    """Insert a connection_links row with the provider credential encrypted at rest.
+
+    The ONLY sanctioned way to create a connection_links row (finding #33).
+    Routes ``api_key`` through :func:`encrypt_credential` so the stored value is
+    ``enc:``-prefixed ciphertext, never plaintext; the proxy read path
+    (``shared/utils/llm_connectors.py``) recovers it with ``decrypt_credential``.
+    A bare ``db.connection_links.insert(api_key=...)`` persists the key in the
+    clear and MUST NOT be used. Idempotent: an already-``enc:`` value is stored
+    unchanged, so the backfill's output can be re-inserted safely.
+
+    ``api_key=None`` leaves the column unset (no key needed — the ollama/no-auth
+    case); an empty string is stored as-is. Passing a non-empty plaintext key
+    with no ``CREDENTIAL_ENCRYPTION_KEY`` configured fails closed (raises), per
+    :mod:`shared.security.credential_encryption`.
+    """
+    if api_key and not is_encrypted(api_key):
+        fields["api_key"] = encrypt_credential(api_key)
+    elif api_key is not None:
+        fields["api_key"] = api_key
+    return db.connection_links.insert(**fields)
+
+
+def update_connection_link_api_key(db: DAL, link_id: int, api_key: str) -> int:
+    """Update a connection_links row's provider credential, encrypting at rest.
+
+    Sanctioned update path mirroring :func:`insert_connection_link`. Encrypts a
+    plaintext ``api_key`` before storage and is idempotent with respect to the
+    backfill (an already-``enc:`` value is written through unchanged, never
+    double-encrypted). Returns the number of rows updated.
+    """
+    stored = encrypt_credential(api_key) if api_key and not is_encrypted(api_key) else api_key
+    return db(db.connection_links.id == link_id).update(api_key=stored)
 
 
 # NOTE: default-data bootstrap (default org, admin user, admin API key, token

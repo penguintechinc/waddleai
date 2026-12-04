@@ -93,17 +93,83 @@ def _bootstrap_cilium_reconcile_sync(app):
         app.logger.warning(f"Bootstrap Cilium reconcile failed (non-fatal): {e}")
 
 
+def _assert_credential_encryption_configured(app) -> None:
+    """Refuse to boot when provider-credential encryption is unconfigured.
+
+    This service stores provider API keys, so a missing
+    CREDENTIAL_ENCRYPTION_KEY is a deployment misconfiguration, not a runtime
+    condition. Checking it at startup rather than at first write is the whole
+    point: a per-request failure surfaces as a 500 buried in logs, at an
+    arbitrary later moment, precisely when a secret was about to be written.
+    A boot failure is loud, immediate, and attributable to the deploy that
+    caused it (regression: audit-2026-09-14).
+    """
+    from shared.security.credential_encryption import (
+        KEY_ENV_VAR,
+        PLAINTEXT_OPT_IN_ENV_VAR,
+        CredentialEncryptionNotConfiguredError,
+        get_encryption_config,
+    )
+
+    try:
+        encryption_config = get_encryption_config()
+    except CredentialEncryptionNotConfiguredError as err:
+        message = (
+            f"Refusing to start: {KEY_ENV_VAR} is not set. The management "
+            "service stores provider API keys and will not run without "
+            f"credential encryption. Set {KEY_ENV_VAR} (the Helm chart "
+            "generates one on first install), or set "
+            f"{PLAINTEXT_OPT_IN_ENV_VAR}=1 to accept plaintext credential "
+            "storage in a development environment."
+        )
+        app.logger.critical(message)
+        raise CredentialEncryptionNotConfiguredError(message) from err
+
+    if encryption_config.enabled:
+        app.logger.info("Provider-credential encryption enabled (%s is set).", KEY_ENV_VAR)
+    else:
+        app.logger.warning(
+            "INSECURE: starting with provider credentials stored as PLAINTEXT — "
+            "%s is unset and %s permits it. Development only.",
+            KEY_ENV_VAR,
+            PLAINTEXT_OPT_IN_ENV_VAR,
+        )
+
+
 def create_app(config_class=Config):
     """Quart application factory."""
+    # This service publishes /.well-known/jwks.json (well_known.py) for
+    # every other validator to consume, so an ephemeral, per-replica signing
+    # keystore is a real outage here, not a tolerable dev default -- opt into
+    # shared.auth.penguin_auth.create_oidc_provider()'s hard-fail guard
+    # instead of its (backward-compatible, proxy-preserving) warn-only
+    # default. setdefault, not a plain assignment, so an operator/test
+    # harness can still force it off explicitly. Set before anything else so
+    # it is in place before the first lazily-created OIDC provider call.
+    os.environ.setdefault("OIDC_REQUIRE_DURABLE_KEYSTORE", "true")
+
     app = Quart(__name__)
     app.config.from_object(config_class)
 
-    # Configure logging
-    logging.basicConfig(
-        level=logging.DEBUG if app.config["DEBUG"] else logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
+    # Configure logging explicitly rather than via logging.basicConfig(), which
+    # silently no-ops once any handler already exists on the root logger (a
+    # footgun against init_observability()'s own OTel LoggingHandler, added
+    # later in this factory) and is the exact hand-rolled pattern
+    # testing.md's smoke-test logging-conformance gate forbids
+    # (tests/smoke/test_telemetry_emission.py, gh-finding-O3).
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG if app.config["DEBUG"] else logging.INFO)
+    if not root_logger.handlers:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(
+            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        root_logger.addHandler(console_handler)
     app.logger.info("Initializing WaddleAI Management Server")
+
+    # Fail closed before anything is served: a missing credential-encryption
+    # key must stop the deploy, not wait to become a 500 on the first write.
+    _assert_credential_encryption_configured(app)
 
     # Initialize extensions
     init_extensions(app)
@@ -180,8 +246,22 @@ def create_app(config_class=Config):
 
     @app.route("/metrics")
     async def metrics():
-        """Basic Prometheus-format metrics endpoint."""
+        """Prometheus scrape surface: real RED metrics + availability gauges.
+
+        The RED counters/histogram (``waddleai_requests_total`` /
+        ``waddleai_request_duration_seconds``) are recorded on every request by
+        the OTel ASGI middleware (``app.observability``); this endpoint renders
+        the full prometheus_client registry via ``generate_latest()`` -- no
+        longer the four hand-rolled static gauges that never reflected traffic.
+        OTLP export is the primary telemetry path; this is the secondary
+        HPA/ServiceMonitor scrape surface (critical-rules Observability).
+        """
+        from prometheus_client import CONTENT_TYPE_LATEST
+
+        from shared.utils.metrics import get_management_metrics
+
         from . import extensions as _ext
+        from .observability import DB_UP, REDIS_UP, UPTIME
 
         db_up = 0
         redis_up = 0
@@ -205,27 +285,25 @@ def create_app(config_class=Config):
             # Expected/ignorable: same rationale as the DB check above.
             app.logger.debug("Metrics Redis check failed: %s", exc)
 
-        uptime_seconds = time.time() - _START_TIME
-        pid = os.getpid()
+        DB_UP.set(db_up)
+        REDIS_UP.set(redis_up)
+        UPTIME.set(time.time() - _START_TIME)
 
-        lines = [
-            "# HELP waddleai_up Management service availability",
-            "# TYPE waddleai_up gauge",
-            "waddleai_up 1",
-            "# HELP waddleai_uptime_seconds Seconds since process start",
-            "# TYPE waddleai_uptime_seconds counter",
-            f"waddleai_uptime_seconds {uptime_seconds:.2f}",
-            "# HELP waddleai_db_up Database connectivity (1=up, 0=down)",
-            "# TYPE waddleai_db_up gauge",
-            f"waddleai_db_up {db_up}",
-            "# HELP waddleai_redis_up Redis connectivity (1=up, 0=down)",
-            "# TYPE waddleai_redis_up gauge",
-            f"waddleai_redis_up {redis_up}",
-            "# HELP waddleai_process_pid Worker process ID",
-            "# TYPE waddleai_process_pid gauge",
-            f"waddleai_process_pid {pid}",
-        ]
-        return Response("\n".join(lines) + "\n", mimetype="text/plain; version=0.0.4")
+        return Response(get_management_metrics().get_metrics(), mimetype=CONTENT_TYPE_LATEST)
+
+    # Audit trail (G10): one after-request hook writes an audit_log row for
+    # every state-changing /api/v1 request -- who/what/when/outcome, user id
+    # only (never raw username). Registered before OTel wraps the ASGI app so
+    # the hook runs inside the request context where g.user is available.
+    from .audit import register_audit_middleware
+
+    register_audit_middleware(app)
+
+    # OpenTelemetry (O1): traces + metrics + logs bootstrap, ASGI request spans,
+    # RED metrics, and SQLAlchemy query spans. No-op without an OTLP endpoint.
+    from .observability import init_observability
+
+    init_observability(app)
 
     app.logger.info("WaddleAI Management Server initialized successfully")
     return app
@@ -239,6 +317,7 @@ def register_blueprints(app):
         hook_rules,  # noqa: F401 -- registers admin CRUD routes onto hooks_bp
     )
     from .api.v1.hooks import hooks_bp
+    from .api.v1.model_access_policies import model_access_policies_bp
     from .api.v1.model_aliases import model_aliases_bp
     from .api.v1.openapi import openapi_bp
     from .api.v1.routing_assignments import routing_assignments_bp
@@ -247,13 +326,16 @@ def register_blueprints(app):
     from .api.v1.routing_policies import routing_policies_bp
     from .api.v1.routing_rules import routing_rules_bp
     from .api.v1.security_policies import security_policies_bp
+    from .api.v1.well_known import well_known_bp
 
     app.register_blueprint(api_v1_bp, url_prefix="/api/v1")
     app.register_blueprint(openapi_bp)
+    app.register_blueprint(well_known_bp)
     app.register_blueprint(routing_assignments_bp)
     app.register_blueprint(routing_policies_bp)
     app.register_blueprint(routing_rules_bp)
     app.register_blueprint(model_aliases_bp)
+    app.register_blueprint(model_access_policies_bp)
     app.register_blueprint(routing_decisions_bp)
     app.register_blueprint(routing_dry_run_bp)
     app.register_blueprint(security_policies_bp)
@@ -291,6 +373,22 @@ def register_error_handlers(app):
     @app.errorhandler(404)
     async def not_found(error):
         return jsonify({"error": "Not Found", "message": "Resource not found"}), 404
+
+    @app.errorhandler(413)
+    async def payload_too_large(error):
+        """Werkzeug raises this when a request body exceeds MAX_CONTENT_LENGTH."""
+        return (
+            jsonify(
+                {
+                    "error": "Payload Too Large",
+                    "message": (
+                        "Request body exceeds the maximum allowed size "
+                        f"({app.config['MAX_CONTENT_LENGTH']} bytes)"
+                    ),
+                }
+            ),
+            413,
+        )
 
     @app.errorhandler(500)
     async def internal_error(error):

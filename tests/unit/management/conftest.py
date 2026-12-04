@@ -9,13 +9,22 @@ import sys
 from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta
 from functools import lru_cache
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import jwt as _jwt
 import pytest
 
 from shared.auth.penguin_auth import create_oidc_provider, issue_token
-from shared.auth.rbac import ROLE_PERMISSIONS, Role, UserContext
+from shared.auth.rbac import ROLE_PERMISSIONS, Role, UserContext, expand_team_permissions
+from tests.unit.management.team_fixtures import (  # noqa: F401 -- registers fixtures
+    SharedValkey,
+    _teamless_tokens_for_mock_db_tests,
+    real_db_client,
+    redis_spy,
+    shared_valkey,
+    team_headers,
+)
 
 # Ensure management service is importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../../services/management"))
@@ -25,6 +34,31 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../../services/ma
 # purpose is explicit at both definition and call sites.
 TEST_ONLY_JWT_SECRET = "test-secret-key-32chars-minimum!!"  # noqa: S105 -- test fixture, not a real secret
 TEST_ONLY_PASSWORD = "password123"  # noqa: S105 -- test fixture, not a real credential
+TEST_ONLY_ENCRYPTION_KEY = "test-encryption-key"  # noqa: S105 -- test fixture, not a real key
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _credential_encryption_key():
+    """Give every management test a credential-encryption key, as production has.
+
+    regression: audit-2026-09-14 — shared/security/credential_encryption.py now
+    fails closed: with no CREDENTIAL_ENCRYPTION_KEY set, the write path raises
+    instead of silently storing provider API keys as plaintext. Every deployed
+    environment has a key (the Helm chart generates a stable one on first
+    install), so a test suite running without one was modelling a configuration
+    that must never exist — and was passing only because of the fallback this
+    audit removed. Tests that need the unconfigured behaviour delete the var
+    themselves; this fixture only supplies the default.
+
+    Session-scoped, not function-scoped: create_app() now asserts the key at
+    startup, and the flask_app fixture is module-scoped. Higher-scoped fixtures
+    are set up first, so a function-scoped monkeypatch would land *after* the
+    app was already built and the assertion had already failed.
+    """
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("CREDENTIAL_ENCRYPTION_KEY", TEST_ONLY_ENCRYPTION_KEY)
+    yield
+    monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------
@@ -57,6 +91,12 @@ class _DBField:
         return _DBQuery()
 
     def __or__(self, other):
+        return _DBQuery()
+
+    def __invert__(self):
+        # ~field -> descending order marker (penguin_dal FieldProxy.__invert__).
+        # Returned so `orderby=~db.table.col` does not raise in the mock; the
+        # mock's .select() ignores the orderby value anyway.
         return _DBQuery()
 
     def __add__(self, other):
@@ -146,11 +186,23 @@ class _DBTable:
         self.insert = MagicMock(return_value=1)
         self.update = MagicMock(return_value=0)
         self.delete = MagicMock(return_value=0)
+        # Primary-key lookup (penguin_dal TableProxy.__getitem__: db.users[42]).
+        # Deliberately resolved through its own MagicMock, NOT the
+        # db(query).select().first() chain, so require_auth's per-request
+        # enabled re-check cannot disturb a handler's ordered `.first`
+        # side_effects. Defaults to a truthy row (an enabled user) so every
+        # existing protected-route test authenticates unchanged; tests that
+        # exercise the disabled/deleted path override
+        # `db.<table>.getitem.return_value`.
+        self.getitem = MagicMock()
 
     def __getattr__(self, name):
-        if name in ["insert", "update", "delete"]:
+        if name in ["insert", "update", "delete", "getitem"]:
             return object.__getattribute__(self, name)
         return _DBField()
+
+    def __getitem__(self, pk):
+        return self.getitem(pk)
 
     def __call__(self, *args, **kwargs):
         """Handle table() calls - return a MagicMock that can track update/delete calls."""
@@ -221,8 +273,10 @@ def _make_mock_db() -> MagicMock:
             _table_cache[name] = _DBTable()
         return _table_cache[name]
 
-    # Bind the custom getattr
-    type(mock_db).__getattr__ = _getattr
+    # Bind the custom getattr -- MagicMock's class is erased to Any first
+    # since mypy treats direct dunder assignment on `type(instance)` as
+    # reassigning a method, not a class attribute.
+    cast(Any, type(mock_db)).__getattr__ = _getattr
 
     return mock_db
 
@@ -278,12 +332,14 @@ ROUTE_MODULES = [
     "services.management.app.api.v1.keys",
     "services.management.app.api.v1.usage",
     "services.management.app.api.v1.quotas",
+    "services.management.app.api.v1.quota_pools",
     "services.management.app.api.v1.cache_configs",
     "services.management.app.api.v1.routing_assignments",
     "services.management.app.api.v1.cilium",
     "services.management.app.api.v1.routing_policies",
     "services.management.app.api.v1.routing_rules",
     "services.management.app.api.v1.model_aliases",
+    "services.management.app.api.v1.model_access_policies",
     "services.management.app.api.v1.routing_decisions",
     "services.management.app.api.v1.routing_dry_run",
     "services.management.app.api.v1.security_policies",
@@ -294,6 +350,8 @@ ROUTE_MODULES = [
     "services.management.app.api.v1.hook_rules",
     "services.management.app.api.v1.hook_metrics",
     "services.management.app.api.v1.fleet",
+    "services.management.app.api.v1.proxy_keys",
+    "services.management.app.api.v1.teams",
 ]
 
 
@@ -375,6 +433,15 @@ def app_mock_db(flask_app) -> MagicMock:
 
 @lru_cache(maxsize=1)
 def _test_oidc_provider():
+    """Build the shared test OIDC provider under a dev-tier FLASK_ENV.
+
+    ``create_oidc_provider()`` refuses a ``MemoryKeyStore`` fallback outside
+    development/testing (see ``shared.auth.penguin_auth
+    .OIDCKeystoreMisconfiguredError``); unit tests never set ``FLASK_ENV`` in
+    the real process environment, so ``setdefault`` here is what keeps this
+    call from being treated as a production boot with no ``SIGNING_KEY_FILE``.
+    """
+    os.environ.setdefault("FLASK_ENV", "testing")
     return create_oidc_provider()
 
 
@@ -385,8 +452,14 @@ def make_token(
     username: str = "testuser",
     secret: str = TEST_ONLY_JWT_SECRET,  # unused, kept for call-site compat
     expires_hours: int = 1,
+    team_id: int | None = None,
+    team_role: str | None = None,
 ) -> str:
-    """Encode a JWT via penguin-aaa (RS256), or a raw expired token when expires_hours<=0."""
+    """Encode a JWT via penguin-aaa (RS256), or a raw expired token when expires_hours<=0.
+
+    ``team_id``/``team_role`` mint the teams-subsystem acting-team context into ``ext`` and
+    union the team role's scopes into the token, exactly as a real login would.
+    """
     from datetime import UTC
 
     provider = _test_oidc_provider()
@@ -410,7 +483,10 @@ def make_token(
         role_enum = Role(role)
     except ValueError:
         role_enum = Role.USER
-    permissions = {p.value for p in ROLE_PERMISSIONS.get(role_enum, set())}
+    # UserContext.permissions is `set[Permission]`; downstream
+    # user_context_to_claims() extracts `.value` from each member itself, so
+    # pass the enums through unconverted rather than pre-stringifying here.
+    permissions = set(ROLE_PERMISSIONS.get(role_enum, set())) | expand_team_permissions(team_role)
     user_context = UserContext(
         user_id=user_id,
         username=username,
@@ -418,8 +494,20 @@ def make_token(
         organization_id=org_id,
         managed_orgs=[],
         permissions=permissions,
+        team_id=team_id,
+        team_role=team_role,
     )
     return issue_token(user_context, provider)
+
+
+@pytest.fixture
+def mint_token():
+    """Factory fixture: ``mint_token(role=, user_id=, org_id=, team_id=, team_role=)``.
+
+    A fixture (not an import of ``make_token``) so the token is signed by the same cached OIDC
+    keypair ``flask_app`` patched into the app -- see ``rm_org2_auth_headers`` for why.
+    """
+    return make_token
 
 
 @pytest.fixture
@@ -476,6 +564,42 @@ def rm_org2_auth_headers() -> dict[str, str]:
     """
     token = make_token(role="resource_manager", user_id=20, org_id=2)
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+
+@pytest.fixture
+def divergent_headers():
+    """Factory for a token whose ``role`` and OIDC ``scope`` DELIBERATELY diverge.
+
+    audit-2026-09-14-wave2: the admin cross-org "bypass" checks in the
+    management route files were converted from ``role == "admin"`` to an
+    admin-only *scope* check. With the standard fixtures role and scope are
+    always aligned (scope is derived from role via ROLE_PERMISSIONS), so a
+    scope-vs-role conversion would pass identically before AND after -- proving
+    nothing. This factory mints a token carrying a NON-admin ``role`` claim
+    together with an explicit ``permissions`` set, which
+    ``user_context_to_claims`` serializes into the ``scope`` claim
+    independently of ``roles`` -- so the resulting ``g.user`` has e.g.
+    role=resource_manager + scope=[apikey:admin]. A pre-change (role-name)
+    check refuses it; a post-change (scope) check admits it. Signed with the
+    same ``_test_oidc_provider`` keypair the app verifies against (see
+    ``rm_org2_auth_headers`` for the keypair-namespace caveat -- this lives in
+    conftest for the same reason).
+    """
+
+    def _make(permissions, role: str = "resource_manager", user_id: int = 3, org_id: int = 1):
+        provider = _test_oidc_provider()
+        uc = UserContext(
+            user_id=user_id,
+            username="divergent",
+            role=Role(role),
+            organization_id=org_id,
+            managed_orgs=[],
+            permissions=set(permissions),
+        )
+        token = issue_token(uc, provider)
+        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    return _make
 
 
 def make_mock_user(
@@ -548,6 +672,7 @@ def make_mock_key(
     key.expires_at = None
     key.last_used = None
     key.created_at = datetime(2025, 1, 1, 12, 0, 0)
+    key.api_key_id = None  # legacy virtual key: no linked proxy credential to sync
     return key
 
 

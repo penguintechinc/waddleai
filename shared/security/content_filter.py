@@ -12,14 +12,25 @@ import re
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, TypedDict
 
 import aiohttp
-from prometheus_client import Counter
+from prometheus_client import Counter, Histogram
 
 from shared.licensing.gate_cache import LicenseGateCacheEntry
+from shared.observability.metrics import pii_detected_counter
 
-# NER filter — optional; graceful degradation if presidio/transformers unavailable
+# NER filter — optional; graceful degradation if presidio/transformers unavailable.
+# Names are pre-declared with their fallback-compatible types so the `except`
+# branch's `None`/`{}` assignments are plain variable assignments rather than
+# reassignments of an imported class/function object (which mypy otherwise
+# rejects as "Cannot assign to a type").
+NERFilter: type[Any] | None
+NEREntity: type[Any] | None
+ner_analyze: Any | None
+NER_ENTITY_CONFIG: dict[str, Any]
+
 try:
     from shared.security.ner_filter import ENTITY_CONFIG as NER_ENTITY_CONFIG
     from shared.security.ner_filter import NEREntity, NERFilter, ner_analyze
@@ -27,10 +38,10 @@ try:
     _NER_AVAILABLE = True
 except ImportError:
     _NER_AVAILABLE = False
-    NERFilter = None  # type: ignore[assignment,misc]
-    NEREntity = None  # type: ignore[assignment]
-    ner_analyze = None  # type: ignore[assignment]
-    NER_ENTITY_CONFIG: dict = {}  # type: ignore[assignment]
+    NERFilter = None
+    NEREntity = None
+    ner_analyze = None
+    NER_ENTITY_CONFIG = {}
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +66,17 @@ _content_filter_fail_total = Counter(
     "waddleai_content_filter_fail_total",
     "ContentFilter internal failures, split by outcome",
     ["phase", "mode"],  # mode: fail_open (operational) | fail_closed (programming defect)
+)
+
+# §_invoke_llm_auditor latency, labeled by outcome so a degraded (auditor
+# unreachable/timeout/non-200) spell is visible as its own series rather
+# than blending into "block"/"allow" timings -- bounded label set only
+# (never a model name or error string), per critical-rules.md Observability.
+_auditor_duration_seconds = Histogram(
+    "waddleai_security_auditor_duration_seconds",
+    "LLM content-filter auditor invocation latency, by outcome",
+    ["outcome"],  # allow | block | degraded
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0),
 )
 
 
@@ -164,6 +186,57 @@ class FilterResult:
     # engine drove a redact/allow decision must be visible on the result
     # itself, not inferred from which packages happen to be installed.
     ner_backend: str = "none"
+    # True if the LLM auditor was invoked but failed and the pipeline fell
+    # back (fail-open) to the rule-based decision alone -- see the
+    # `except Exception` branch below that calls
+    # `_record_fail_mode(phase, "fail_open")`. Mirrors
+    # content_filter_audit_log.degraded (gh-207): a filtering decision made
+    # without the auditor's judgment must be visible in the audit trail,
+    # not silently indistinguishable from a fully-evaluated one.
+    degraded: bool = False
+
+
+@dataclass(slots=True)
+class AuditorResult:
+    """Structured outcome of one `ContentFilter._invoke_llm_auditor` call.
+
+    Replaces a bare `tuple[bool, str]`, which let every call site
+    destructure as `should_block, _ = await self._invoke_llm_auditor(...)`
+    and silently discard whether the auditor was actually reachable --
+    exactly the gh-207-adjacent silent-fail-open bug this type closes.
+    `degraded=True` whenever the verdict came from an operational fallback
+    (timeout, connection failure, non-200 response) rather than a genuine
+    model response, so every caller is forced to see and act on it instead
+    of treating a dead guard as an ordinary ALLOW.
+    """
+
+    should_block: bool
+    reason: str
+    degraded: bool = False
+    error_class: str | None = None
+
+
+# Opt-out kill-switch for the auditor fail-mode-policy/degraded-telemetry
+# mechanism below (unseen/OFF = mechanism ON, the default; ON = revert to
+# the pre-fix legacy behaviour of silently treating a degraded auditor call
+# as an ordinary ALLOW, with no counter increment, no WARN, no audit-log
+# `degraded` flag). Evaluated via `self._features` (the same
+# `FeatureFlagsHelper` instance passed in for the NER-tier gate), not a
+# dedicated client -- see `_auditor_fail_mode_policy_disabled`.
+DISABLE_AUDITOR_FAIL_MODE_POLICY_FLAG = "waddleai.disable-auditor-fail-mode-policy"
+_AUDITOR_FAIL_MODE_FLAG_CACHE_TTL = 30.0
+
+# `ContentFilter(auditor_fail_mode=...)` / `SECURITY_AUDITOR_FAIL_MODE` valid
+# values. "open" preserves the historical behaviour (an unreachable auditor
+# never blocks by itself); "closed" blocks instead, trading availability for
+# safety when the auditor itself cannot be trusted to have run.
+_VALID_AUDITOR_FAIL_MODES = ("open", "closed")
+
+# How often `_warn_auditor_degraded` is allowed to actually emit a WARN per
+# phase, so an extended auditor outage doesn't flood logs at full request
+# volume -- every individual degraded call still increments the Prometheus
+# counter and sets `FilterResult.degraded` regardless of this throttle.
+_AUDITOR_DEGRADED_WARN_INTERVAL_SECONDS = 60.0
 
 
 # Cached result of the NER-tier flag+licence gate for one org, expired after
@@ -320,13 +393,16 @@ class ContentFilter:
         auditor_model: str = "shieldgemma:2b",
         license_client: Any = None,
         features: Any = None,
+        auditor_fail_mode: str = "open",
     ) -> None:
         """Initialize content filter.
 
         license_client / features gate the NER tier only (see
         _ner_tier_enabled). Both default to None, which means "unlicensed":
         tiers 1 and 2 still run, so a caller that passes neither gets baseline
-        PII protection rather than none.
+        PII protection rather than none. ``features`` is also consulted for
+        the auditor fail-mode-policy kill switch (see
+        ``_auditor_fail_mode_policy_disabled``).
 
         Args:
             db: penguin-dal database instance
@@ -334,6 +410,13 @@ class ContentFilter:
             auditor_model: Model name for LLM auditor
             license_client: ``penguin_licensing`` client. None means the NER
                 tier stays off; the ungated pattern tiers still run.
+            auditor_fail_mode: ``"open"`` (default, preserves historical
+                behaviour) or ``"closed"``. Governs what `_filter()` does
+                when the auditor comes back `degraded` (unreachable,
+                timeout, non-200): "open" keeps the rule-based tiers-1-3
+                action; "closed" blocks instead. An invalid value falls
+                back to "open" with a logged warning. Normally sourced from
+                ``SECURITY_AUDITOR_FAIL_MODE`` by the caller.
             features: Feature-flag helper exposing ``is_feature_enabled``.
                 None skips the flag check, leaving the licence check to decide.
 
@@ -341,6 +424,31 @@ class ContentFilter:
         self.db = db
         self.ollama_base_url = ollama_base_url
         self.auditor_model = auditor_model
+
+        normalized_fail_mode = auditor_fail_mode.strip().lower()
+        if normalized_fail_mode not in _VALID_AUDITOR_FAIL_MODES:
+            logger.warning(
+                "Invalid auditor_fail_mode=%r (expected one of %s); defaulting to 'open'.",
+                auditor_fail_mode,
+                _VALID_AUDITOR_FAIL_MODES,
+            )
+            normalized_fail_mode = "open"
+        self.auditor_fail_mode = normalized_fail_mode
+
+        # Rate-limits `_warn_auditor_degraded`'s log line per (org_id, phase)
+        # (the Prometheus counter/FilterResult.degraded/audit-log flag are
+        # never throttled, only this log statement). Keyed by org to match
+        # every other per-org cache in this class -- see
+        # _auditor_fail_mode_flag_cache below for why a global key is wrong
+        # here (the flag it gates can be org-targeted).
+        self._last_auditor_degraded_warn: dict[tuple[int | None, str], float] = {}
+        # Short TTL cache for the auditor fail-mode-policy kill switch (see
+        # _auditor_fail_mode_policy_disabled), keyed by org_id -- same shape
+        # as _builtin_disable_cache/_ner_disable_cache/_ner_tier_cache below.
+        # `waddleai.disable-auditor-fail-mode-policy` can be org-targeted in
+        # PostHog, so a single process-wide cache entry would leak org A's
+        # resolved kill-switch state to org B.
+        self._auditor_fail_mode_flag_cache: dict[int | None, tuple[float, bool]] = {}
 
         # Compile built-in patterns
         self.compiled_patterns: dict[str, re.Pattern[str]] = {}
@@ -481,20 +589,44 @@ class ContentFilter:
                 violations.extend(await self._run_ner_patterns(text, phase, org_id))
 
             # Determine action based on violations
-            action, filtered_text = self._determine_action(text, violations)
+            action, filtered_text = self._determine_action(text, violations, phase)
             auditor_used = False
+            auditor_degraded = False
 
             # Phase 3: Invoke LLM auditor for uncertain cases
             if self._should_invoke_auditor(violations, action):
                 try:
-                    should_block, _ = await self._invoke_llm_auditor(
+                    audit_result = await self._invoke_llm_auditor(
                         text,
                         phase,
                         violations,
                         org_id,
                     )
                     auditor_used = True
-                    if should_block:
+                    if audit_result.degraded:
+                        # The auditor did not produce a real verdict (dead
+                        # endpoint, timeout, non-200) -- this used to be
+                        # silently indistinguishable from an ordinary ALLOW
+                        # (gh-207-adjacent finding). Make it observable
+                        # unless the kill switch reverts to that legacy
+                        # behaviour.
+                        if await self._auditor_fail_mode_policy_disabled(org_id):
+                            pass
+                        else:
+                            auditor_degraded = True
+                            effective_mode = self.auditor_fail_mode
+                            _record_fail_mode(
+                                phase,
+                                "fail_closed" if effective_mode == "closed" else "fail_open",
+                            )
+                            self._warn_auditor_degraded(phase, audit_result.error_class, org_id)
+                            if effective_mode == "closed":
+                                action = "block"
+                            # else ("open"): keep the rule-based `action` --
+                            # the deliberate availability trade-off, now
+                            # traceable via the counter/WARN/audit flag
+                            # above instead of silent.
+                    elif audit_result.should_block:
                         action = "block"
                 except (TypeError, AttributeError, KeyError, NameError, ImportError) as e:
                     # Programming defect in the auditor call path (e.g. a bad
@@ -516,11 +648,20 @@ class ContentFilter:
                     auditor_used = False
                     _record_fail_mode(phase, "fail_closed")
                 except Exception as e:
+                    # `_invoke_llm_auditor` itself no longer raises for
+                    # operational failures (timeout/connection/non-200) --
+                    # it returns a `degraded=True` AuditorResult, handled
+                    # above. Reaching here means an unexpected defect in
+                    # this call site's own code (e.g. `_auditor_fail_mode_
+                    # policy_disabled`/`_warn_auditor_degraded`) -- a rare
+                    # backstop, not the primary degraded path, so it always
+                    # fails open regardless of `self.auditor_fail_mode`.
                     logger.warning(
                         f"LLM auditor failed (phase={phase}): {e}. "
                         f"Continuing with rule-based decision."
                     )
                     _record_fail_mode(phase, "fail_open")
+                    auditor_degraded = True
 
             # Create result
             result = FilterResult(
@@ -530,6 +671,7 @@ class ContentFilter:
                 filtered_text=filtered_text,
                 auditor_used=auditor_used,
                 ner_backend=self.ner_filter.mode if self.ner_filter is not None else "none",
+                degraded=auditor_degraded,
             )
 
             # Log filtering event
@@ -565,6 +707,11 @@ class ContentFilter:
                 exc_info=True,
             )
             _record_fail_mode(phase, "fail_closed")
+            # Audit-trail the exit with the PII TYPES seen so far (never the
+            # values) so a fail-closed block is traceable (release-audit-2026-09-23).
+            self._log_fail_mode_event(
+                phase, "fail_closed", locals().get("violations", []), e, user_id, org_id, ip
+            )
             return FilterResult(
                 allowed=False,
                 action="block",
@@ -579,12 +726,78 @@ class ContentFilter:
             # (matches SecurityPolicyEngine's degrade-not-closed default).
             logger.error(f"Content filter error (phase={phase}): {e}", exc_info=True)
             _record_fail_mode(phase, "fail_open")
+            # A fail-open exit returns the ORIGINAL unfiltered text -- the mode
+            # most needing an audit trail. Log it with the PII TYPES detected
+            # before the failure, never the raw values (release-audit-2026-09-23,
+            # EU AI Act traceability / PII-egress).
+            self._log_fail_mode_event(
+                phase, "fail_open", locals().get("violations", []), e, user_id, org_id, ip
+            )
             return FilterResult(
                 allowed=True,
                 action="allow",
                 violations=[],
                 filtered_text=text,
                 auditor_used=False,
+            )
+
+    def _log_fail_mode_event(
+        self,
+        phase: str,
+        mode: str,
+        violations: list[FilterViolation],
+        error: BaseException,
+        user_id: int | None,
+        org_id: int | None,
+        ip: str | None,
+    ) -> None:
+        """Audit-trail a fail-open/fail-closed filter exit -- PII types only, never values.
+
+        Both exception exits of ``_filter`` previously produced zero audit rows,
+        so the failure mode most needing traceability (a fail-open exit returning
+        fully unredacted text) left no record (release-audit-2026-09-23,
+        G13/PII-egress). Records the *types* of PII detected before the failure
+        (rule name/type) and never a text sample, so the audit trail itself never
+        becomes a PII sink. Its own failure is swallowed and logged -- it must
+        never change or re-raise into the filtering decision.
+        """
+        pii_types = sorted({(v.rule_type or v.rule_name or "unknown") for v in violations})
+        logger.error(
+            "Content filter %s exit (phase=%s, user=%s, org=%s, ip=%s, pii_types=%s) after %s: %s",
+            mode,
+            phase,
+            user_id,
+            org_id,
+            ip,
+            pii_types,
+            type(error).__name__,
+            error,
+        )
+
+        if self.db is None:
+            return
+        try:
+            violations_json = json.dumps(
+                [{"rule_name": v.rule_name, "rule_type": v.rule_type} for v in violations]
+            )
+            self.db.content_filter_audit_log.insert(
+                phase=phase,
+                user_id=user_id,
+                organization_id=org_id,
+                ip_address=ip,
+                action_taken=mode,  # "fail_open" | "fail_closed"
+                violations_json=violations_json,
+                text_sample="",  # never persist raw text on an error path
+                auditor_used=False,
+                timestamp=datetime.utcnow(),
+                degraded=True,
+            )
+        except Exception as log_exc:  # noqa: BLE001 -- audit failure must not mask the exit
+            logger.error(
+                "content_filter_audit_log insert failed on %s path (phase=%s): %s",
+                mode,
+                phase,
+                log_exc,
             )
 
     async def _run_builtin_patterns(
@@ -706,13 +919,88 @@ class ContentFilter:
 
         return violations
 
+    async def _auditor_fail_mode_policy_disabled(self, org_id: int | None) -> bool:
+        """Whether the `DISABLE_AUDITOR_FAIL_MODE_POLICY_FLAG` kill switch is ON.
+
+        Unseen/OFF (the default) keeps the fix active: a degraded auditor
+        call increments the fail-mode counter, logs a rate-limited WARN,
+        and sets `FilterResult.degraded` (-> the gh-207 audit-log flag),
+        resolved via `self.auditor_fail_mode`. ON reverts to the pre-fix
+        legacy behaviour -- a degraded call is silently treated as an
+        ordinary ALLOW, with none of the above. A short TTL cache keeps a
+        PostHog outage (or a cluster of degraded calls in one incident)
+        from re-checking the flag on every single one. Cached per `org_id`
+        (not globally) because the flag itself can be org-targeted in
+        PostHog -- see `_auditor_fail_mode_flag_cache`'s docstring in
+        `__init__`.
+        """
+        if self._features is None:
+            return False
+
+        now = time.monotonic()
+        cached = self._auditor_fail_mode_flag_cache.get(org_id)
+        if cached is not None:
+            checked_at, disabled = cached
+            if now - checked_at < _AUDITOR_FAIL_MODE_FLAG_CACHE_TTL:
+                return disabled
+
+        try:
+            disabled = await asyncio.to_thread(
+                self._features.is_feature_enabled,
+                DISABLE_AUDITOR_FAIL_MODE_POLICY_FLAG,
+                distinct_id=str(org_id) if org_id else "server",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Auditor fail-mode-policy kill-switch check failed; keeping the "
+                "mechanism ON (fail toward visibility): %s",
+                exc,
+            )
+            disabled = False
+
+        self._auditor_fail_mode_flag_cache[org_id] = (now, disabled)
+        return bool(disabled)
+
+    def _warn_auditor_degraded(
+        self, phase: str, error_class: str | None, org_id: int | None
+    ) -> None:
+        """Log a rate-limited WARN the first time the auditor degrades in a window.
+
+        Every individual degraded call still increments
+        `_content_filter_fail_total` and sets `FilterResult.degraded`/the
+        audit-log flag unconditionally -- this only throttles the log
+        statement itself (once per `(org_id, phase)` per
+        `_AUDITOR_DEGRADED_WARN_INTERVAL_SECONDS`) so an extended outage
+        doesn't flood logs at full request volume. Keyed by org (not just
+        phase) for the same cross-tenant reason as
+        `_auditor_fail_mode_flag_cache`: an outage scoped to one org's
+        auditor configuration shouldn't suppress another org's first WARN.
+        Never logs prompt content.
+        """
+        now = time.monotonic()
+        key = (org_id, phase)
+        last = self._last_auditor_degraded_warn.get(key, 0.0)
+        if now - last < _AUDITOR_DEGRADED_WARN_INTERVAL_SECONDS:
+            return
+        self._last_auditor_degraded_warn[key] = now
+        logger.warning(
+            "LLM auditor degraded (org=%s, phase=%s, error_class=%s, fail_mode=%s) -- "
+            "a rule-based tiers-1-3 decision is being used instead of a real "
+            "auditor verdict. (Further occurrences in this window are "
+            "suppressed from logs but still counted and audit-logged.)",
+            org_id,
+            phase,
+            error_class or "unknown",
+            self.auditor_fail_mode,
+        )
+
     async def _invoke_llm_auditor(
         self,
         text: str,
         phase: str,
         violations: list[FilterViolation],
         org_id: int | None = None,
-    ) -> tuple[bool, str]:
+    ) -> AuditorResult:
         """Invoke local Ollama LLM auditor for uncertain cases.
 
         Args:
@@ -722,7 +1010,11 @@ class ContentFilter:
             org_id: Organization ID for custom system prompt
 
         Returns:
-            Tuple of (should_block, explanation)
+            An `AuditorResult`. Every network/IO return path below sets
+            `degraded` explicitly -- a dead/timing-out/non-200 auditor is
+            never allowed to look like an ordinary successful verdict to
+            the caller (see `AuditorResult`'s docstring and `_filter()`'s
+            call site).
 
         """
         is_shieldgemma = "shieldgemma" in self.auditor_model.lower()
@@ -781,9 +1073,18 @@ class ContentFilter:
             ]
 
         # Everything past this point is genuine network/IO. Operational
-        # failures here (unreachable host, timeout, malformed upstream
-        # response) are the deliberate, documented fail-open policy for
-        # this method -- distinct from the message-building defects above.
+        # failures here (unreachable host, timeout, non-200, malformed
+        # upstream response) are the deliberate, documented fail-open
+        # *default* for this method -- distinct from the message-building
+        # defects above -- but every such path now returns
+        # `degraded=True` instead of a bare tuple, so the caller (not this
+        # method) decides what "fail-open" actually means via
+        # `self.auditor_fail_mode` (see `_filter()`'s call site).
+        start = time.monotonic()
+
+        def _observe(outcome: str) -> None:
+            _auditor_duration_seconds.labels(outcome=outcome).observe(time.monotonic() - start)
+
         try:
             async with aiohttp.ClientSession() as session:
                 try:
@@ -793,6 +1094,15 @@ class ContentFilter:
                             "model": self.auditor_model,
                             "stream": False,
                             "messages": messages,
+                            # A guard returns a verdict, not reasoning. Gemma-4-family
+                            # models think by default and those tokens land in neither
+                            # `response` nor `thinking`, so a thinking auditor either
+                            # returns "" (unparseable -> fail-closed) or burns the 10s
+                            # timeout (-> fail-open). tier4_model is operator-
+                            # configurable, so a Gemma 4 guard is reachable config, not
+                            # a hypothetical. Verified a no-op on shieldgemma:2b, which
+                            # has no thinking mode: identical verdict, no error.
+                            "think": False,
                         },
                         timeout=aiohttp.ClientTimeout(total=10),
                     ) as resp:
@@ -813,12 +1123,15 @@ class ContentFilter:
                                     # ContentFilter has no fail_mode concept of
                                     # its own (that is SecurityPolicyEngine's
                                     # job, layered on top) -- its own safe
-                                    # default is fail-closed.
+                                    # default is fail-closed. Not `degraded`:
+                                    # the model DID respond, it just couldn't
+                                    # be parsed into a verdict.
                                     logger.warning(
                                         f"Granite Guardian unparseable verdict ({phase}): "
                                         f"{response_text[:100]!r} -- failing closed"
                                     )
-                                    return True, "unparseable"
+                                    _observe("block")
+                                    return AuditorResult(should_block=True, reason="unparseable")
                                 should_block = verdict == "block"
                             else:
                                 should_block = "BLOCK" in response_text.upper()
@@ -828,20 +1141,49 @@ class ContentFilter:
                                 f"{'BLOCK' if should_block else 'ALLOW'} "
                                 f"(response: {response_text[:100]})"
                             )
-                            return should_block, response_text
+                            _observe("block" if should_block else "allow")
+                            return AuditorResult(should_block=should_block, reason=response_text)
+
+                        logger.warning(
+                            f"LLM auditor non-200 status ({phase}): {resp.status}. "
+                            f"Allowing content (fail-open policy)."
+                        )
+                        _observe("degraded")
+                        return AuditorResult(
+                            should_block=False,
+                            reason=f"auditor http {resp.status}",
+                            degraded=True,
+                            error_class="HTTPStatus",
+                        )
 
                 except TimeoutError:
                     logger.warning(
                         f"LLM auditor timeout ({phase}). Allowing content (fail-open policy)."
                     )
-                    return False, "auditor timeout"
+                    _observe("degraded")
+                    return AuditorResult(
+                        should_block=False,
+                        reason="auditor timeout",
+                        degraded=True,
+                        error_class="TimeoutError",
+                    )
 
         except Exception as e:
             logger.warning(
                 f"LLM auditor error ({phase}): {e}. Allowing content (fail-open policy)."
             )
+            _observe("degraded")
+            return AuditorResult(
+                should_block=False,
+                reason="auditor unavailable",
+                degraded=True,
+                error_class=type(e).__name__,
+            )
 
-        return False, "auditor unavailable"
+        # Unreachable: every branch above (200/non-200/TimeoutError/generic
+        # Exception) returns explicitly. Kept for mypy --strict completeness
+        # and as a loud failure if a future edit adds a silent fall-through.
+        raise AssertionError("unreachable: _invoke_llm_auditor fell through all return paths")
 
     def _load_system_prompt(self, org_id: int | None) -> str:
         """Load custom system prompt from DB, or fall back to default.
@@ -1100,12 +1442,15 @@ class ContentFilter:
         self,
         text: str,
         violations: list[FilterViolation],
+        phase: str = "input",
     ) -> tuple[str, str]:
         """Determine filtering action and apply transformations.
 
         Args:
             text: Original text
             violations: Detected violations
+            phase: "input" or "output" -- recorded on the PII telemetry so an
+                operator can distinguish prompt-side from response-side finds
 
         Returns:
             Tuple of (action, filtered_text)
@@ -1117,16 +1462,56 @@ class ContentFilter:
         # Check for any block-level violations
         block_violations = [v for v in violations if v.action == "block"]
         if block_violations:
+            self._emit_pii_detected(block_violations, phase, "block")
             return "block", text
 
         # Check for redact violations
         redact_violations = [v for v in violations if v.action == "redact"]
         if redact_violations:
+            self._emit_pii_detected(redact_violations, phase, "redact")
             filtered_text = self._apply_redactions(text, redact_violations)
             return "redact", filtered_text
 
         # Remaining violations are log-only
+        self._emit_pii_detected(violations, phase, "log")
         return "log", text
+
+    def _emit_pii_detected(
+        self,
+        violations: list[FilterViolation],
+        phase: str,
+        action: str,
+    ) -> None:
+        """Record that PII was found, by type -- as a metric and a log line.
+
+        Counts one per violation so a request containing three emails reports
+        three, not one: the interesting operational question is how much PII is
+        flowing, not merely whether any did.
+
+        The matched TEXT is never emitted. It is unbounded as a label and it is
+        the very data being protected -- a telemetry pipeline is exactly where
+        PII should not be re-introduced. Type, phase and action are all bounded.
+
+        Never raises: a telemetry failure must not change a filtering decision.
+        """
+        try:
+            counter = pii_detected_counter()
+            by_type: dict[str, int] = {}
+            for v in violations:
+                by_type[v.rule_name] = by_type.get(v.rule_name, 0) + 1
+            for pii_type, count in by_type.items():
+                counter.add(
+                    count,
+                    {"pii_type": pii_type, "phase": phase, "action": action},
+                )
+            logger.info(
+                "PII detected: phase=%s action=%s counts=%s",
+                phase,
+                action,
+                by_type,
+            )
+        except Exception as e:  # pragma: no cover - telemetry must never gate filtering
+            logger.warning(f"PII telemetry emission failed: {e}")
 
     def _apply_redactions(
         self,
@@ -1155,11 +1540,18 @@ class ContentFilter:
                 if violation.full_matched_text
                 else violation.matched_text
             )
+            # Name the KIND of thing removed, e.g. [REDACTED:EMAIL]. A bare
+            # [REDACTED] destroys the sentence's meaning for the downstream
+            # model -- "email [REDACTED] about the invoice" could have hidden a
+            # person, an address or a date. The type restores that without
+            # restoring the value, and it matches what the pseudonymize path
+            # already does ([PSEUDO_EMAIL_1]).
+            placeholder = f"[REDACTED:{violation.rule_name.upper()}]"
             # Escape special regex characters and replace
             pattern = re.escape(redact_text)
             redacted = re.sub(
                 pattern,
-                "[REDACTED]",
+                placeholder,
                 redacted,
                 flags=re.IGNORECASE,
             )
@@ -1390,7 +1782,11 @@ class ContentFilter:
             List of FilterViolation objects with rule_type='ner_entity'
 
         """
-        if self.ner_filter is None:
+        # `ner_analyze` is set alongside `self.ner_filter` in __init__ (both
+        # come from the same successful/failed import+init), so this also
+        # narrows `ner_analyze` for the run_in_executor call below without
+        # changing the existing fail-open early-return behavior.
+        if self.ner_filter is None or ner_analyze is None:
             return []
 
         violations: list[FilterViolation] = []
@@ -1585,14 +1981,23 @@ class ContentFilter:
                 violations_json=violations_json,
                 text_sample=text_sample,
                 auditor_used=result.auditor_used,
-                # regression: bug found writing tests/e2e/test_security_pii_e2e.py --
-                # this previously passed timestamp=time.time() (a float epoch), but
-                # the column is Field("timestamp", "datetime", ...) and penguin-dal
-                # (unlike the prior raw-sqlite3 path) rejects a non-datetime value,
-                # so every audit row insert silently failed (caught by this
-                # function's own try/except below) and no PII/injection filtering
-                # decision was ever actually logged. Omit the kwarg and let the
-                # field's own `default=datetime.utcnow` apply.
+                # regression: gh-207 -- `timestamp`/`degraded` are NOT NULL
+                # columns whose only default lived on the *Python-side*
+                # SQLAlchemy model (services/management/app/models_sqlalchemy.py)
+                # and, for `timestamp`, the PyDAL Field() default in
+                # shared/database/models.py. Neither ever applies here:
+                # SQLAlchemy defaults only fire through the SQLAlchemy ORM
+                # insert path, and get_db() reflects this table (already
+                # created by Alembic) before define_tables() runs, so
+                # _define_table_if_absent() skips define_table() entirely
+                # and the PyDAL Field default is never registered either.
+                # A prior fix (see the historical note this replaces) only
+                # ever worked against a self-migrated SQLite schema for
+                # exactly that reason. Both columns are now set explicitly
+                # here AND backed by a server_default in the migration, so
+                # the row is correct regardless of which layer inserts it.
+                timestamp=datetime.utcnow(),
+                degraded=result.degraded,
             )
         except (TypeError, AttributeError, KeyError, NameError, ImportError) as e:
             # A programming defect (schema-drifted column, bad kwarg) --

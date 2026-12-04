@@ -1,15 +1,25 @@
 # Default values for penguincode
 # This is a YAML-formatted file.
 
-# Global settings
+# Global settings. Namespace = product name only, never env-suffixed (the
+# environment lives in the context and the values filename, e.g. alpha.yml /
+# beta.yml / gamma.yml / production.yml -- never here).
 global:
-  namespace: penguincode-prod
+  namespace: penguincode
 
-# Image configuration
+# Image configuration. `tag: latest` is the Helm-implicit-default placeholder
+# only -- every real environment values file (alpha.yml/beta.yml/gamma.yml/
+# production.yml) overrides this with its own pinned reference (tier tag or
+# SHA256 digest; see critical-rules.md Dependency Pinning).
 image:
   repository: penguincode/server
   pullPolicy: IfNotPresent
   tag: latest
+  # Immutable SHA256 digest (e.g. "sha256:<digest>") -- takes precedence over
+  # `tag` when set (see templates/_helpers.tpl penguincode.image). Required
+  # in production (critical-rules.md Dependency Pinning); left empty
+  # everywhere else so `tag` is used.
+  digest: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -35,16 +45,70 @@ server:
       cpu: 500m
       memory: 1Gi
 
-  # gRPC health check configuration
+  # gRPC health check configuration. penguincode_cli/server/main.py now
+  # registers the standard grpc.health.v1.Health service
+  # (server/grpc_health.py), driven by the real server lifecycle (db pool,
+  # index workers, startup/shutdown drain) -- so nativeGrpcProbe defaults ON:
+  # liveness checks overall health (`grpcServiceName: ""`), readiness checks
+  # `penguincode.knowledge.v1.KnowledgeService` specifically (hardcoded in
+  # templates/server-deployment.yaml's readinessProbe -- the capability this
+  # server exists to provide). Set `nativeGrpcProbe: false` ONLY for a
+  # cluster older than K8s 1.27 (the native `grpc:` probe type went GA in
+  # 1.27) -- that reverts both probes to the exec-based
+  # grpc.channel_ready_future check, which only proves the TCP/HTTP2 channel
+  # accepts connections, never that the server is actually serving.
   healthCheck:
     enabled: true
     grpc:
       port: 50051
+    nativeGrpcProbe: true
+    # grpc.health.v1.Health service name for the LIVENESS probe only --
+    # empty string is the conventional "overall server health" name.
+    # Readiness always checks KnowledgeService (see template); this knob
+    # does not affect readiness.
+    grpcServiceName: ""
+
+  # O4-b: generous enough to cover a slow model-registry/config load on
+  # first start without racing the (much tighter) steady-state liveness
+  # check above -- the kubelet does not run liveness/readiness at all until
+  # this succeeds once. 5s + 24*5s = ~125s of startup grace.
+  startupProbe:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 24
+
+  # O5-a: pod-level drain window -- must comfortably outlast an in-flight
+  # agent/chat RPC plus preStopSleepSeconds below.
+  terminationGracePeriodSeconds: 120
+  # O5-a: preStop sleep so the Service/EndpointSlice entry has time to
+  # propagate removal before SIGTERM reaches the process.
+  preStopSleepSeconds: 10
+
+  # O4: PodDisruptionBudget -- see templates/pdb.yaml. Only actually renders
+  # when the effective replica count (autoscaling.minReplicas when
+  # autoscaling.enabled, else server.replicas) is greater than 1, so a
+  # single-replica environment (alpha) is never blocked from voluntary
+  # eviction by its own PDB.
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+  # O9: gRPC server thread-pool size, previously hardcoded (`max_workers=10`
+  # in penguincode_cli/server/main.py's grpc.aio.server(...)). Wired to
+  # PENGUINCODE_GRPC_MAX_WORKERS -- server-side env read is a separate,
+  # non-Helm change (tracked outside this PR); the chart-side plumbing here
+  # is ready the moment that lands, with a default matching today's value.
+  grpcMaxWorkers: 10
 
   # Environment configuration
   env:
-    # Ollama connection
-    OLLAMA_HOST: "host.docker.internal"
+    # Ollama connection -- canonical (config-hygiene ops-audit 2026-10-09;
+    # see docs/penguincode/CONFIGURATION.md "Ollama endpoints" table).
+    # Legacy OLLAMA_API_URL/OLLAMA_URL/OLLAMA_HOST/OLLAMA_BASE_URL still
+    # resolve (lower precedence, DEPRECATION-warned) if set instead.
+    WADDLEAI_OLLAMA_URL: "http://host.docker.internal:11434"
     OLLAMA_TIMEOUT: "120"
 
     # Server configuration
@@ -57,14 +121,15 @@ server:
 
     # Model configuration
     PENGUINCODE_MODEL_PLANNING: "deepseek-coder:6.7b"
-    PENGUINCODE_MODEL_ORCHESTRATION: "llama3.2:3b"
+    PENGUINCODE_MODEL_ORCHESTRATION: "gemma4:12b-it-qat"
     PENGUINCODE_MODEL_EXECUTION: "qwen2.5-coder:7b"
-    PENGUINCODE_MODEL_EXPLORATION: "llama3.2:3b"
-    PENGUINCODE_MODEL_RESEARCH: "llama3.2:3b"
+    PENGUINCODE_MODEL_EXPLORATION: "gemma4:12b-it-qat"
+    PENGUINCODE_MODEL_RESEARCH: "gemma4:e4b"
 
-    # Memory configuration
+    # Memory configuration -- pgvector is the platform default (chromadb removed
+    # platform-wide, T9: 4 open CVEs, no patched release; spec §11).
     PENGUINCODE_MEMORY_ENABLED: "true"
-    PENGUINCODE_MEMORY_STORE: "chroma"
+    PENGUINCODE_MEMORY_STORE: "pgvector"
     PENGUINCODE_EMBEDDING_MODEL: "nomic-embed-text"
 
     # GPU regulators
@@ -83,7 +148,174 @@ server:
     # Generate config from ENV
     PENGUINCODE_USE_ENV_CONFIG: "true"
 
-# Optional Ollama service (disabled by default in production)
+# PostHog feature-flag client (flags/client.py). POSTHOG_KEY is secret-sourced
+# (see `flags.posthog` secret wiring + templates/secret.yaml), never placed
+# here in plaintext. Host is not sensitive (a URL), rendered into the
+# ConfigMap by templates/configmap.yaml.
+#
+# Knowledge-platform flags (spec §10): default OFF, ship dark -- flip on per
+# environment only after validation. Env override name derived by
+# flags/client.py: PENGUINCODE_FLAG_<NAME>.
+flags:
+  posthog:
+    host: "https://license.penguintech.io"
+    # Preferred: reference a Secret created out-of-band (kubectl/External
+    # Secrets Operator). Leave apiKey empty when set.
+    existingSecret: ""
+    secretKey: POSTHOG_KEY
+    # Dev-only convenience fallback -- NEVER commit a real key here, and
+    # never pass one via `--set`/`--set-string` (shell history). Use
+    # existingSecret in every shared environment.
+    apiKey: ""
+  rag: false
+  codeGraph: false
+  knowledgeGraph: false
+  memoryGraph: false
+
+# OpenTelemetry (observability/otel.py) -- endpoint is env-configurable, never
+# hardcoded (critical-rules.md Observability); empty = no-op providers, never
+# crashes (see otel.py). Rendered into the ConfigMap by templates/configmap.yaml.
+otel:
+  endpoint: ""
+  protocol: "grpc"
+  serviceName: "penguincode"
+  deploymentEnvironment: "production"
+  # Optional: auth headers for the OTLP exporter, secret-sourced only (never
+  # inline). Leave both existingSecret and value empty to omit the env var
+  # entirely (most collectors need no auth header in-cluster).
+  headers:
+    existingSecret: ""
+    secretKey: OTEL_EXPORTER_OTLP_HEADERS
+    # Dev-only convenience fallback -- NEVER commit a real header value here,
+    # and never pass one via `--set`/`--set-string` (shell history).
+    value: ""
+
+# Shared WaddleAI Postgres (pgvector) -- penguincode uses its OWN
+# least-privilege role (`penguincode_app`), owning ONLY the `penguincode`
+# schema -- NEVER the `waddleai` app role/schema (spec §9). Cross-namespace:
+# the WaddleAI Postgres Service lives in the `waddleai` namespace
+# (k8s/helm/waddleai/templates/postgres-service.yaml).
+#
+# RUNBOOK -- what an operator must provision before `helm install`:
+#   1. Once per cluster/DB (or let bootstrapRole below do it): an ADMIN
+#      Secret (postgres.adminExistingSecret) holding a DSN for a role with
+#      CREATEROLE + the ability to CREATE EXTENSION (superuser, or a role
+#      granted pg_create_subscription/superuser-equivalent on managed PG).
+#      Used ONLY by templates/role-bootstrap-job.yaml and
+#      templates/migration-job.yaml -- never the server.
+#   2. An app-role password Secret (postgres.bootstrapRole.passwordExistingSecret)
+#      holding the plaintext password the bootstrap Job uses in its
+#      `CREATE ROLE penguincode_app ... PASSWORD` statement.
+#   3. An app DSN Secret (postgres.existingSecret) holding the
+#      `penguincode_app` role's connection string, with the SAME password as
+#      (2) -- e.g. postgresql://penguincode_app:<same-password>@waddleai-postgres.waddleai.svc.cluster.local:5432/waddleai.
+#      Used by the server Deployment only.
+#   DBAs who pre-create the role/schema/extension manually out-of-band can
+#   set postgres.bootstrapRole.enabled: false and skip (2) -- (1) and (3)
+#   are still required (the migration Job always uses the admin DSN).
+postgres:
+  namespace: waddleai
+  serviceName: waddleai-postgres
+  port: 5432
+  # LEAST-PRIVILEGE app-role DSN -- used by the server Deployment only.
+  # Preferred: reference a Secret created out-of-band (kubectl/External
+  # Secrets Operator/sealed-secrets) holding the connection DSN.
+  existingSecret: ""
+  secretKey: PGVECTOR_URL
+  # Dev-only convenience fallback -- NEVER commit a real DSN here, and never
+  # pass one via `--set`/`--set-string` (shell history, token/secret
+  # hygiene). Use existingSecret in every shared environment.
+  dsn: ""
+
+  # ADMIN DSN -- used ONLY by the role-bootstrap Job and the migration Job
+  # (CREATE ROLE / CREATE EXTENSION / DDL all need elevated privileges).
+  # NEVER used by the server Deployment. Preferred: existingSecret created
+  # out-of-band, pointing at a superuser/admin-privileged Postgres role on
+  # the shared WaddleAI instance (NOT the waddleai app role).
+  adminExistingSecret: ""
+  adminSecretKey: PGVECTOR_ADMIN_URL
+  # Dev-only convenience fallback -- NEVER commit a real DSN here, and never
+  # pass one via `--set`/`--set-string` (shell history, token/secret
+  # hygiene). Use adminExistingSecret in every shared environment.
+  adminDsn: ""
+
+  # One-time least-privilege role bootstrap (templates/role-bootstrap-job.yaml)
+  # -- creates the `penguincode_app` role, the `penguincode` schema owned by
+  # it, and the `vector` extension (admin-only). Runs as a Helm pre-install
+  # hook before the migration Job. Idempotent -- safe on every install/upgrade.
+  bootstrapRole:
+    enabled: true
+    backoffLimit: 3
+    activeDeadlineSeconds: 120
+    appRoleName: penguincode_app
+    schema: penguincode
+    # Preferred: reference a Secret created out-of-band holding the
+    # plaintext password used in the CREATE ROLE/ALTER ROLE statement --
+    # MUST match the password embedded in postgres.existingSecret's app DSN.
+    passwordExistingSecret: ""
+    passwordSecretKey: PENGUINCODE_APP_ROLE_PASSWORD
+    # Dev-only convenience fallback -- NEVER commit a real password here, and
+    # never pass one via `--set`/`--set-string` (shell history, token/secret
+    # hygiene). Use passwordExistingSecret in every shared environment.
+    password: ""
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+# Idempotent schema/migration init Job (db/migrate.py, T1) -- runs as a Helm
+# pre-install/pre-upgrade hook before the server rolls out (spec §9, §11).
+migration:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  resources:
+    limits:
+      cpu: 250m
+      memory: 256Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+# Cross-namespace CiliumNetworkPolicy egress (spec §9; security.md Kubernetes
+# Network Security). Guarded by a live capability check so non-Cilium
+# clusters still render/install cleanly (see templates/networkpolicy.yaml).
+cilium:
+  enabled: true
+  networkPolicy:
+    enabled: true
+  egress:
+    # Shared WaddleAI Ollama fleet (embeddings/LLM), cross-namespace. NOTE:
+    # the waddleai chart's own `waddleai-allow-fleet-ingress` CiliumNetworkPolicy
+    # admits ingress from the AIProxy component only today -- this egress
+    # rule is necessary but not sufficient until that ingress policy is
+    # extended to admit penguincode too (tracked separately; not owned by
+    # this chart).
+    ollama:
+      enabled: true
+      namespace: waddleai
+      labels:
+        app.kubernetes.io/name: waddleai
+        app.kubernetes.io/component: ollama
+      port: 11434
+    # Additional in-cluster, cross-namespace destinations (e.g. an in-cluster
+    # OTel collector Service) as {namespace, matchLabels, ports}.
+    extraEndpoints: []
+    # External destinations (e.g. a hosted OTLP backend) as {matchName, port}.
+    # PostHog CE's default host is allowlisted here; add the OTLP collector's
+    # FQDN per environment once OTEL_EXPORTER_OTLP_ENDPOINT is set.
+    extraFQDNs:
+      - matchName: license.penguintech.io
+        port: 443
+
+# Optional Ollama service (disabled by default in production). `tag: latest`
+# is the Helm-implicit-default placeholder only -- see the `image:` block
+# above; no environment values file should ever enable this with a mutable
+# tag (external image -- SHA256 digest required in every environment per
+# critical-rules.md Dependency Pinning once enabled).
 ollama:
   enabled: false
   name: ollama
@@ -133,11 +365,25 @@ serviceAccount:
 # Pod annotations
 podAnnotations: {}
 
-# Pod security context
-podSecurityContext: {}
+# Pod security context (PenguinTech baseline; image already runs as a
+# non-root `penguin` user -- see Dockerfile.server -- so runAsNonRoot is
+# satisfied by the image default without pinning a numeric UID here).
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 
-# Security context
-securityContext: {}
+# Security context (PenguinTech baseline). readOnlyRootFilesystem is left
+# false: docker-entrypoint.sh writes /app/config.yaml at container start and
+# the docs-RAG page cache defaults under /app/.penguincode (PENGUINCODE_DOCS_CACHE_DIR) --
+# flipping this to true needs an emptyDir mount for both paths first
+# (tracked as a follow-up, out of T15 scope).
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
 
 # Node selector
 nodeSelector: {}
@@ -164,12 +410,11 @@ ingress:
       hosts:
         - penguincode.example.com
 
-# Persistence for data
-persistence:
-  enabled: true
-  size: 10Gi
-  storageClass: ""
-  accessMode: ReadWriteOnce
+# NOTE: the chroma-backed data PVC (persistence:, volumeMounts, and
+# PENGUINCODE_CHROMA_PATH/COLLECTION env) has been removed -- penguincode no
+# longer stores vectors on a local volume; the shared WaddleAI Postgres
+# (`postgres:` above) is the vector + graph store for every environment
+# (spec §9, §11).
 
 # Autoscaling
 autoscaling:
@@ -178,3 +423,63 @@ autoscaling:
   maxReplicas: 10
   targetCPUUtilizationPercentage: 80
   targetMemoryUtilizationPercentage: 80
+
+# Observability baseline (O2 fix): Prometheus Operator ServiceMonitor +
+# PrometheusRule + Grafana sidecar-discovered dashboard for the server.
+# Default OFF so a cluster without the Prometheus Operator CRDs still
+# templates/installs this chart cleanly (alpha). Flip monitoring.enabled=true
+# in beta.yml/gamma.yml/production.yml once the operator is present.
+#
+# The server's REST app (penguincode_cli/server/rest_app.py, port 8080) now
+# exposes a Prometheus `/metrics` route (opt-out kill-switch
+# `penguincode.disable-prometheus-metrics`) alongside OTLP push
+# (penguincode_cli/observability/otel.py) -- serving
+# rpc_server_duration_seconds/rpc_server_requests_total/index_queue_depth/
+# index_jobs_total/db_pool_waiting, matching the management/proxy convention
+# (shared/utils/metrics.py). The ServiceMonitor below scrapes
+# `monitoring.serviceMonitor.path` on the existing `rest` Service port.
+# feature_flag_evaluations_total/license_checks_total remain unimplemented
+# for penguincode specifically (penguincode_cli/flags/client.py never
+# records them) -- see prometheusrule-server.yaml's
+# PenguinCodeFeatureFlagEvalErrors/PenguinCodeLicenseCheckErrors comments.
+monitoring:
+  enabled: false
+  namespace: ""
+  extraLabels: {}
+  scrapeSourceNamespaceLabels:
+    kubernetes.io/metadata.name: monitoring
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /metrics
+  prometheusRule:
+    enabled: true
+    slo:
+      availabilityTargetPercent: "99.9"
+      latencyP95Seconds: "5"
+      latencyP99Seconds: "15"
+      errorBudgetWindow: 30d
+      burnRateFast:
+        longWindow: 2h
+        shortWindow: 10m
+        threshold: "0.0072"
+      burnRateMid:
+        longWindow: 6h
+        shortWindow: 30m
+        threshold: "0.006"
+      burnRateSlow:
+        longWindow: 1d
+        shortWindow: 2h
+        threshold: "0.003"
+      burnRateSlowest:
+        longWindow: 3d
+        shortWindow: 6h
+        threshold: "0.001"
+      # Index-build queue depth considered saturated above this many
+      # pending jobs (index_queue_depth).
+      indexQueueDepthThreshold: "50"
+  dashboards:
+    enabled: true
+    sidecarLabelKey: grafana_dashboard
+    sidecarLabelValue: "1"

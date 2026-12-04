@@ -73,7 +73,7 @@ penguincode setup
 This command:
 1. Creates config directories at `~/.config/penguincode/`
 2. Checks Ollama connectivity
-3. Pulls default models (llama3.2:3b, qwen2.5-coder:7b, nomic-embed-text)
+3. Pulls default models (gemma4:12b-it-qat, gemma4:e4b, qwen2.5-coder:7b, nomic-embed-text)
 4. Creates `.penguincode/` directory in your project
 
 **Options:**
@@ -89,11 +89,13 @@ penguincode setup --ollama-url http://remote:11434  # Custom Ollama URL
 
 ```bash
 # Required models
-ollama pull llama3.2:3b          # Research, orchestration (2GB)
+ollama pull gemma4:12b-it-qat          # Coding roles: orchestration, exploration (~8GB)
+ollama pull gemma4:e4b          # Research and other non-code roles (~4GB)
 ollama pull qwen2.5-coder:7b     # Code execution (4.7GB)
 ollama pull nomic-embed-text     # Required for docs RAG (274MB)
 
 # Optional additional models
+ollama pull gemma4:12b-it-qat           # Recommended for complex ops like coding
 ollama pull deepseek-coder:6.7b  # Planning, debugging (3.8GB)
 ollama pull codellama:7b         # Code review (3.8GB)
 ollama pull mistral:7b           # Documentation (4.1GB)
@@ -102,7 +104,8 @@ ollama pull mistral:7b           # Documentation (4.1GB)
 **Note**: `nomic-embed-text` is required for documentation RAG indexing. Without it, you'll see "Indexed 0 chunks" errors.
 
 **Model selection by task**:
-- **Chat/Research**: llama3.2:3b (fast, general purpose)
+- **Chat/Research**: gemma4:e4b (fast, general purpose)
+- **Coding roles**: gemma4:12b-it-qat (orchestration, exploration -- e4b tested poorly at coding)
 - **Code Generation**: qwen2.5-coder:7b (best code quality)
 - **Planning**: deepseek-coder:6.7b (best architecture)
 - **Review**: codellama:7b (code analysis)
@@ -147,12 +150,12 @@ Assign different models for different tasks:
 ```yaml
 models:
   planning: "deepseek-coder:6.7b"      # Complex planning tasks
-  orchestration: "llama3.2:3b"         # Task coordination
-  research: "llama3.2:3b"              # Web research
+  orchestration: "gemma4:12b-it-qat"         # Task coordination
+  research: "gemma4:e4b"              # Web research
   execution: "qwen2.5-coder:7b"        # Code generation (complex)
   execution_lite: "qwen2.5-coder:1.5b" # Code generation (simple)
-  exploration: "llama3.2:3b"           # Code exploration
-  exploration_lite: "llama3.2:1b"      # Fast file reads
+  exploration: "gemma4:12b-it-qat"           # Code exploration
+  exploration_lite: "gemma4:12b-it-qat"      # Fast file reads
 ```
 
 ### Agent Configuration
@@ -165,7 +168,7 @@ agents:
     model: "qwen2.5-coder:7b"
     description: "Code mutations, file writes, bash execution"
   explorer:
-    model: "llama3.2:3b"
+    model: "gemma4:12b-it-qat"
     description: "Codebase navigation, file reading"
   reviewer:
     model: "codellama:7b"
@@ -232,12 +235,10 @@ research:
 ```yaml
 memory:
   enabled: true
-  vector_store: "chroma"  # chroma | qdrant | pgvector
+  vector_store: "pgvector"  # pgvector (default) | qdrant
   embedding_model: "nomic-embed-text"  # Required for indexing
 
   stores:
-    chroma:
-      path: "./.penguincode/memory"
       collection: "penguincode_memory"
 ```
 
@@ -399,6 +400,31 @@ auth:
   token_expiry: 3600
 ```
 
+### Offline Behavior & Connectivity
+
+The CLI's only path to the knowledge platform (docs search, code graph, scoped memory)
+is the gRPC server (`standalone`/`remote` mode) -- here's what happens when it, or the
+WaddleAI auth service behind it, is unreachable:
+
+| Capability | Server unreachable | WaddleAI auth unreachable |
+|---|---|---|
+| `/docs search <query>` | Serves the last successful result for that exact query, marked `(stale (last synced N min ago))` or `(cached N min ago)` -- or a clear error if nothing was ever cached for it | Same -- a cached read needs no fresh token |
+| `/index`, `/index-code` (writes) | Fails with a clear error; nothing is queued locally | Fails with a clear error |
+| `/memory add`/`/memory search` | Degrades silently (mirrors the pre-server-side behavior) | Degrades silently |
+| Local chat (Ollama-only) | Unaffected -- no server dependency | Unaffected |
+
+A connectivity indicator notice prints on every state change (`penguincode server
+unreachable -- ...` / `Reconnected to the penguincode server`), not on every call, so a
+sustained outage doesn't spam the terminal. gRPC calls themselves retry with backoff
+before surfacing `unreachable` at all -- see **CLI Resilience** in
+`docs/penguincode/CONFIGURATION.md`. None of this applies to Local Mode, which has no
+server to lose connectivity to in the first place.
+
+**Startup update check.** At REPL startup the CLI silently compares its version against
+the server's (via the existing `HealthService.Check` RPC) and prints one line if the
+server is ahead -- never blocking, never erroring if the server is unreachable at that
+moment.
+
 ---
 
 ## GPU Optimization
@@ -424,7 +450,7 @@ regulators:
 1. **Use lite models for simple tasks**:
    ```yaml
    execution_lite: "qwen2.5-coder:1.5b"  # Instead of 7b
-   exploration_lite: "llama3.2:1b"
+   exploration_lite: "gemma4:12b-it-qat"
    ```
 
 2. **Reduce context window**:
@@ -624,19 +650,19 @@ mem0 stores conversation context and learnings in a vector database for semantic
 
 ### Vector Stores
 
-**ChromaDB (Default)**:
+**PGVector (Default)**:
 ```yaml
 memory:
-  vector_store: "chroma"
+  vector_store: "pgvector"
   stores:
-    chroma:
-      path: "./.penguincode/memory"
-      collection: "penguincode_memory"
+    pgvector:
+      connection_string: "${PGVECTOR_URL}"
+      table: "penguincode_memory"
 ```
 
-✅ No external services needed
-✅ Simple file-based storage
-❌ Single-machine only
+✅ Platform default — uses shared WaddleAI PostgreSQL
+✅ Multi-tenant scoped, ACID compliance
+✅ Persistent across restarts
 
 **Qdrant**:
 ```yaml
@@ -649,24 +675,11 @@ memory:
 ```
 
 ✅ High performance
-✅ Scalable
-❌ Requires Qdrant server
-
-**PGVector**:
-```yaml
-memory:
-  vector_store: "pgvector"
-  stores:
-    pgvector:
-      connection_string: "${PGVECTOR_URL}"
-      table: "penguincode_memory"
-```
-
-✅ Uses existing PostgreSQL
-✅ ACID compliance
-❌ Requires PostgreSQL with pgvector extension
+✅ Scalable, multi-instance ready
+❌ Requires Qdrant server (standalone only)
 
 ### Programmatic Usage
+
 
 ```python
 from penguincode.tools.memory import create_memory_manager
@@ -710,8 +723,8 @@ PenguinCode uses a ChatAgent orchestrator that delegates to specialized agents.
 
 | Agent | Model | Purpose | When to Use |
 |-------|-------|---------|-------------|
-| **ChatAgent** | llama3.2:3b | Orchestration, knowledge base | Always (main interface) |
-| **Explorer** | llama3.2:3b | Search, analyze code | Understanding codebase |
+| **ChatAgent** | gemma4:12b-it-qat | Orchestration, knowledge base | Always (main interface) |
+| **Explorer** | gemma4:12b-it-qat | Search, analyze code | Understanding codebase |
 | **Executor** | qwen2.5-coder:7b | Write/modify code | Implementing features |
 | **Planner** | deepseek-coder:6.7b | Break down complex tasks | Multi-step implementations |
 
@@ -721,16 +734,18 @@ Agents automatically select lite or full models based on task complexity:
 
 | Complexity | Explorer | Executor |
 |------------|----------|----------|
-| Simple | llama3.2:1b | qwen2.5-coder:1.5b |
-| Moderate/Complex | llama3.2:3b | qwen2.5-coder:7b |
+| Simple | gemma4:12b-it-qat | qwen2.5-coder:1.5b |
+| Moderate/Complex | gemma4:12b-it-qat | qwen2.5-coder:7b |
+
+`gemma4:12b-it-qat` is the default for the coding tiers (orchestration, exploration); `gemma4:e4b` stays the default for research and other non-code roles. `12b` needs ~8GB VRAM.
 
 ### Agent Configuration
 
 ```yaml
 models:
-  orchestration: "llama3.2:3b"
-  exploration: "llama3.2:3b"
-  exploration_lite: "llama3.2:1b"
+  orchestration: "gemma4:12b-it-qat"
+  exploration: "gemma4:12b-it-qat"
+  exploration_lite: "gemma4:12b-it-qat"
   execution: "qwen2.5-coder:7b"
   execution_lite: "qwen2.5-coder:1.5b"
   planning: "deepseek-coder:6.7b"
@@ -800,7 +815,8 @@ regulators:
 
 # Option 2: Use smaller models
 models:
-  execution: "llama3.2:3b"  # Instead of 7b
+  execution: "gemma4:e4b"  # Instead of 7b -- e4b is the supported floor,
+                           # nothing below it (no sub-2B model) is supported
 
 # Option 3: Lower context window
 defaults:
@@ -816,7 +832,8 @@ defaults:
 ollama list
 
 # Pull the model
-ollama pull llama3.2:3b
+ollama pull gemma4:12b-it-qat   # coding roles
+ollama pull gemma4:e4b   # research and other non-code roles
 
 # Or run setup
 penguincode setup
@@ -832,9 +849,9 @@ penguincode setup
 penguincode chat --config /path/to/config.yaml
 ```
 
-### Memory/ChromaDB Issues
+### Memory Issues
 
-**Error**: `ChromaDB collection not found`
+**Error**: `Memory database connection or collection not found`
 
 ```bash
 # Reset memory database

@@ -10,11 +10,21 @@ import logging
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiosqlite
 
 logger = logging.getLogger(__name__)
+
+# Closed set of table names the generic `_upsert`/`_get_one`/`_get_all`/
+# `_delete` helpers are ever called with (see call sites below) -- a Literal
+# rather than `str` so mypy --strict rejects any future call site that tries
+# to pass a non-literal (e.g. caller-derived) value, keeping the bandit
+# B608 false-positive on those helpers' f-string table-name interpolation
+# true by construction, not just by convention.
+_ConfigTable = Literal[
+    "models", "agents", "mcp_servers", "plugins", "skills", "tools", "github_orgs"
+]
 
 # ---------------------------------------------------------------------------
 # Data classes for each config entity
@@ -156,8 +166,8 @@ def _default_models() -> list[OllamaModelDef]:
     return [
         OllamaModelDef("codellama:7b", "executor", True, 4096),
         OllamaModelDef("codellama:13b", "executor-escalation", False, 8192),
-        OllamaModelDef("llama3.2:3b", "foreman", True, 2048),
-        OllamaModelDef("llama3.2:1b", "tester", False, 1024),
+        OllamaModelDef("gemma4:12b-it-qat", "foreman", True, 2048),
+        OllamaModelDef("gemma4:e4b", "tester", False, 1024),
         OllamaModelDef("nomic-embed-text", "embeddings", True, 512),
     ]
 
@@ -166,7 +176,7 @@ def _default_agents() -> list[AgentDef]:
     return [
         AgentDef(
             name="foreman",
-            model="ollama/llama3.2:3b",
+            model="ollama/gemma4:12b-it-qat",
             mode="primary",
             prompt_file="agents/foreman.md",
             description="Orchestrator. Plans, delegates, validates. NEVER writes code.",
@@ -191,7 +201,7 @@ def _default_agents() -> list[AgentDef]:
         ),
         AgentDef(
             name="explorer",
-            model="ollama/llama3.2:3b",
+            model="ollama/gemma4:12b-it-qat",
             mode="subagent",
             prompt_file="agents/explorer.md",
             description="Read-only codebase exploration.",
@@ -217,15 +227,15 @@ def _default_agents() -> list[AgentDef]:
         ),
         AgentDef(
             name="tester",
-            model="ollama/llama3.2:1b",
+            model="ollama/gemma4:e4b",
             mode="subagent",
             prompt_file="agents/tester.md",
             description="Runs tests, linters, security scans.",
-            escalation_model="ollama/llama3.2:3b",
+            escalation_model="ollama/gemma4:12b-it-qat",
         ),
         AgentDef(
             name="researcher",
-            model="ollama/llama3.2:3b",
+            model="ollama/gemma4:e4b",
             mode="subagent",
             prompt_file="agents/researcher.md",
             description="Web research and documentation lookup.",
@@ -355,11 +365,11 @@ def _default_skills() -> list[SkillDef]:
         SkillDef("code-generation", "Scaffolding, boilerplate generation", "", ["read", "write", "edit", "bash"]),
         SkillDef("pair-programming", "Collaborative coding, explain-as-you-go", "", ["read"]),
         SkillDef("incident-response", "Production incident handling, postmortem", "", ["read", "bash"]),
-        # --- Tools & Environment ---
-        SkillDef("microk8s-setup", "Install and configure MicroK8s local Kubernetes cluster", "", ["read", "bash"]),
-        SkillDef("microk8s-images", "Push container images to MicroK8s local registry", "", ["read", "bash"]),
-        SkillDef("mem0", "Persistent cross-session memory management via mem0", "", ["read"]),
-        SkillDef("egpu-thunderbolt-fix", "Fix NVIDIA eGPU Thunderbolt connection issues", "", ["read", "bash"]),
+        # NOTE: microk8s-setup, microk8s-images, mem0 and egpu-thunderbolt-fix used to be
+        # listed here but have no SKILL.md under penguincode_cli/defaults/skills/, so
+        # seeding them wrote four rows the loader can never resolve. Every entry below
+        # must correspond to a discoverable built-in skill - tests/test_skill_system.py
+        # derives the expected set from that directory and fails if the two drift apart.
     ]
 
 
@@ -450,38 +460,45 @@ class ConfigStore:
 
     # -- generic helpers -----------------------------------------------------
 
-    async def _upsert(self, table: str, key: str, data: dict) -> None:
+    async def _upsert(self, table: _ConfigTable, key: str, data: dict) -> None:
         """Insert or replace a row."""
         assert self._db is not None
         key_col = "org" if table == "github_orgs" else "name"
         if table in ("instructions", "permissions"):
             return
         await self._db.execute(
-            f"INSERT OR REPLACE INTO {table} ({key_col}, data) VALUES (?, ?)",
+            # `table` is typed `_ConfigTable`, a fixed Literal of this
+            # module's own table names; every call site below passes a
+            # hardcoded literal, never caller input. `key`/`data` are bound
+            # via the `?` placeholders, never interpolated.
+            f"INSERT OR REPLACE INTO {table} ({key_col}, data) VALUES (?, ?)",  # nosec B608
             (key, json.dumps(data)),
         )
 
-    async def _get_one(self, table: str, key: str) -> dict | None:
+    async def _get_one(self, table: _ConfigTable, key: str) -> dict | None:
         assert self._db is not None
         key_col = "org" if table == "github_orgs" else "name"
         row = await self._db.execute_fetchall(
-            f"SELECT data FROM {table} WHERE {key_col} = ?",
+            # see _upsert: `table` is a fixed Literal, never caller input.
+            f"SELECT data FROM {table} WHERE {key_col} = ?",  # nosec B608
             (key,),
         )
         if row:
             return json.loads(row[0][0])
         return None
 
-    async def _get_all(self, table: str) -> list[dict]:
+    async def _get_all(self, table: _ConfigTable) -> list[dict]:
         assert self._db is not None
-        rows = await self._db.execute_fetchall(f"SELECT data FROM {table}")
+        # see _upsert: `table` is a fixed Literal, never caller input.
+        rows = await self._db.execute_fetchall(f"SELECT data FROM {table}")  # nosec B608
         return [json.loads(r[0]) for r in rows]
 
-    async def _delete(self, table: str, key: str) -> bool:
+    async def _delete(self, table: _ConfigTable, key: str) -> bool:
         assert self._db is not None
         key_col = "org" if table == "github_orgs" else "name"
         cursor = await self._db.execute(
-            f"DELETE FROM {table} WHERE {key_col} = ?",
+            # see _upsert: `table` is a fixed Literal, never caller input.
+            f"DELETE FROM {table} WHERE {key_col} = ?",  # nosec B608
             (key,),
         )
         await self._db.commit()

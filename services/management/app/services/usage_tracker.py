@@ -39,9 +39,9 @@ class UsageEvent:
     latency_ms: int
     status: str
     error_message: str | None = None
-    timestamp: datetime = None
+    timestamp: datetime | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Default timestamp to now if the caller did not supply one."""
         if self.timestamp is None:
             self.timestamp = datetime.utcnow()
@@ -166,7 +166,7 @@ class UsageTrackingService:
             db(
                 (db.token_conversion_rates.provider == provider)
                 & (db.token_conversion_rates.model == model)
-                & (db.token_conversion_rates.enabled is True)
+                & (db.token_conversion_rates.enabled == True)  # noqa: E712 -- DAL expression, not identity
             )
             .select()
             .first()

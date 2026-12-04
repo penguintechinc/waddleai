@@ -199,12 +199,11 @@ curl -H "Authorization: Bearer $WADDLEAI_API_KEY" \
 # Verify Ollama is running
 curl http://localhost:11434/api/tags
 
-# Pull fast model
-ollama pull llama3.2:1b
-
-# Update .env
-ROUTING_LLM_MODEL=llama3.2:1b
+# Pull routing model (minimum: gemma4:e4b)
+ollama pull gemma4:e4b
 ```
+
+   Configure routing model in Management Portal (Routing → Routing LLM Model), not via .env.
 
 2. **Enable routing cache**:
 ```bash
@@ -270,8 +269,8 @@ sudo setcap cap_net_admin=eip $(which python3.13)
 3. **Use local models for simple tasks**:
 ```bash
 # Ollama for fast queries
-ollama pull llama3.2:1b  # Very fast routing
-ollama pull llama3.2:3b  # Fast general purpose
+ollama pull gemma4:e4b   # Routing (minimum supported)
+ollama pull gemma4:12b   # Recommended for complex ops / coding (optional)
 ```
 
 4. **Optimize database**:
@@ -342,32 +341,35 @@ docker-compose exec proxy python -m shared.database.archive_old_usage
 
 ## Memory Integration Issues
 
-### ChromaDB connection failed
+> WaddleAI's memory backends are pgvector (default) and mem0. The former
+> ChromaDB backend was removed (PYSEC-2026-311, pre-authentication code
+> injection in chromadb's server component with no fixed release available).
+> A configuration that still names `chromadb` fails fast at startup naming
+> `pgvector`/`mem0` as the replacements -- there is no automated migration,
+> so re-index/re-populate memory after switching backends.
 
-**Problem**: Can't connect to ChromaDB
+### pgvector connection failed
+
+**Problem**: Can't connect to the memory database
 
 **Solutions**:
 
-1. **Check ChromaDB is running**:
+1. **Check PostgreSQL is running**:
 ```bash
-# Docker
-docker-compose ps chromadb
-
-# Standalone
-curl http://localhost:8000/api/v1/heartbeat
+docker-compose ps postgres
+docker-compose exec postgres pg_isready
 ```
 
 2. **Verify configuration**:
 ```bash
 # .env
 ENABLE_MEMORY=true
-CHROMADB_HOST=localhost  # or chromadb in Docker
-CHROMADB_PORT=8000
+DATABASE_URL=postgresql://waddleai:password@postgres:5432/waddleai
 ```
 
-3. **Restart ChromaDB**:
+3. **Confirm the pgvector extension is installed**:
 ```bash
-docker-compose restart chromadb
+docker-compose exec postgres psql -U waddleai -c "\dx vector"
 ```
 
 ### Conversation search not working
@@ -386,9 +388,10 @@ docker-compose restart chromadb
 ENABLE_MEMORY=true
 ```
 
-3. **Check ChromaDB storage**:
+3. **Check memory table storage**:
 ```bash
-docker-compose exec chromadb ls -lh /chroma/chroma
+docker-compose exec postgres psql -U waddleai -c \
+  "SELECT pg_size_pretty(pg_total_relation_size('memory_embeddings'));"
 ```
 
 ## Security Issues
@@ -596,5 +599,5 @@ Include:
 
 - [Configuration Reference](../getting-started/configuration.md)
 - [API Documentation](../api/openai-compatible.md)
-- [Deployment Guide](../deployment/docker-compose.md)
+- [Deployment Guide](../deployment/kubernetes.md)
 - [GitHub Issues](https://github.com/yourusername/WaddleAI/issues)

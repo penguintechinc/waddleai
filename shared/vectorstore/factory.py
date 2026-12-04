@@ -39,7 +39,14 @@ _DEFAULT_QDRANT_URL = "http://localhost:6333"
 _DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 _DEFAULT_EMBEDDING_MODEL = "nomic-embed-text"
 _DEFAULT_EMBEDDING_DIMENSIONS = 768
-_DEFAULT_CHAT_MODEL = "gemma4:e2b"
+# gemma4:e4b is the shipped default for every role, this one included: it is
+# the supported minimum and runs on modest hardware, so an operator who sets
+# nothing gets something that works. gemma4:12b is the DOCUMENTED
+# RECOMMENDATION for more complex work (coding especially) -- an opt-in via
+# WADDLEAI_LOCAL_CHAT_MODEL, not a default that silently demands ~8GB of VRAM.
+# (Gemma 4 tags: e2b/e4b/12b/26b/31b -- the "e" prefix exists only on the
+# MatFormer effective-size variants, so the 12B tag is "12b", not "e12b".)
+_DEFAULT_CHAT_MODEL = "gemma4:e4b"
 _DEFAULT_COLLECTION_PREFIX = "waddleai_local"
 
 
@@ -48,7 +55,7 @@ class LocalProfileConfig:
     """Config for the local-only profile: mem0 + Ollama + Qdrant, nothing off-host.
 
     Every field has a sane default matching the reference setup (Qdrant on
-    its standard port, ``nomic-embed-text`` via Ollama, ``gemma4:e2b`` chat
+    its standard port, ``nomic-embed-text`` via Ollama, ``gemma4:e4b`` chat
     default). No literal here is duplicated at call sites — always go
     through ``LocalProfileConfig.from_env()`` or an explicit instance.
     """

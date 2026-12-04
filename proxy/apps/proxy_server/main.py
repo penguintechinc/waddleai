@@ -17,25 +17,31 @@ sys.path.append(os.path.dirname(__file__))
 
 import asyncio
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 import aiohttp
+import jwt
 import structlog
+from jwt import PyJWKClientError, PyJWKSet
 from penguin_aaa.audit.emitter import Emitter
 from penguin_aaa.audit.sinks import StdoutSink
 from penguin_aaa.middleware import AuditMiddleware, OIDCAuthMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST
 from quart import Quart, Response, abort, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
+from shared.agents import SecurityAgent, UsageTracker
+from shared.auth.jwks_verifier import JWKSVerifier, JWKSVerifierConfig, create_jwks_verifier
 from shared.auth.penguin_auth import (
     build_rbac_enforcer,
     claims_dict_to_user_context,
-    create_local_oidc_rp,
+    create_jwks_oidc_rp,
     create_oidc_provider,
     issue_token,
     user_context_to_claims_dict,
-    verify_token,
+    verify_token_via_jwks,
 )
 from shared.auth.rbac import (
     ROLE_PERMISSIONS,
@@ -57,13 +63,17 @@ from shared.utils.health_checks import WaddleAIHealthMonitor
 from shared.utils.llm_connectors import create_llm_connection_manager
 from shared.utils.memory_integration import create_memory_manager
 from shared.utils.metrics import get_proxy_metrics
+from shared.utils.ollama_endpoint import resolve_ollama_url
 from shared.utils.request_router import RoutingStrategy, create_request_router
 from shared.utils.token_manager import create_token_manager
 
-from .grpc_server import ServerComponents, run_grpc_in_thread
+from . import streaming
+from .feature_flag_cache import FeatureFlagsHelper
+from .grpc_server import CallerIdentity, ServerComponents, run_grpc_in_thread
 from .mcp_mount import MCPMount
 from .mem0_api import mem0_bp, set_memory_manager
 from .pipeline import (
+    METERING_FLAG,
     AuthStage,
     CacheStage,
     DispatchStage,
@@ -73,6 +83,7 @@ from .pipeline import (
     RoutingStage,
     SecurityInStage,
     SecurityOutStage,
+    Stage,
     TokenBudgetStage,
 )
 from .pipeline.knowledge_stage import (
@@ -84,6 +95,9 @@ from .pipeline.memory_stages import (
     ScratchpadStage,
     SummarizationStage,
 )
+from .pipeline.quota_stage import QuotaStage
+from .quota_hooks import build_quota_engine, reconcile_quota, release_held_quota
+from .quota_sweeper import run_quota_sweeper, stop_quota_sweeper, sweeper_interval_s
 
 # Configure structured logging
 structlog.configure(
@@ -134,8 +148,41 @@ def _get_license_client() -> Any:
 # ---------------------------------------------------------------------------
 _TEST_MODE = os.getenv("WADDLEAI_STUB_UPSTREAM") == "1"
 _TEST_AUTH_ROUTE = "/_contract_test/token"
-_TEST_API_KEY_VALUE = "wa-contract-test-0001-secretvalue"
+# wa-{key_id}-{secret}: the middle segment MUST be a single dash-free token
+# equal to the api_keys.key_id column below -- fix/mgmt-auth-scale parses key_id
+# via split("-")[1] for O(1) API-key auth, so a dashed middle segment breaks it.
+_TEST_API_KEY_VALUE = "wa-contracttestkey-secretvalue"
 _STUB_COMPLETION_TEXT = "This is a deterministic stub completion for WaddleAI contract tests."
+
+
+class _InProcessJWKSClient:
+    """Adapts an in-process ``OIDCProvider``'s JWKS document to ``PyJWKClient``'s interface.
+
+    WADDLEAI_STUB_UPSTREAM=1 only (see ``ProxyServer.startup()``): the proxy
+    is both issuer and validator for its own seeded contract-test tokens,
+    with no live external JWKS endpoint to fetch from. Reads
+    ``OIDCProvider.jwks()`` directly -- the exact same document management's
+    ``/.well-known/jwks.json`` route serves in production (both delegate to
+    the same ``KeyStore.get_jwks()``) -- instead of making an HTTP round
+    trip back to this same single-worker hypercorn process, which would
+    block the only event-loop thread on the very connection it is waiting
+    to accept.
+    """
+
+    def __init__(self, provider: Any) -> None:
+        """Bind this adapter to *provider* (the process's own OIDCProvider)."""
+        self._provider = provider
+
+    def get_signing_key_from_jwt(self, token: str) -> Any:
+        """Return the ``PyJWK`` matching *token*'s ``kid`` header, or raise."""
+        try:
+            kid = jwt.get_unverified_header(token).get("kid")
+        except jwt.PyJWTError as exc:
+            raise PyJWKClientError(f"Malformed token header: {exc}") from exc
+        for jwk in self._provider.jwks().get("keys", []):
+            if jwk.get("kid") == kid:
+                return PyJWKSet.from_dict({"keys": [jwk]}).keys[0]
+        raise PyJWKClientError(f'Unable to find a signing key that matches: "{kid}"')
 
 
 def _stub_llm_response(model: str, messages: list) -> tuple:
@@ -155,6 +202,18 @@ def _stub_llm_response(model: str, messages: list) -> tuple:
 def _cache_flag_enabled(distinct_id: str) -> bool:
     """Whether waddleai.response_cache is on for this caller (spec §14.5, fail-safe OFF)."""
     return is_feature_enabled(RESPONSE_CACHE_FLAG, distinct_id, default=False)
+
+
+# Opt-out kill-switch (ops O7-b): unseen/OFF (default) means true SSE
+# streaming is ON; flipping this ON falls back to the pre-existing
+# fully-buffered-JSON behavior for `stream: true` requests, as a rollback
+# lever if the new streaming path misbehaves in production.
+_DISABLE_SSE_STREAMING_FLAG = "waddleai.disable-sse-streaming"
+
+
+def _sse_streaming_disabled(distinct_id: str) -> bool:
+    """Whether the true-SSE-streaming kill-switch is ON (legacy buffered JSON) for this caller."""
+    return is_feature_enabled(_DISABLE_SSE_STREAMING_FLAG, distinct_id, default=False)
 
 
 def _build_waddleai_cache_usage(ctx: PipelineContext) -> dict:
@@ -252,6 +311,271 @@ def _merge_waddleai_usage(cache_meta: dict | None, memory_meta: dict | None) -> 
     return merged
 
 
+# ---------------------------------------------------------------------------
+# Request-body validation (OpenAI / Anthropic wire-format sensitive)
+#
+# Both chat_completions() and claude_messages() read an untyped JSON body.
+# These helpers reject a malformed body with a 400 in the format-correct error
+# envelope BEFORE any pipeline work, replacing the pre-existing behaviour where
+# a bad body raised inside the handler and surfaced as a generic 500. They stay
+# deliberately permissive of the many optional OpenAI/Anthropic params: only the
+# genuinely required `messages` array (non-empty, objects) and the type of an
+# optional `model` are enforced, so no valid upstream request is rejected.
+# ---------------------------------------------------------------------------
+
+
+def _validate_chat_completions_body(body: Any) -> tuple[dict, int] | None:
+    """Validate a parsed /v1/chat/completions body; return an (envelope, 400) or None if valid."""
+
+    def err(message: str) -> tuple[dict, int]:
+        return {"error": {"message": message, "type": "invalid_request_error"}}, 400
+
+    if not isinstance(body, dict):
+        return err("Request body must be a JSON object.")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return err("'messages' is required and must be a non-empty array.")
+    if not all(isinstance(m, dict) for m in messages):
+        return err("Each item in 'messages' must be an object.")
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return err("'model' must be a string when provided.")
+    return None
+
+
+def _validate_messages_body(body: Any) -> tuple[dict, int] | None:
+    """Validate a parsed /v1/messages body; return an (envelope, 400) or None if valid.
+
+    Preserves Anthropic fidelity: message `content` may be a string OR a content
+    array, so only the outer shape (non-empty array of objects) is enforced.
+    """
+
+    def err(message: str) -> tuple[dict, int]:
+        return {"error": {"type": "invalid_request_error", "message": message}}, 400
+
+    if not isinstance(body, dict):
+        return err("Request body must be a JSON object.")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return err("'messages' is required and must be a non-empty array.")
+    if not all(isinstance(m, dict) for m in messages):
+        return err("Each item in 'messages' must be an object.")
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return err("'model' must be a string when provided.")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Response-shape projection (output-validation: no unintended field escapes)
+#
+# The WaddleAI-proprietary stats endpoints return dicts assembled elsewhere.
+# Projecting each onto an explicit, reviewed key set at the handler boundary
+# means a field later added to the source aggregate cannot silently leak out.
+# ---------------------------------------------------------------------------
+
+
+def _usage_stats_response(stats: dict[str, Any]) -> dict[str, Any]:
+    """Project TokenManager.get_usage_stats() onto its reviewed public key set."""
+    return {
+        "total_waddleai_tokens": stats.get("total_waddleai_tokens", 0),
+        "total_llm_input_tokens": stats.get("total_llm_input_tokens", 0),
+        "total_llm_output_tokens": stats.get("total_llm_output_tokens", 0),
+        "total_requests": stats.get("total_requests", 0),
+        "llm_breakdown": stats.get("llm_breakdown", {}),
+        "daily_usage": stats.get("daily_usage", {}),
+        "average_daily": stats.get("average_daily", 0),
+    }
+
+
+def _memory_stats_response(stats: dict[str, Any]) -> dict[str, Any]:
+    """Project WaddleAIMemoryManager.get_memory_stats() onto its reviewed public key set."""
+    return {
+        "total_memories": stats.get("total_memories", 0),
+        "average_content_length": stats.get("average_content_length", 0),
+        "daily_counts": stats.get("daily_counts", {}),
+        "oldest_memory": stats.get("oldest_memory"),
+        "newest_memory": stats.get("newest_memory"),
+    }
+
+
+def _quota_response(quota_ok: bool, quota_info: dict[str, Any]) -> dict[str, Any]:
+    """Build the /api/quota response from an explicit key allowlist (no `**` splat)."""
+    response: dict[str, Any] = {"quota_ok": quota_ok}
+    for key in ("daily", "monthly", "error"):
+        if key in quota_info:
+            response[key] = quota_info[key]
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Credential verification (shared by the REST surface and the gRPC surface)
+# ---------------------------------------------------------------------------
+
+
+def authenticate_credential(credential: str) -> UserContext:
+    """Verify a raw WaddleAI credential and return its authenticated context.
+
+    ``grpc_identity_resolver`` ONLY. The gRPC servicer runs on its own
+    ``futures.ThreadPoolExecutor`` thread (``grpc_server.py``), never the
+    Hypercorn event loop, so a direct, synchronous
+    ``RBACManager.authenticate_api_key`` call here is not an event-loop
+    blocker -- the fix release-audit-2026-10-02 O7-a actually needs is on
+    the HTTP-facing path, :func:`authenticate_credential_async`, below.
+
+    Args:
+        credential: A raw ``wa-``/``sk-`` API key, or ``Bearer <jwt>``.
+
+    Returns:
+        The :class:`UserContext` the credential belongs to.
+
+    Raises:
+        AuthenticationError: The credential is malformed, unknown, or expired.
+
+    """
+    if credential.startswith("sk-") or credential.startswith("wa-"):
+        return proxy_server.rbac.authenticate_api_key(credential)
+    if credential.startswith("Bearer "):
+        # RS256 JWT, verified against the issuer's published JWKS by `kid`
+        # (headless-auth H4) -- never against this process's own keystore.
+        return verify_token_via_jwks(credential[7:], proxy_server.jwks_verifier)
+    raise AuthenticationError("Invalid authorization format")
+
+
+async def authenticate_credential_async(credential: str) -> UserContext:
+    """Verify a raw WaddleAI credential on the HTTP (Hypercorn event-loop) path.
+
+    The counterpart to :func:`authenticate_credential` used by every
+    ASGI-facing caller (``_api_key_verifier``, ``get_current_user``'s
+    fallback): for a ``wa-``/``sk-`` credential, both the PyDAL lookup and
+    the bcrypt verify now run through :class:`ApiKeyAuthenticator`
+    (``auth_cache.py``) -- cache-fronted and executor-offloaded, never
+    inline on this coroutine (release-audit-2026-10-02 O7-a/O11). The
+    ``Bearer`` JWT branch is unchanged: JWKS verification is already
+    cached and was not flagged as blocking.
+
+    Args:
+        credential: A raw ``wa-``/``sk-`` API key, or ``Bearer <jwt>``.
+
+    Returns:
+        The :class:`UserContext` the credential belongs to.
+
+    Raises:
+        AuthenticationError: The credential is malformed, unknown, or expired.
+
+    """
+    if credential.startswith("sk-") or credential.startswith("wa-"):
+        return await proxy_server.auth_cache.authenticate(credential)
+    if credential.startswith("Bearer "):
+        return verify_token_via_jwks(credential[7:], proxy_server.jwks_verifier)
+    raise AuthenticationError("Invalid authorization format")
+
+
+def grpc_identity_resolver(credential: str) -> CallerIdentity:
+    """Resolve a gRPC per-caller credential to a verified :class:`CallerIdentity`.
+
+    Wired into :class:`ServerComponents` so the memory/usage RPCs derive
+    ``user_id``/``organization_id`` from a proven credential instead of from
+    attacker-controlled request-body fields.
+    """
+    user_context = authenticate_credential(credential)
+    # Identity carried across the gRPC boundary is UUID/id-only -- the raw
+    # username is never propagated (release-audit-2026-09-23, G4 PII
+    # tokenization boundary).
+    return CallerIdentity(
+        user_id=user_context.user_id,
+        organization_id=user_context.organization_id,
+        api_key_id=user_context.api_key_id,
+    )
+
+
+@dataclass(slots=True)
+class ConcurrencyLimiter:
+    """In-flight request gate for the data-plane proxy (release-audit-2026-09-23, ops O10).
+
+    ``proxy.max_concurrent_requests`` was read into config but never enforced, so
+    a burst could open unbounded upstream/DB work. This gate sheds load with a
+    429 rather than queueing unboundedly. Under a single asyncio event loop the
+    check-and-increment in :meth:`try_enter` never yields, so it is race-free
+    without a lock; ``limit <= 0`` disables the gate (unlimited).
+
+    IMPORTANT: ``limit`` is enforced PER HYPERCORN WORKER PROCESS, not
+    cluster- or pod-wide -- each worker gets its own instance (release-audit
+    -2026-10-02, ops O10-low). With N Hypercorn workers the real ceiling is
+    ``limit * N``; see ``PROXY_MAX_CONCURRENT_PER_WORKER`` below and
+    ``waddleai_proxy_inflight_requests``/``waddleai_proxy_concurrency_rejections_total``
+    for observing the actual, multi-process behavior.
+    """
+
+    limit: int
+    _active: int = 0
+
+    def try_enter(self) -> bool:
+        """Reserve a slot; return ``False`` (shed) when at capacity."""
+        if self.limit > 0 and self._active >= self.limit:
+            return False
+        self._active += 1
+        return True
+
+    def leave(self) -> None:
+        """Release a previously reserved slot."""
+        if self._active > 0:
+            self._active -= 1
+
+    @property
+    def active(self) -> int:
+        """Number of in-flight requests currently holding a slot."""
+        return self._active
+
+
+def _overloaded_response(endpoint: str, start_time: float) -> tuple[Any, int, dict[str, str]]:
+    """Shared 429 body + latency/rejection accounting + Retry-After for a shed request.
+
+    ``PROXY_OVERLOAD_RETRY_AFTER_SECONDS`` (release-audit-2026-09-23, ops
+    O10 follow-up) is this gate's own tunable rather than a reused window
+    value -- ``ConcurrencyLimiter`` is an in-flight slot count, not a
+    sliding-window rate limiter, so it has no natural "window" duration;
+    the default (1s) just reflects how quickly an in-flight slot typically
+    frees up under normal request latency.
+    """
+    proxy_server.metrics.record_concurrency_rejection(endpoint=endpoint)
+    proxy_server.metrics.record_request(
+        endpoint=endpoint, method="POST", status_code=429, duration=time.time() - start_time
+    )
+    retry_after = proxy_server.config["overload_retry_after_seconds"]
+    return (
+        jsonify(
+            {
+                "error": {
+                    "message": "Too many concurrent requests; retry shortly",
+                    "type": "overloaded_error",
+                }
+            }
+        ),
+        429,
+        {"Retry-After": str(retry_after)},
+    )
+
+
+def _valkey_client_kwargs() -> dict[str, Any]:
+    """Bounded connection-pool kwargs shared by every `redis.from_url(...)` call in this module.
+
+    `redis.from_url` with no `max_connections` opens an effectively
+    unbounded pool under load (release-audit-2026-10-02, ops O4). All four
+    knobs are env-tunable with sane defaults rather than hardcoded in the
+    hot path; `health_check_interval` keeps idle pooled connections from
+    going stale against Valkey.
+    """
+    return {
+        "max_connections": int(os.getenv("PROXY_VALKEY_MAX_CONNECTIONS", "50")),
+        "socket_timeout": float(os.getenv("PROXY_VALKEY_SOCKET_TIMEOUT_SECONDS", "5")),
+        "socket_connect_timeout": float(
+            os.getenv("PROXY_VALKEY_SOCKET_CONNECT_TIMEOUT_SECONDS", "5")
+        ),
+        "health_check_interval": int(os.getenv("PROXY_VALKEY_HEALTH_CHECK_INTERVAL_SECONDS", "30")),
+    }
+
+
 class ProxyServer:
     """WaddleAI Proxy Server."""
 
@@ -259,6 +583,7 @@ class ProxyServer:
         """Declare component slots as unset; real instances are wired in `startup()`."""
         self.db = None
         self.rbac = None
+        self.auth_cache = None  # ApiKeyAuthenticator (auth_cache.py), built in startup()
         self.security_scanner = None
         self.content_filter = None
         self.token_manager = None
@@ -271,6 +596,10 @@ class ProxyServer:
         self.metrics = proxy_metrics
         self.grpc_server = None
         self.pipeline = None  # Built once in startup
+        self.quota_engine = None  # QuotaEngine (pooled quota), built in _build_pipeline()
+        self.quota_limiter = None  # its QuotaLimiter (also driven by the expiry sweeper)
+        self._quota_sweeper_task: asyncio.Task | None = None
+        self._quota_sweeper_stop: asyncio.Event | None = None
         self.features = None  # Feature flag helper for pipeline
         self.response_cache = None  # ResponseCache facade (shared.cache), built in startup
         self.memory_valkey = None  # §6A proxy memory layers' shared Valkey client
@@ -279,6 +608,7 @@ class ProxyServer:
         # penguin-aaa components
         self.oidc_provider = None
         self.oidc_rp = None
+        self.jwks_verifier = None
         self.rbac_enforcer = None
 
         # Contract-test only (WADDLEAI_STUB_UPSTREAM=1) -- see _seed_contract_test_data()
@@ -290,8 +620,29 @@ class ProxyServer:
         self.config = {
             "management_server_url": os.getenv("MANAGEMENT_SERVER_URL", "http://localhost:8001"),
             "security_policy": os.getenv("SECURITY_POLICY", "balanced"),
-            "max_concurrent_requests": int(os.getenv("MAX_CONCURRENT_REQUESTS", "100")),
+            # PER-WORKER ceiling, not cluster-wide -- see ConcurrencyLimiter's
+            # docstring (release-audit-2026-10-02, ops O10-low). The old
+            # MAX_CONCURRENT_REQUESTS name is still honored as a fallback so
+            # an existing deployment's env doesn't silently revert to the
+            # default on upgrade.
+            "max_concurrent_requests": int(
+                os.getenv(
+                    "PROXY_MAX_CONCURRENT_PER_WORKER", os.getenv("MAX_CONCURRENT_REQUESTS", "100")
+                )
+            ),
+            # Retry-After (seconds) advertised on the 429 shed response
+            # (release-audit-2026-09-23, ops O10 follow-up) -- see
+            # _overloaded_response's docstring for why this has its own
+            # tunable rather than reusing a rate-limiter window.
+            "overload_retry_after_seconds": int(
+                os.getenv("PROXY_OVERLOAD_RETRY_AFTER_SECONDS", "1")
+            ),
         }
+
+        # Enforce the configured in-flight ceiling on the data-plane dispatch
+        # endpoints (release-audit-2026-09-23, ops O10) -- previously read but
+        # never applied.
+        self.request_limiter = ConcurrencyLimiter(self.config["max_concurrent_requests"])
 
     async def startup(self):
         """Initialize server components."""
@@ -320,37 +671,69 @@ class ProxyServer:
 
         # Initialize penguin-aaa OIDC provider, relying party, and RBAC enforcer
         #
-        # WaddleAI issues and validates its own RS256 tokens (self-contained
-        # keystore, no external issuer/JWKS), so the ASGI middleware's RP is
-        # a LocalOIDCRelyingParty validating against this same provider --
-        # see shared.auth.penguin_auth.LocalOIDCRelyingParty docstring.
-        # create_oidc_rp()/OIDCRelyingParty (external-issuer JWKS discovery)
-        # remain available for a future external-IdP/SSO integration
-        # (Pro tier, enterprise-only, license-gated) but are not wired in here.
+        # headless-auth H4: the ASGI middleware's RP validates Bearer tokens
+        # against the issuer's *published JWKS* (kid-selected, cached,
+        # rotation-safe -- see shared.auth.jwks_verifier.JWKSVerifier), not
+        # against this process's own keystore. `self.oidc_provider` is still
+        # constructed unconditionally: WADDLEAI_STUB_UPSTREAM=1 uses it to
+        # both mint (issue_token) and locally rotate contract-test tokens
+        # (see _seed_contract_test_data()); a durable-keystore-backed
+        # instance would additionally be needed if this process ever issues
+        # tokens outside of tests (it does not today -- management does).
         self.oidc_provider = create_oidc_provider()
-        self.oidc_rp = create_local_oidc_rp(self.oidc_provider)
+        if _TEST_MODE:
+            # No live external JWKS endpoint reachable in the contract-test
+            # subprocess harness (tests/contract/conftest.py boots the proxy
+            # and management as independent processes on independent,
+            # dynamically-chosen ports with no shared OIDC_ISSUER_URL) --
+            # this process is both issuer and validator for its own seeded
+            # tokens (_seed_contract_test_data()). Read this same process's
+            # OIDCProvider.jwks() directly through _InProcessJWKSClient
+            # rather than looping an HTTP fetch back to itself: hypercorn
+            # runs a single worker here, so a blocking self-directed fetch
+            # on the only event-loop thread would stall waiting on the very
+            # connection it needs that thread free to accept.
+            issuer = os.getenv("OIDC_ISSUER_URL", "https://waddleai.localhost.local")
+            self.jwks_verifier = JWKSVerifier(
+                JWKSVerifierConfig(
+                    issuer=issuer,
+                    audience=os.getenv("OIDC_CLIENT_ID", "waddleai-api"),
+                    jwks_url=issuer.rstrip("/") + "/.well-known/jwks.json",
+                ),
+                jwks_client=_InProcessJWKSClient(self.oidc_provider),
+            )
+        else:
+            self.jwks_verifier = create_jwks_verifier()
+        self.oidc_rp = create_jwks_oidc_rp(self.jwks_verifier)
         self.rbac_enforcer = build_rbac_enforcer()
-        logger.info("penguin-aaa OIDC provider and RP initialized")
+        logger.info("penguin-aaa OIDC provider and JWKS-backed RP initialized")
 
         # Feature flags (moved ahead of memory-manager construction below --
         # the §6A embedding/retrieval caches need self.features to resolve
-        # their startup-time enable gate).
-        class FeatureFlagsHelper:
-            """Simple wrapper to provide is_feature_enabled method for pipeline."""
-
-            @staticmethod
-            def is_feature_enabled(flag_key: str, distinct_id: str = None) -> bool:
-                return is_feature_enabled(flag_key, distinct_id or "server", default=False)
-
+        # their startup-time enable gate). FeatureFlagsHelper caches last-known
+        # values, resolves off the event loop, and fails CLOSED for security
+        # flags on a PostHog outage (release-audit-2026-09-23, ops O3/O7).
         self.features = FeatureFlagsHelper()
 
         self.security_scanner = create_security_scanner(self.db, self.config["security_policy"])
+        # ollama_base_url resolves via the canonical Ollama-endpoint chain
+        # (config-hygiene ops-audit 2026-10-09; see
+        # shared/utils/ollama_endpoint.py's module docstring) --
+        # WADDLEAI_OLLAMA_URL (canonical) > legacy OLLAMA_API_URL/OLLAMA_URL/
+        # OLLAMA_HOST/OLLAMA_BASE_URL (this proxy's own prior, undocumented
+        # spelling, kept working) > localhost default.
         self.content_filter = ContentFilter(
             db=self.db,
-            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            ollama_base_url=resolve_ollama_url(),
             auditor_model=os.getenv("SECURITY_AUDITOR_MODEL", "shieldgemma:2b"),
             license_client=_get_license_client(),
             features=self.features,
+            # "open" (default) preserves the historical availability
+            # trade-off (a dead auditor never blocks by itself); "closed"
+            # blocks instead when the auditor is degraded. See
+            # shared/security/content_filter.py's ContentFilter docstring
+            # and docs/operations/MONITORING.md.
+            auditor_fail_mode=os.getenv("SECURITY_AUDITOR_FAIL_MODE", "open"),
         )
         self.token_manager = create_token_manager(self.db)
         self.llm_manager = create_llm_connection_manager(self.db)
@@ -371,11 +754,29 @@ class ProxyServer:
             import redis.asyncio as redis
 
             self.memory_valkey = redis.from_url(
-                os.getenv("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True
+                os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+                decode_responses=True,
+                **_valkey_client_kwargs(),
             )
         except Exception as e:
             logger.warning("Memory-layer Valkey client init failed: %s", e)
             self.memory_valkey = None
+
+        # API-key auth-lookup cache (release-audit-2026-10-02 O7-a/O11).
+        # Reuses `self.memory_valkey` -- the proxy's one shared Valkey
+        # connection -- rather than opening a second `redis.from_url()`
+        # pool; `ApiKeyAuthCache` falls back to an in-process cache when
+        # this is None (Valkey never configured/reachable), and `authenticate()`
+        # always falls through to the DB either way, so auth keeps working
+        # with no Valkey at all, just without cross-process cache sharing.
+        from .auth_cache import ApiKeyAuthCache, ApiKeyAuthenticator
+
+        self.auth_cache = ApiKeyAuthenticator(
+            rbac=self.rbac,
+            cache=ApiKeyAuthCache(valkey=self.memory_valkey),
+            metrics=self.metrics,
+            features=self.features,
+        )
 
         # §6A.3 embedding/retrieval caches (fail-safe: enabled only when the
         # whole-feature flag is on at startup). Per-key `embedding_cache`/
@@ -392,6 +793,9 @@ class ProxyServer:
 
         from shared.utils.embedding_manager import create_embedding_manager
 
+        # ollama_host resolves via the Ollama-embedding bulkhead (ops-audit
+        # O10/O5): OLLAMA_EMBEDDING_URL if set, else OLLAMA_HOST, else
+        # localhost -- see create_embedding_manager's docstring.
         embedding_manager = create_embedding_manager()
 
         embed_cache = None
@@ -508,7 +912,6 @@ class ProxyServer:
         # dispatch → security_out → meter
         self.pipeline = self._build_pipeline()
         logger.info("ProxyPipeline built with %d stages", len(self.pipeline.stages))
-
         # §6A.1 scratchpad MCP tools (scratchpad_put/get/list) -- registered
         # whenever the store was constructed (_build_pipeline always builds
         # one; it's simply unreachable when the flag is off, per
@@ -540,9 +943,13 @@ class ProxyServer:
                     if self.routing_engine is not None
                     else None
                 ),
-                security_agent=getattr(self.security_scanner, "security_agent", None),
-                usage_tracker=getattr(self.token_manager, "usage_tracker", None),
+                # Real components, not getattr(..., None) probes for attributes
+                # that nothing ever assigns -- those made EvaluateSecurity and
+                # ReportUsage return UNAVAILABLE on every call, permanently.
+                security_agent=self._build_security_agent(embedding_manager),
+                usage_tracker=UsageTracker(self.db, license_client=_get_license_client()),
                 memory_manager=self.memory_manager,
+                identity_resolver=grpc_identity_resolver,
             )
             self.grpc_server = run_grpc_in_thread(
                 port=grpc_port,
@@ -551,7 +958,34 @@ class ProxyServer:
             )
             logger.info("gRPC server started", port=grpc_port)
 
+        # Started last so a failed startup above cannot orphan the sweeper task.
+        if self.quota_limiter is not None:
+            self._quota_sweeper_stop = asyncio.Event()
+            self._quota_sweeper_task = asyncio.create_task(
+                run_quota_sweeper(
+                    self.quota_limiter,
+                    interval_s=sweeper_interval_s(),
+                    stop=self._quota_sweeper_stop,
+                )
+            )
+
         logger.info("Proxy server initialized successfully")
+
+    def _build_security_agent(self, embedding_manager: Any) -> SecurityAgent | None:
+        """Construct the gRPC ``EvaluateSecurity`` backend, or None if it cannot start.
+
+        Failure is logged at ERROR rather than swallowed: the RPC degrading to
+        UNAVAILABLE must be a visible, explained event, never the silent
+        default it used to be.
+        """
+        try:
+            return SecurityAgent(self.db, embedding_manager)
+        except Exception as exc:
+            logger.error(
+                "SecurityAgent unavailable -- gRPC EvaluateSecurity will return UNAVAILABLE",
+                error=str(exc),
+            )
+            return None
 
     def _seed_contract_test_data(self) -> None:
         """Seed one deterministic org/user/api_key and mint a real Bearer JWT.
@@ -585,7 +1019,9 @@ class ProxyServer:
             created_at=datetime.utcnow(),
         )
         api_key_id = self.db.api_keys.insert(
-            key_id="contract-test-key",
+            # Must equal _TEST_API_KEY_VALUE's middle segment (dash-free) so
+            # fix/mgmt-auth-scale's split("-")[1] O(1) key_id lookup resolves it.
+            key_id="contracttestkey",
             key_hash=bcrypt.hash(_TEST_API_KEY_VALUE),
             user_id=user_id,
             organization_id=org_id,
@@ -658,8 +1094,13 @@ class ProxyServer:
             Initialized ProxyPipeline instance.
 
         """
-        from shared.utils.metering import MeteringBuffer, PenguinDALUsageWriter
-        from shared.utils.token_limiter import TokenLimiter
+        from shared.utils.metering import (
+            AggregatedMetrics,
+            MeteringBuffer,
+            MeteringEvent,
+            PenguinDALUsageWriter,
+        )
+        from shared.utils.token_limiter import GateDecision, KeyLimits, TokenLimiter
 
         # Get connectors dict from llm_manager
         connectors_dict = {}
@@ -668,7 +1109,7 @@ class ProxyServer:
 
         # Build stage list - TokenBudgetStage and MeterStage may be skipped in test mode
         # where Redis/Valkey is unavailable
-        stages = [
+        stages: list[Stage] = [
             AuthStage(name="auth", flag=None),
         ]
 
@@ -680,7 +1121,7 @@ class ProxyServer:
 
         valkey_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
         try:
-            valkey = redis.from_url(valkey_url, decode_responses=True)
+            valkey = redis.from_url(valkey_url, decode_responses=True, **_valkey_client_kwargs())
         except Exception as e:
             logger.warning("Valkey client initialization failed: %s", e)
             valkey = None
@@ -705,17 +1146,35 @@ class ProxyServer:
         # REDIS_URL, so `valkey` construction above already failed and is
         # None regardless of this branch.
         if _TEST_MODE or valkey is None:
-            # Simple mock token limiter for test mode / Valkey unavailable
-            class MockTokenLimiter:
-                async def reserve(self, vkey_id, estimated_tokens, estimated_usd, limits):
-                    from shared.utils.token_limiter import GateDecision
+            # Mock token limiter for test mode / Valkey unavailable. Subclasses
+            # TokenLimiter (rather than duck-typing) so it satisfies
+            # TokenBudgetStage/MeterStage's nominal `TokenLimiter` parameter;
+            # reserve/reconcile are overridden and never touch Valkey.
+            class MockTokenLimiter(TokenLimiter):
+                """Always-allow TokenLimiter stand-in; never calls Valkey."""
 
+                def __init__(self) -> None:
+                    """Skip TokenLimiter's Valkey/features wiring -- unused here."""
+                    super().__init__(valkey=None, features=None)
+
+                async def reserve(
+                    self,
+                    vkey_id: int,
+                    estimated_tokens: int,
+                    estimated_usd: float,
+                    limits: KeyLimits,
+                    *,
+                    now: datetime | None = None,
+                ) -> GateDecision:
+                    """Always allow; test-mode/no-Valkey path enforces no budget."""
                     return GateDecision(allowed=True, reason=None, reservation_id=f"mock-{vkey_id}")
 
-                async def reconcile(self, reservation_id, actual_tokens, actual_usd):
-                    pass
+                async def reconcile(
+                    self, reservation_id: str, actual_tokens: int, actual_usd: float
+                ) -> None:
+                    """No-op; nothing was reserved to reconcile."""
 
-            token_limiter = MockTokenLimiter()
+            token_limiter: TokenLimiter = MockTokenLimiter()
         else:
             # `valkey` was already constructed above (shared by TokenBudgetStage
             # and CacheStage); TokenLimiter never issues a call on a client that
@@ -739,6 +1198,7 @@ class ProxyServer:
         try:
             from shared.utils.embedding_manager import create_embedding_manager
 
+            # Same Ollama-embedding bulkhead resolution as above (ops-audit O10/O5).
             embedder = create_embedding_manager()
         except Exception as e:  # pragma: no cover - optional dependency path
             logger.warning("Embedding manager unavailable; semantic cache layer disabled: %s", e)
@@ -748,7 +1208,7 @@ class ProxyServer:
 
         # RoutingEngine (§7): built once here, alongside the token limiter's
         # valkey client, so it shares the same cache/sticky-escalation store.
-        # classifier_client wires the real stage-2 guard model (gemma4:e2b,
+        # classifier_client wires the real stage-2 guard model (gemma4:e4b,
         # §2.3) through the same LLMConnectionManager used for provider
         # dispatch -- heuristics + explicit signals still resolve first
         # (cascade is cheapest-first); a classifier call failure degrades to
@@ -875,8 +1335,21 @@ class ProxyServer:
             ]
         )
 
+        # Elastic pooled quota: engine is None without Valkey / on build failure (stage no-op).
+        self.quota_engine, self.quota_limiter = build_quota_engine(
+            valkey, db=self.db, token_manager=self.token_manager
+        )
+
         stages.extend(
             [
+                # Reserve pooled-quota credits before dispatch (provider unknown here; reconcile
+                # in _finalize is authoritative).
+                QuotaStage(
+                    name="quota",
+                    engine=self.quota_engine,
+                    features=self.features,
+                    flag=None,
+                ),
                 DispatchStage(
                     name="dispatch",
                     router=self.request_router,
@@ -893,22 +1366,45 @@ class ProxyServer:
 
         # Metering stage - requires Redis/Valkey and database
         if _TEST_MODE:
-            # In test mode, use a mock metering buffer
-            class MockMeteringBuffer:
-                def record(self, event):
-                    pass
+            # In test mode, use a mock metering buffer. Subclasses MeteringBuffer
+            # (rather than duck-typing) so it satisfies MeterStage's nominal
+            # `MeteringBuffer` parameter; record() is overridden to no-op and
+            # the buffer/flush machinery is never started (start() unused).
+            class _NoOpUsageWriter:
+                """No-op UsageWriter; MockMeteringBuffer.record() never buffers."""
 
-            metering_buffer = MockMeteringBuffer()
+                def write_aggregated_row(self, agg: AggregatedMetrics) -> None:
+                    """Discard; never reached since record() below is a no-op."""
+
+            class MockMeteringBuffer(MeteringBuffer):
+                """Always-discard MeteringBuffer stand-in; never writes to the DB."""
+
+                def __init__(self) -> None:
+                    """Wire a no-op writer; record() is overridden so it's unused."""
+                    super().__init__(writer=_NoOpUsageWriter())
+
+                def record(self, event: MeteringEvent) -> None:
+                    """No-op; test mode does not persist usage."""
+
+            metering_buffer: MeteringBuffer = MockMeteringBuffer()
         else:
             usage_writer = PenguinDALUsageWriter(db=self.db)
             metering_buffer = MeteringBuffer(writer=usage_writer, interval=1.0)
 
+        # gh-216: MeterStage gates on ctx.user.vkey_id, which UserContext never
+        # carries -- it was a permanently silent no-op. Per the #216 decision it
+        # is now explicitly gated OFF behind waddleai.metering (default OFF,
+        # non-security -> fails to OFF on a flag-store outage, resolved through
+        # feature_flag_cache like every other flag) so the disable is visible
+        # ("skipped:meter" in stage_log) and reversible. TokenBudgetStage
+        # (flag=None above) shares the same vkey_id dead-gate root cause; its
+        # fix is deferred under the same issue.
         stages.append(
             MeterStage(
                 name="meter",
                 metering_buffer=metering_buffer,
                 token_limiter=token_limiter,
-                flag=None,
+                flag=METERING_FLAG,
             )
         )
 
@@ -916,15 +1412,26 @@ class ProxyServer:
 
     async def shutdown(self):
         """Cleanup server components."""
+        await stop_quota_sweeper(self._quota_sweeper_task, self._quota_sweeper_stop)
         if self.grpc_server:
-            self.grpc_server.stop(grace=5)
-            logger.info("gRPC server stopped")
+            # O5-a: was hardcoded `grace=5`, racing a pod's
+            # terminationGracePeriodSeconds on any environment that sets it
+            # tighter/looser than 5s. Values-driven via
+            # PROXY_GRPC_SHUTDOWN_GRACE_SECONDS (see
+            # k8s/helm/waddleai/values.yaml proxy.grpcShutdownGraceSeconds).
+            grpc_shutdown_grace = float(os.environ.get("PROXY_GRPC_SHUTDOWN_GRACE_SECONDS", "5"))
+            self.grpc_server.stop(grace=grpc_shutdown_grace)
+            logger.info("gRPC server stopped", grace=grpc_shutdown_grace)
 
         if self.http_session:
             await self.http_session.close()
 
         if self.llm_manager:
             await self.llm_manager.close_all()
+
+        from .auth_cache import get_auth_executor
+
+        get_auth_executor().shutdown(wait=False, cancel_futures=True)
 
         logger.info("Proxy server shutdown complete")
 
@@ -941,24 +1448,208 @@ async def _api_key_verifier(credential: str) -> dict:
     carrying the full user context. Raises AuthenticationError on an invalid key,
     which the middleware catches and turns into a 401.
 
-    ``authenticate_api_key`` is called synchronously: it uses the shared PyDAL
-    DAL (thread-local connections) and performs a write (last_used), so offloading
-    to asyncio.to_thread would open a second thread-local SQLite connection whose
-    uncommitted write locks the file. This matches the proxy's original proven
-    auth path; a true async offload would need a dedicated per-worker DAL (follow-up).
+    This callback is invoked by ``OIDCAuthMiddleware`` on *every* authenticated
+    HTTP request, directly on the Hypercorn event loop -- it is the actual hot
+    path release-audit-2026-10-02 O7-a/O11 targets. The PyDAL lookup and bcrypt
+    verify now run through :class:`~proxy.apps.proxy_server.auth_cache.ApiKeyAuthenticator`,
+    cache-fronted by ``key_id`` and executor-offloaded, never inline here.
     """
-    uc = proxy_server.rbac.authenticate_api_key(credential)
+    uc = await proxy_server.auth_cache.authenticate(credential)
     return user_context_to_claims_dict(uc)
+
+
+# ---------------------------------------------------------------------------
+# CORS policy
+# ---------------------------------------------------------------------------
+
+#: Comma-separated allowlist, same env-var name/shape the management service
+#: uses (``services/management/app/config.py``). Unlike that service the proxy
+#: does NOT default to ``*``: the proxy is the credential-bearing surface, so
+#: an unset value means "no cross-origin access" rather than "any origin".
+CORS_ORIGINS_ENV_VAR = "CORS_ORIGINS"
+
+#: Comma-separated override for the request-header allowlist below, for
+#: deployments whose browser clients send headers the proxy itself does not
+#: read (a gateway-injected trace header, say).
+CORS_ALLOW_HEADERS_ENV_VAR = "CORS_ALLOW_HEADERS"
+
+#: Explicit request-header allowlist, never ``*``. The Fetch spec ignores a
+#: wildcard ``Access-Control-Allow-Headers`` on a credentialed request, so a
+#: wildcard silently breaks the clients it appears to be permissive toward.
+#: Contents: every header this service or its auth middleware reads, plus
+#: the conventional correlation header ingress injects.
+_DEFAULT_CORS_ALLOW_HEADERS: tuple[str, ...] = (
+    "Authorization",
+    "Content-Type",
+    "X-API-Key",
+    "X-Preferred-Model",
+    "X-Request-ID",
+    "X-Session-ID",
+    "X-WaddleAI-Escalate",
+    "X-WaddleAI-Session",
+    "X-WaddleAI-Tool-Type",
+)
+
+_DEFAULT_CORS_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "DELETE", "OPTIONS")
+
+
+@dataclass(slots=True, frozen=True)
+class CORSPolicy:
+    """Resolved cross-origin policy for the proxy's HTTP surface.
+
+    Encodes the one invariant the old handler broke: a literal ``*`` origin and
+    ``Access-Control-Allow-Credentials: true`` are mutually exclusive, so an
+    allowlisted origin is echoed back verbatim and only then may credentials
+    be advertised.
+    """
+
+    origins: tuple[str, ...] = ()
+    methods: tuple[str, ...] = _DEFAULT_CORS_METHODS
+    headers: tuple[str, ...] = _DEFAULT_CORS_ALLOW_HEADERS
+    max_age: int = 600
+
+    @property
+    def wildcard(self) -> bool:
+        """Report whether the deployment explicitly opted into anonymous ``*``."""
+        return "*" in self.origins
+
+    def allows(self, origin: str) -> bool:
+        """Report whether *origin* may receive cross-origin responses."""
+        return bool(origin) and (self.wildcard or origin in self.origins)
+
+
+def load_cors_policy(environ: dict[str, str] | None = None) -> CORSPolicy:
+    """Build the :class:`CORSPolicy` from the process environment.
+
+    Reads ``CORS_ORIGINS`` as a comma-separated list; an unset or empty value
+    yields an empty allowlist, which emits no CORS headers at all.
+    ``CORS_ALLOW_HEADERS`` optionally replaces the request-header allowlist.
+    """
+    env = environ if environ is not None else dict(os.environ)
+    origins = _split_csv(env.get(CORS_ORIGINS_ENV_VAR, ""))
+    headers = _split_csv(env.get(CORS_ALLOW_HEADERS_ENV_VAR, "")) or _DEFAULT_CORS_ALLOW_HEADERS
+    return CORSPolicy(origins=origins, headers=headers)
+
+
+def _split_csv(raw: str) -> tuple[str, ...]:
+    """Split a comma-separated env value into a tuple, dropping blank entries."""
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def cors_headers(origin: str, policy: CORSPolicy, *, preflight: bool = False) -> dict[str, str]:
+    """Compute the CORS response headers for *origin* under *policy*.
+
+    Returns an empty mapping when no policy is configured or the origin is not
+    allowlisted -- the browser then blocks the response, which is the intended
+    outcome rather than a failure to handle.
+    """
+    if not policy.origins or not policy.allows(origin):
+        return {}
+
+    headers: dict[str, str] = {}
+    if policy.wildcard:
+        # Anonymous wildcard: credentials must NOT be advertised alongside it.
+        headers["Access-Control-Allow-Origin"] = "*"
+    else:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+
+    if preflight:
+        headers["Access-Control-Allow-Methods"] = ", ".join(policy.methods)
+        headers["Access-Control-Allow-Headers"] = ", ".join(policy.headers)
+        headers["Access-Control-Max-Age"] = str(policy.max_age)
+    return headers
+
+
+def _merge_vary_origin(existing: str) -> str:
+    """Append ``Origin`` to an existing ``Vary`` header value without duplicating it."""
+    parts = [part.strip() for part in existing.split(",") if part.strip()]
+    if not any(part.lower() == "origin" for part in parts):
+        parts.append("Origin")
+    return ", ".join(parts)
+
+
+class CORSPreflightMiddleware:
+    """ASGI wrapper answering CORS preflights ahead of the authentication chain.
+
+    A browser preflight carries no credentials by design, so letting it reach
+    ``OIDCAuthMiddleware`` yields a 401 with no CORS headers and the real
+    request is never sent. This answers the preflight directly and forwards
+    everything else untouched.
+    """
+
+    def __init__(self, app: Any, policy: CORSPolicy) -> None:
+        """Wrap *app*, answering preflight requests according to *policy*."""
+        self._app = app
+        self._policy = policy
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        """Serve CORS preflights; pass every other message to the wrapped app."""
+        if scope.get("type") != "http" or scope.get("method") != "OPTIONS":
+            await self._app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        if "access-control-request-method" not in headers:
+            # Not a preflight -- a plain OPTIONS request belongs to the app.
+            await self._app(scope, receive, send)
+            return
+
+        computed = cors_headers(headers.get("origin", ""), self._policy, preflight=True)
+        raw_headers = [(b"vary", b"Origin")]
+        raw_headers += [
+            (key.lower().encode("latin-1"), value.encode("latin-1"))
+            for key, value in computed.items()
+        ]
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 204 if computed else 403,
+                "headers": raw_headers,
+            }
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+
+#: Process-wide policy, resolved once at import.
+_cors_policy: CORSPolicy = load_cors_policy()
 
 
 # Quart app
 app = Quart(__name__)
+
+# Request body size cap (release-audit-2026-10-02, ops O6) -- previously
+# unset, so a malicious or buggy client could stream an unbounded request
+# body into memory before any handler ran. Default 10 MiB: LLM prompts
+# (incl. multi-turn history and embedded context) are legitimately large,
+# so the cap is well above a typical chat/messages payload while still
+# bounding worst-case memory use per in-flight request.
+app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("PROXY_MAX_BODY_BYTES", str(10 * 1024 * 1024)))
 
 # Register mem0-compatible API blueprint
 app.register_blueprint(mem0_bp)
 
 # Public paths excluded from OIDC middleware authentication
 _PUBLIC_PATHS: set = {"/healthz", "/livez", "/readyz", "/metrics", "/docs"}
+
+
+@app.errorhandler(RequestEntityTooLarge)
+async def handle_request_entity_too_large(_error: RequestEntityTooLarge) -> tuple[Any, int]:
+    """Return the proxy's standard error envelope for a body over MAX_CONTENT_LENGTH.
+
+    Quart/Werkzeug raises this before any route handler runs once
+    Content-Length exceeds `app.config["MAX_CONTENT_LENGTH"]`
+    (release-audit-2026-10-02, ops O6) -- without this handler the client
+    gets Werkzeug's default HTML error page instead of the OpenAI-/
+    Anthropic-style `{"error": {...}}` JSON every other error path uses.
+    """
+    logger.warning("Request body exceeded PROXY_MAX_BODY_BYTES limit")
+    return jsonify(
+        {"error": {"message": "Request body too large", "type": "invalid_request_error"}}
+    ), 413
 
 
 # ---------------------------------------------------------------------------
@@ -997,9 +1688,17 @@ async def on_startup():
     # Neither path is in _PUBLIC_PATHS; unauthenticated/non-admin callers
     # never reach a FastMCP app, so no tool list is ever advertised to them.
     app.asgi_app = MCPMount(
-        app.asgi_app, rbac=proxy_server.rbac, oidc_provider=proxy_server.oidc_provider
+        app.asgi_app, rbac=proxy_server.rbac, jwks_verifier=proxy_server.jwks_verifier
     )
     logger.info("MCP /mcp and /mcp/admin mounted (flag-gated: waddleai.mcp_v2)")
+
+    # Outermost: preflights must be answered before any auth layer 401s them.
+    app.asgi_app = CORSPreflightMiddleware(app.asgi_app, _cors_policy)
+    logger.info(
+        "CORS policy applied",
+        origins=list(_cors_policy.origins) or "none (cross-origin disabled)",
+        credentials=not _cors_policy.wildcard and bool(_cors_policy.origins),
+    )
 
 
 if _TEST_MODE:
@@ -1028,23 +1727,55 @@ async def on_shutdown():
 
 
 # ---------------------------------------------------------------------------
-# CORS — manual after_request handler
+# CORS — allowlist-driven after_request handler
 # ---------------------------------------------------------------------------
 
 
 @app.after_request
 async def add_cors_headers(response: Response) -> Response:
-    """Attach permissive CORS headers to every outgoing response."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
+    """Attach allowlisted CORS headers to an outgoing response.
+
+    Emits nothing when no allowlist is configured or the request's ``Origin``
+    is not on it, and never pairs a literal ``*`` with credentials.
+    """
+    if not _cors_policy.origins:
+        return response
+
+    response.headers["Vary"] = _merge_vary_origin(response.headers.get("Vary", ""))
+    computed = cors_headers(
+        request.headers.get("Origin", ""),
+        _cors_policy,
+        preflight=request.method == "OPTIONS",
+    )
+    for key, value in computed.items():
+        response.headers[key] = value
     return response
 
 
 # ---------------------------------------------------------------------------
 # Request metrics middleware
 # ---------------------------------------------------------------------------
+
+
+@app.before_request
+async def _enforce_max_body_size() -> None:
+    """Reject an over-limit body before a route handler's own try/except can swallow it.
+
+    Quart/Werkzeug's `MAX_CONTENT_LENGTH` enforcement is lazy -- it only
+    raises `RequestEntityTooLarge` the first time the body is actually
+    read. Several routes here (`chat_completions`, `claude_messages`) wrap
+    that read in their own broad `except Exception`, which converts it
+    into a generic 500 before it ever reaches `handle_request_entity_too_
+    large` below. Checking the advertised Content-Length header here runs
+    strictly before routing/dispatch, so the same exception is raised
+    early enough to always hit the global handler instead (release-audit
+    -2026-10-02, ops O6). A request without a Content-Length header (e.g.
+    chunked transfer) isn't covered by this early check -- Quart's lazy
+    enforcement during the body read is still the backstop for that case.
+    """
+    max_len = app.config.get("MAX_CONTENT_LENGTH")
+    if max_len and request.content_length and request.content_length > max_len:
+        abort(413, description="Request body too large")
 
 
 @app.before_request
@@ -1059,8 +1790,14 @@ async def after_request_metrics(response: Response) -> Response:
     start_time = getattr(request, "_start_time", None)
     if start_time is not None:
         duration = time.time() - start_time
+        # Matched route TEMPLATE (e.g. "/memories/<memory_id>"), never the
+        # concrete request path -- request.path on a per-memory-id route
+        # was unbounded-cardinality on the `endpoint` label (release-audit
+        # -2026-10-02, ops O1-a). request.url_rule is None for a 404/405
+        # (no route matched), bounded fallback "unmatched" in that case.
+        endpoint = request.url_rule.rule if request.url_rule is not None else "unmatched"
         proxy_server.metrics.record_request(
-            endpoint=request.path,
+            endpoint=endpoint,
             method=request.method,
             status_code=response.status_code,
             duration=duration,
@@ -1098,24 +1835,13 @@ async def get_current_user():
         abort(401, description="Authorization header required")
 
     try:
-        if authorization.startswith("sk-") or authorization.startswith("wa-"):
-            # --- path 2: raw API key (penguin-aaa middleware does not intercept these) ---
-            # Called synchronously on the event-loop thread. authenticate_api_key
-            # uses the shared PyDAL DAL, whose connections are thread-local AND it
-            # performs a write (last_used); offloading to asyncio.to_thread would
-            # open a second thread-local SQLite connection whose uncommitted write
-            # locks the file. A true async offload needs a dedicated per-worker DAL
-            # (follow-up); the brief cost of a bcrypt+query on the loop matches the
-            # original proven behavior.
-            user_context = proxy_server.rbac.authenticate_api_key(authorization)
-        elif authorization.startswith("Bearer "):
-            # --- path 3: RS256 JWT via penguin-aaa ---
-            token = authorization[7:]  # Local var, not from request
-            user_context = verify_token(token, proxy_server.oidc_provider)
-        else:
-            abort(401, description="Invalid authorization format")
-
-        return user_context
+        # --- paths 2 and 3: raw API key / Bearer JWT, via the async,
+        #     cache-fronted verifier (authenticate_credential_async) --
+        #     this coroutine runs on the Hypercorn event loop, so it must
+        #     never block it (release-audit-2026-10-02 O7-a). The gRPC
+        #     surface's own thread keeps using the sync
+        #     authenticate_credential.
+        return await authenticate_credential_async(authorization)
     except AuthenticationError as e:
         abort(401, description=str(e))
     except Exception as e:
@@ -1125,7 +1851,7 @@ async def get_current_user():
 
 def determine_target_model(
     request_model: str | None, user_context, x_preferred_model: str | None = None
-) -> str:
+) -> str | None:
     """Determine target model using a fallback hierarchy.
 
     1. Request model parameter (if provided)
@@ -1142,7 +1868,9 @@ def determine_target_model(
         x_preferred_model: X-Preferred-Model header value
 
     Returns:
-        Target model name
+        Target model name, or None to let the routing LLM decide (Priority 6/7) --
+        both call sites (`chat_completions`, `anthropic_messages`) already guard
+        this with an `or <fallback>` and never assume a bare `str`.
 
     """
     # Priority 1: Request model parameter
@@ -1316,10 +2044,23 @@ async def chat_completions():
     user_context = await get_current_user()
     x_preferred_model = request.headers.get("X-Preferred-Model")
 
+    # Concurrency gate AFTER auth (a 401 must not consume a slot) and BEFORE the
+    # try/finally that releases it, so every non-shed path releases exactly once.
+    if not proxy_server.request_limiter.try_enter():
+        return _overloaded_response("/v1/chat/completions", start_time)
+    proxy_server.metrics.set_inflight_requests(proxy_server.request_limiter.active)
+
     try:
-        # Parse request
-        body = await request.get_json()
-        messages = body.get("messages", [])
+        # Parse and validate the request body. silent=True yields None (not a
+        # raised BadRequest) on non-JSON input, so malformed bodies return a
+        # 400 in the OpenAI error envelope rather than the handler's generic 500.
+        body = await request.get_json(silent=True)
+        validation_error = _validate_chat_completions_body(body)
+        if validation_error is not None:
+            envelope, status_code = validation_error
+            return jsonify(envelope), status_code
+
+        messages = body["messages"]
         request_model = body.get("model")
         stream = body.get("stream", False)
 
@@ -1368,126 +2109,214 @@ async def chat_completions():
             escalate_hint=request.headers.get("X-WaddleAI-Escalate"),
         )
 
-        # Run the pipeline
+        # Timed around the non-streaming ProxyPipeline.run() call below
+        # (dominated by DispatchStage's single upstream provider call). The
+        # true-SSE streaming path (ops O7-b) times its own upstream call
+        # directly inside DispatchStage.stream_dispatch instead -- see
+        # record_llm_latency's docstring.
+        pipeline_start = time.time()
+
+        async def _finalize(final_ctx: PipelineContext) -> dict[str, Any]:
+            """Metrics/memory-storage/cache-write-back once ctx is fully resolved.
+
+            Shared by the buffered-JSON path and the true-SSE-streaming
+            completion path (ops O7-b) -- called exactly once, only after
+            the full pipeline (through SecurityOutStage) has passed without
+            ctx.blocked, same poisoning-defense ordering as before (spec
+            §3.6). Returns the OpenAI-compatible response_dict so the
+            non-streaming caller can jsonify it directly without rebuilding it.
+            """
+            response_text = final_ctx.response_text
+            usage = final_ctx.usage or {}
+            resolved_model = final_ctx.model or model
+            provider = final_ctx.provider or "unknown"
+            finish_reason = final_ctx.finish_reason or "stop"
+
+            try:
+                token_usage = proxy_server.token_manager.process_usage(
+                    input_text="\n".join(
+                        [msg.get("content", "") for msg in messages if msg.get("content")]
+                    ),
+                    output_text=response_text,
+                    provider=provider,
+                    model=resolved_model,
+                    api_key_id=user_context.api_key_id or 0,
+                    user_id=user_context.user_id,
+                    organization_id=user_context.organization_id,
+                    actual_input_tokens=usage.get("input_tokens", 0),
+                    actual_output_tokens=usage.get("output_tokens", 0),
+                )
+            except BaseException:
+                # Usage processing failed or the client disconnected before reconcile:
+                # refund the held reservation instead of leaking it, then propagate.
+                await release_held_quota(final_ctx, proxy_server.quota_engine)
+                raise
+
+            await reconcile_quota(
+                proxy_server.quota_engine,
+                final_ctx,
+                waddleai_tokens=token_usage.waddleai_tokens,
+                provider=provider,
+                model=resolved_model,
+            )
+
+            proxy_server.metrics.record_llm_request(
+                provider=provider,
+                model=resolved_model,
+                status="success",
+                token_usage={
+                    "input_tokens": usage.get("input_tokens", 0),
+                    "output_tokens": usage.get("output_tokens", 0),
+                    "waddleai_tokens": token_usage.waddleai_tokens,
+                    "organization": user_context.organization_id,
+                    # Per-user `user` label dropped -- raw user_id is unbounded
+                    # cardinality on a live per-completion counter
+                    # (release-audit-2026-09-23, ops O1). `organization` stays
+                    # (bounded by customer count); user attribution lives in the
+                    # usage DB rows, not in a Prometheus label.
+                },
+            )
+
+            # Store conversation in memory (asynchronously)
+            asyncio.ensure_future(
+                proxy_server.memory_manager.add_conversation_turn(
+                    user_id=user_context.user_id,
+                    organization_id=user_context.organization_id,
+                    messages=messages,  # Original messages without enhancement
+                    response=response_text,
+                    session_id=session_id,
+                    metadata={
+                        "model": resolved_model,
+                        "provider": provider,
+                        "waddleai_tokens": token_usage.waddleai_tokens,
+                        "llm_tokens_input": usage.get("input_tokens", 0),
+                        "llm_tokens_output": usage.get("output_tokens", 0),
+                    },
+                )
+            )
+
+            # Build the OpenAI-compatible response
+            response_dict: dict[str, Any] = {
+                "id": f"chatcmpl-{int(time.time())}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": resolved_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": response_text},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": usage.get("input_tokens", 0),
+                    "completion_tokens": usage.get("output_tokens", 0),
+                    "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
+                    "waddleai_tokens": token_usage.waddleai_tokens,
+                },
+            }
+            # Additive-only, and only when populated (spec §14.2): with the cache
+            # flag off, no memory-layer activity, and no routing redirect, the
+            # `waddleai` key must not appear at all -- not even as {} -- so
+            # responses stay byte-identical to pre-cache/pre-memory/pre-routing
+            # snapshots. Cache (§6.4), proxy-memory (§6A.5), and routing (§7.6)
+            # accounting share the single additive `usage.waddleai` object -- see
+            # _merge_waddleai_usage for how overlapping fields (tokens_saved)
+            # combine; routed_from (None when RoutingStage didn't redirect the
+            # model -- flag off, or no alias/escalation/capability-veto fired) is
+            # disjoint from both, so it's merged in last.
+            cache_meta = (
+                _build_waddleai_cache_usage(final_ctx)
+                if _cache_flag_enabled(str(user_context.user_id))
+                else None
+            )
+            routing_meta = {"routed_from": final_ctx.routed_from} if final_ctx.routed_from else None
+            waddleai_usage = _merge_waddleai_usage(
+                _merge_waddleai_usage(cache_meta, _waddleai_usage_meta(final_ctx)), routing_meta
+            )
+            if waddleai_usage is not None:
+                response_dict["usage"]["waddleai"] = waddleai_usage
+            # regression: gh -- thinking model exhausts max_tokens before text:
+            # explicit reason for the empty completion (real usage still metered).
+            if usage.get("failure_reason"):
+                response_dict["failure_reason"] = usage["failure_reason"]
+                response_dict["choices"][0]["finish_reason"] = streaming.openai_finish_reason(
+                    usage["failure_reason"], response_dict["choices"][0].get("finish_reason")
+                )
+
+            # Write-back only after SecurityOutStage has already passed (spec §3.6
+            # poisoning defense) -- guaranteed by _finalize only ever being
+            # called after a non-blocked pipeline completion.
+            _maybe_write_back_cache(final_ctx, response_dict, usage)
+
+            return response_dict
+
+        # True SSE streaming (ops O7-b): `waddleai.disable-sse-streaming` is an
+        # opt-out kill-switch -- unseen/OFF (default) takes this real-streaming
+        # path; ON falls through to the legacy fully-buffered run() below, even
+        # for stream:true, as a rollback lever.
+        if stream and not _sse_streaming_disabled(str(user_context.user_id)):
+            ctx = await proxy_server.pipeline.run_until(ctx, "dispatch")
+
+            if ctx.blocked:
+                status_code = ctx.status_code or 500
+                error_msg = ctx.block_reason or "Request blocked"
+                return jsonify({"error": {"message": error_msg, "type": "error"}}), status_code
+
+            return Response(
+                streaming.stream_openai_chat_completion(
+                    ctx, proxy_server.pipeline, proxy_server.metrics, finalize=_finalize
+                ),
+                content_type="text/event-stream",
+                headers=streaming.SSE_HEADERS,
+            )
+
+        # Run the pipeline (non-streaming, or streaming with the legacy
+        # buffered-JSON kill-switch flag ON)
         ctx = await proxy_server.pipeline.run(ctx)
+        pipeline_duration = time.time() - pipeline_start
 
         # If blocked, return error response
         if ctx.blocked:
             status_code = ctx.status_code or 500
             error_msg = ctx.block_reason or "Request blocked"
+            if ctx.provider is not None:
+                # DispatchStage set ctx.provider before the failure occurred
+                # (release-audit-2026-10-02, ops O1-c) -- record the failed
+                # upstream call's latency, not just the 2xx path.
+                proxy_server.metrics.record_llm_latency(
+                    provider=ctx.provider,
+                    model=ctx.model or model,
+                    status="error",
+                    duration=pipeline_duration,
+                )
             return jsonify({"error": {"message": error_msg, "type": "error"}}), status_code
 
-        # Extract model and usage from pipeline context
-        response_text = ctx.response_text
-        usage = ctx.usage or {}
-        model = ctx.model or model
-        provider = ctx.provider or "unknown"
-        finish_reason = ctx.finish_reason or "stop"
-
-        # Process token usage record
-        token_usage = proxy_server.token_manager.process_usage(
-            input_text="\n".join(
-                [msg.get("content", "") for msg in messages if msg.get("content")]
-            ),
-            output_text=response_text,
-            provider=provider,
-            model=model,
-            api_key_id=user_context.api_key_id or 0,
-            user_id=user_context.user_id,
-            organization_id=user_context.organization_id,
-            actual_input_tokens=usage.get("input_tokens", 0),
-            actual_output_tokens=usage.get("output_tokens", 0),
-        )
-
-        # Record metrics
-        proxy_server.metrics.record_llm_request(
-            provider=provider,
-            model=model,
+        response_dict = await _finalize(ctx)
+        # DispatchStage.stream_dispatch times/records its own upstream call
+        # for the true-SSE path; this non-streaming path never goes through
+        # it, so record_llm_latency here, same as before _finalize existed.
+        proxy_server.metrics.record_llm_latency(
+            provider=ctx.provider or "unknown",
+            model=ctx.model or model,
             status="success",
-            token_usage={
-                "input_tokens": usage.get("input_tokens", 0),
-                "output_tokens": usage.get("output_tokens", 0),
-                "waddleai_tokens": token_usage.waddleai_tokens,
-                "organization": user_context.organization_id,
-                "user": user_context.user_id,
-            },
+            duration=pipeline_duration,
         )
-
-        # Store conversation in memory (asynchronously)
-        asyncio.ensure_future(
-            proxy_server.memory_manager.add_conversation_turn(
-                user_id=user_context.user_id,
-                organization_id=user_context.organization_id,
-                messages=messages,  # Original messages without enhancement
-                response=response_text,
-                session_id=session_id,
-                metadata={
-                    "model": model,
-                    "provider": provider,
-                    "waddleai_tokens": token_usage.waddleai_tokens,
-                    "llm_tokens_input": usage.get("input_tokens", 0),
-                    "llm_tokens_output": usage.get("output_tokens", 0),
-                },
-            )
-        )
-
-        # Build the OpenAI-compatible response
-        response_dict = {
-            "id": f"chatcmpl-{int(time.time())}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": response_text},
-                    "finish_reason": finish_reason,
-                }
-            ],
-            "usage": {
-                "prompt_tokens": usage.get("input_tokens", 0),
-                "completion_tokens": usage.get("output_tokens", 0),
-                "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
-                "waddleai_tokens": token_usage.waddleai_tokens,
-            },
-        }
-        # Additive-only, and only when populated (spec §14.2): with the cache
-        # flag off, no memory-layer activity, and no routing redirect, the
-        # `waddleai` key must not appear at all -- not even as {} -- so
-        # responses stay byte-identical to pre-cache/pre-memory/pre-routing
-        # snapshots. Cache (§6.4), proxy-memory (§6A.5), and routing (§7.6)
-        # accounting share the single additive `usage.waddleai` object -- see
-        # _merge_waddleai_usage for how overlapping fields (tokens_saved)
-        # combine; routed_from (None when RoutingStage didn't redirect the
-        # model -- flag off, or no alias/escalation/capability-veto fired) is
-        # disjoint from both, so it's merged in last.
-        cache_meta = (
-            _build_waddleai_cache_usage(ctx)
-            if _cache_flag_enabled(str(user_context.user_id))
-            else None
-        )
-        routing_meta = {"routed_from": ctx.routed_from} if ctx.routed_from else None
-        waddleai_usage = _merge_waddleai_usage(
-            _merge_waddleai_usage(cache_meta, _waddleai_usage_meta(ctx)), routing_meta
-        )
-        if waddleai_usage is not None:
-            response_dict["usage"]["waddleai"] = waddleai_usage
-
-        # Write-back only after SecurityOutStage has already passed (spec §3.6
-        # poisoning defense) -- pipeline.run() completed without ctx.blocked,
-        # which is guaranteed by having reached this line.
-        _maybe_write_back_cache(ctx, response_dict, usage)
-
         return jsonify(response_dict)
 
     except Exception as e:
         logger.error(
             "Chat completion failed",
             error=str(e),
-            user=getattr(user_context, "username", "unknown"),
+            # Log the tokenized identity, never the raw username/email
+            # (release-audit-2026-09-23, G4 PII minimization).
+            user_id=getattr(user_context, "user_id", "unknown"),
+            api_key_id=getattr(user_context, "api_key_id", None),
         )
         return jsonify({"error": {"message": "Internal server error", "type": "server_error"}}), 500
     finally:
+        proxy_server.request_limiter.leave()
+        proxy_server.metrics.set_inflight_requests(proxy_server.request_limiter.active)
         duration = time.time() - start_time
         proxy_server.metrics.record_request(
             endpoint="/v1/chat/completions", method="POST", status_code=200, duration=duration
@@ -1569,7 +2398,7 @@ async def get_memory_stats():
         stats = await proxy_server.memory_manager.get_memory_stats(
             user_id=user_context.user_id, organization_id=user_context.organization_id
         )
-        return jsonify(stats)
+        return jsonify(_memory_stats_response(stats))
     except Exception as e:
         logger.error(f"Failed to get memory stats: {e}")
         return jsonify(
@@ -1608,7 +2437,7 @@ async def get_usage():
         stats = proxy_server.token_manager.get_usage_stats(
             api_key_id=user_context.api_key_id, days=30
         )
-        return jsonify(stats)
+        return jsonify(_usage_stats_response(stats))
     except Exception as e:
         logger.error("Failed to get usage stats", error=str(e))
         return jsonify(
@@ -1622,7 +2451,7 @@ async def get_quota():
     user_context = await get_current_user()
     try:
         quota_ok, quota_info = proxy_server.token_manager.check_quota(user_context.api_key_id)
-        return jsonify({"quota_ok": quota_ok, **quota_info})
+        return jsonify(_quota_response(quota_ok, quota_info))
     except Exception as e:
         logger.error("Failed to get quota info", error=str(e))
         return jsonify(
@@ -1648,11 +2477,25 @@ async def claude_messages():
     start_time = time.time()
     user_context = await get_current_user()
 
+    # Concurrency gate AFTER auth, BEFORE the try/finally that releases it
+    # (release-audit-2026-09-23, ops O10).
+    if not proxy_server.request_limiter.try_enter():
+        return _overloaded_response("/v1/messages", start_time)
+    proxy_server.metrics.set_inflight_requests(proxy_server.request_limiter.active)
+
     try:
-        # Parse request body — preserve Anthropic format entirely
-        body = await request.get_json()
+        # Parse and validate the request body — preserve Anthropic format
+        # entirely. silent=True yields None (not a raised BadRequest) on
+        # non-JSON input, so malformed bodies return a 400 in the Anthropic
+        # error envelope rather than the handler's generic 500.
+        body = await request.get_json(silent=True)
+        validation_error = _validate_messages_body(body)
+        if validation_error is not None:
+            envelope, status_code = validation_error
+            return jsonify(envelope), status_code
+
         model = body.get("model", "claude-3-sonnet-20240229")
-        messages = body.get("messages", [])  # Keep as-is (may have content arrays)
+        messages = body["messages"]  # Keep as-is (may have content arrays)
         stream = body.get("stream", False)
         # Preserve max_tokens, temperature, system, and other Anthropic params
         # in body for passthrough to connector
@@ -1699,110 +2542,184 @@ async def claude_messages():
             escalate_hint=request.headers.get("X-WaddleAI-Escalate"),
         )
 
+        # Timed the same way as chat_completions() -- see that handler's comment.
+        pipeline_start = time.time()
+
+        async def _finalize(final_ctx: PipelineContext) -> dict[str, Any]:
+            """Metrics/memory-storage/cache-write-back once ctx is fully resolved.
+
+            Shared by the buffered-JSON path and the true-SSE-streaming
+            completion path (ops O7-b) -- see the matching helper in
+            chat_completions() for the full rationale. Returns the Claude
+            Messages API compatible response_dict so the non-streaming
+            caller can jsonify it directly without rebuilding it.
+            """
+            response_text = final_ctx.response_text
+            usage_info = final_ctx.usage or {}
+            resolved_model = final_ctx.model or model
+            provider = final_ctx.provider or "unknown"
+            finish_reason = final_ctx.finish_reason or "end_turn"
+
+            try:
+                token_usage = proxy_server.token_manager.process_usage(
+                    input_text=_extract_text_from_claude_messages(messages),
+                    output_text=response_text,
+                    provider=provider,
+                    model=resolved_model,
+                    api_key_id=user_context.api_key_id or 0,
+                    user_id=user_context.user_id,
+                    organization_id=user_context.organization_id,
+                    actual_input_tokens=usage_info.get("input_tokens", 0),
+                    actual_output_tokens=usage_info.get("output_tokens", 0),
+                )
+            except BaseException:
+                # Usage processing failed or the client disconnected before reconcile:
+                # refund the held reservation instead of leaking it, then propagate.
+                await release_held_quota(final_ctx, proxy_server.quota_engine)
+                raise
+
+            await reconcile_quota(
+                proxy_server.quota_engine,
+                final_ctx,
+                waddleai_tokens=token_usage.waddleai_tokens,
+                provider=provider,
+                model=resolved_model,
+            )
+
+            proxy_server.metrics.record_llm_request(
+                provider=provider,
+                model=resolved_model,
+                status="success",
+                token_usage={
+                    "input_tokens": usage_info.get("input_tokens", 0),
+                    "output_tokens": usage_info.get("output_tokens", 0),
+                    "waddleai_tokens": token_usage.waddleai_tokens,
+                    "organization": user_context.organization_id,
+                    # Per-user `user` label dropped -- raw user_id is unbounded
+                    # cardinality on a live per-completion counter
+                    # (release-audit-2026-09-23, ops O1). `organization` stays
+                    # (bounded by customer count); user attribution lives in the
+                    # usage DB rows, not in a Prometheus label.
+                },
+            )
+
+            # Store conversation in memory (asynchronously)
+            asyncio.ensure_future(
+                proxy_server.memory_manager.add_conversation_turn(
+                    user_id=user_context.user_id,
+                    organization_id=user_context.organization_id,
+                    messages=messages,  # Original Anthropic messages
+                    response=response_text,
+                    session_id=session_id,
+                    metadata={
+                        "model": resolved_model,
+                        "provider": provider,
+                        "waddleai_tokens": token_usage.waddleai_tokens,
+                        "llm_tokens_input": usage_info.get("input_tokens", 0),
+                        "llm_tokens_output": usage_info.get("output_tokens", 0),
+                        "api_format": "claude_messages",
+                    },
+                )
+            )
+
+            # Build the Claude Messages API compatible response
+            response_dict: dict[str, Any] = {
+                "id": f"msg_{int(time.time() * 1000)}",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": response_text}],
+                "model": resolved_model,
+                "stop_reason": finish_reason,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": usage_info.get("input_tokens", 0),
+                    "output_tokens": usage_info.get("output_tokens", 0),
+                },
+            }
+            # Additive-only, and only when populated -- see the matching comment
+            # in chat_completions() above (cache, proxy-memory, and routing
+            # accounting share the single additive usage.waddleai object).
+            cache_meta = (
+                _build_waddleai_cache_usage(final_ctx)
+                if _cache_flag_enabled(str(user_context.user_id))
+                else None
+            )
+            routing_meta = {"routed_from": final_ctx.routed_from} if final_ctx.routed_from else None
+            waddleai_usage = _merge_waddleai_usage(
+                _merge_waddleai_usage(cache_meta, _waddleai_usage_meta(final_ctx)), routing_meta
+            )
+            if waddleai_usage is not None:
+                response_dict["usage"]["waddleai"] = waddleai_usage
+            # regression: gh -- text-empty max_tokens exhaustion: explicit reason
+            # (stop_reason stays Anthropic-native "max_tokens"; usage still metered).
+            if usage_info.get("failure_reason"):
+                response_dict["failure_reason"] = usage_info["failure_reason"]
+
+            # Write-back only after SecurityOutStage has already passed (spec §3.6
+            # poisoning defense) -- see _maybe_write_back_cache docstring.
+            _maybe_write_back_cache(final_ctx, response_dict, usage_info)
+
+            return response_dict
+
+        # True SSE streaming (ops O7-b) -- see the matching comment in
+        # chat_completions() for the kill-switch semantics.
+        if stream and not _sse_streaming_disabled(str(user_context.user_id)):
+            ctx = await proxy_server.pipeline.run_until(ctx, "dispatch")
+
+            if ctx.blocked:
+                status_code = ctx.status_code or 500
+                error_msg = ctx.block_reason or "Request blocked"
+                return jsonify(
+                    {"error": {"type": "invalid_request_error", "message": error_msg}}
+                ), status_code
+
+            return Response(
+                streaming.stream_anthropic_messages(
+                    ctx, proxy_server.pipeline, proxy_server.metrics, finalize=_finalize
+                ),
+                content_type="text/event-stream",
+                headers=streaming.SSE_HEADERS,
+            )
+
         # Run the pipeline (now includes SecurityInStage and SecurityOutStage
-        # which were previously skipped for /v1/messages)
+        # which were previously skipped for /v1/messages) -- non-streaming,
+        # or streaming with the legacy buffered-JSON kill-switch flag ON.
         ctx = await proxy_server.pipeline.run(ctx)
+        pipeline_duration = time.time() - pipeline_start
 
         # If blocked, return Anthropic error format
         if ctx.blocked:
             status_code = ctx.status_code or 500
             error_msg = ctx.block_reason or "Request blocked"
+            if ctx.provider is not None:
+                proxy_server.metrics.record_llm_latency(
+                    provider=ctx.provider,
+                    model=ctx.model or model,
+                    status="error",
+                    duration=pipeline_duration,
+                )
             return jsonify(
                 {"error": {"type": "invalid_request_error", "message": error_msg}}
             ), status_code
 
-        # Extract results from pipeline
-        response_text = ctx.response_text
-        usage_info = ctx.usage or {}
-        model = ctx.model or model
-        provider = ctx.provider or "unknown"
-        finish_reason = ctx.finish_reason or "end_turn"
-
-        # Process token usage record
-        token_usage = proxy_server.token_manager.process_usage(
-            input_text=_extract_text_from_claude_messages(messages),
-            output_text=response_text,
-            provider=provider,
-            model=model,
-            api_key_id=user_context.api_key_id or 0,
-            user_id=user_context.user_id,
-            organization_id=user_context.organization_id,
-            actual_input_tokens=usage_info.get("input_tokens", 0),
-            actual_output_tokens=usage_info.get("output_tokens", 0),
-        )
-
-        # Record metrics
-        proxy_server.metrics.record_llm_request(
-            provider=provider,
-            model=model,
+        response_dict = await _finalize(ctx)
+        # DispatchStage.stream_dispatch times/records its own upstream call
+        # for the true-SSE path; this non-streaming path never goes through
+        # it, so record_llm_latency here, same as before _finalize existed.
+        proxy_server.metrics.record_llm_latency(
+            provider=ctx.provider or "unknown",
+            model=ctx.model or model,
             status="success",
-            token_usage={
-                "input_tokens": usage_info.get("input_tokens", 0),
-                "output_tokens": usage_info.get("output_tokens", 0),
-                "waddleai_tokens": token_usage.waddleai_tokens,
-                "organization": user_context.organization_id,
-                "user": user_context.user_id,
-            },
+            duration=pipeline_duration,
         )
-
-        # Store conversation in memory (asynchronously)
-        asyncio.ensure_future(
-            proxy_server.memory_manager.add_conversation_turn(
-                user_id=user_context.user_id,
-                organization_id=user_context.organization_id,
-                messages=messages,  # Original Anthropic messages
-                response=response_text,
-                session_id=session_id,
-                metadata={
-                    "model": model,
-                    "provider": provider,
-                    "waddleai_tokens": token_usage.waddleai_tokens,
-                    "llm_tokens_input": usage_info.get("input_tokens", 0),
-                    "llm_tokens_output": usage_info.get("output_tokens", 0),
-                    "api_format": "claude_messages",
-                },
-            )
-        )
-
-        # Build the Claude Messages API compatible response
-        response_dict = {
-            "id": f"msg_{int(time.time() * 1000)}",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": response_text}],
-            "model": model,
-            "stop_reason": finish_reason,
-            "stop_sequence": None,
-            "usage": {
-                "input_tokens": usage_info.get("input_tokens", 0),
-                "output_tokens": usage_info.get("output_tokens", 0),
-            },
-        }
-        # Additive-only, and only when populated -- see the matching comment
-        # in chat_completions() above (cache, proxy-memory, and routing
-        # accounting share the single additive usage.waddleai object).
-        cache_meta = (
-            _build_waddleai_cache_usage(ctx)
-            if _cache_flag_enabled(str(user_context.user_id))
-            else None
-        )
-        routing_meta = {"routed_from": ctx.routed_from} if ctx.routed_from else None
-        waddleai_usage = _merge_waddleai_usage(
-            _merge_waddleai_usage(cache_meta, _waddleai_usage_meta(ctx)), routing_meta
-        )
-        if waddleai_usage is not None:
-            response_dict["usage"]["waddleai"] = waddleai_usage
-
-        # Write-back only after SecurityOutStage has already passed (spec §3.6
-        # poisoning defense) -- see _maybe_write_back_cache docstring.
-        _maybe_write_back_cache(ctx, response_dict, usage_info)
-
         return jsonify(response_dict)
 
     except Exception as e:
         logger.error("Claude messages API failed", error=str(e))
         return jsonify({"error": {"message": "Internal server error", "type": "server_error"}}), 500
     finally:
+        proxy_server.request_limiter.leave()
+        proxy_server.metrics.set_inflight_requests(proxy_server.request_limiter.active)
         duration = time.time() - start_time
         proxy_server.metrics.record_request(
             endpoint="/v1/messages", method="POST", status_code=200, duration=duration
@@ -1827,6 +2744,43 @@ def _extract_text_from_claude_messages(messages: list) -> str:
     return "\n".join(texts)
 
 
+async def _redact_messages_for_upstream(messages: list, user_context: Any) -> list:
+    """Redact message text through the input content filter before an upstream call.
+
+    Returns a new messages list (string and multimodal content-array forms
+    preserved) with each text segment replaced by its filtered/redacted version.
+    ``ContentFilter.filter_input`` never raises -- it fails open/closed internally
+    to a ``FilterResult`` -- so this helper never breaks the caller.
+    """
+    user_id = getattr(user_context, "user_id", None)
+    org_id = getattr(user_context, "organization_id", None)
+    cf = proxy_server.content_filter
+
+    async def _redact(text: str) -> str:
+        result = await cf.filter_input(text, user_id=user_id, org_id=org_id)
+        return result.filtered_text
+
+    redacted: list = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            redacted.append(msg)
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            redacted.append({**msg, "content": await _redact(content)})
+        elif isinstance(content, list):
+            new_items: list = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    new_items.append({**item, "text": await _redact(item.get("text", ""))})
+                else:
+                    new_items.append(item)
+            redacted.append({**msg, "content": new_items})
+        else:
+            redacted.append(msg)
+    return redacted
+
+
 @app.route("/v1/messages/count_tokens", methods=["POST"])
 async def count_tokens():
     """Anthropic Messages API token counting endpoint.
@@ -1834,15 +2788,22 @@ async def count_tokens():
     Returns the number of input tokens for a given request, using the
     connector's count_tokens method if available, or a simple estimation.
     """
-    await get_current_user()  # Authenticate
+    user_context = await get_current_user()  # Authenticate
 
     try:
         body = await request.get_json()
         messages = body.get("messages", [])
         model = body.get("model", "claude-3-sonnet-20240229")
 
-        # Extract text for token counting
-        prompt_text = _extract_text_from_claude_messages(messages)
+        # Route the prompt through the SAME input PII redaction the dispatch
+        # pipeline applies, BEFORE any provider count_tokens call can transmit
+        # raw text to a commercial LLM (release-audit-2026-09-23, PII-egress:
+        # count_tokens previously bypassed the security pipeline entirely and
+        # some connectors' count_tokens make a real network call).
+        redacted_messages = await _redact_messages_for_upstream(messages, user_context)
+
+        # Extract text (already redacted) for the local fallback estimation.
+        prompt_text = _extract_text_from_claude_messages(redacted_messages)
 
         # Try to use connector's count_tokens if available
         try:
@@ -1854,7 +2815,9 @@ async def count_tokens():
             )
 
             if connector and hasattr(connector, "count_tokens"):
-                input_tokens = await connector.count_tokens(messages=messages, model=target_model)
+                input_tokens = await connector.count_tokens(
+                    messages=redacted_messages, model=target_model
+                )
             else:
                 # Fallback: simple estimation (~4 chars per token)
                 input_tokens = max(len(prompt_text) // 4, 1)

@@ -1,4 +1,4 @@
-.PHONY: dev setup install-hooks verify-hooks venv test test-unit test-integration test-e2e test-functional test-security \
+.PHONY: dev setup install-hooks verify-hooks venv test test-unit test-integration test-valkey test-e2e test-functional test-security \
         test-contract smoke-test smoke-test-production lint build docker-build docker-push deploy-dev deploy-prod \
         seed-mock-data clean pre-commit generate-openapi openapi-lint
 
@@ -26,19 +26,16 @@ PY := $(shell [ -x $(VENV)/bin/python ] && echo $(VENV)/bin/python || echo pytho
 # convenience hatch -- every entry needs a reason that survives review, and it
 # gets re-checked whenever a fixed release appears.
 #
-#   PYSEC-2026-311 (chromadb, all versions >=1.0.0, NO fixed release exists)
-#     Pre-authentication code injection in chromadb's SERVER component. This
-#     repo never runs that server: there is no chroma k8s manifest and no chroma
-#     image. create_rag_manager() defaults to the pgvector backend, and
-#     shared/vectorstore/ ships only pgvector and qdrant. The one live consumer,
-#     shared/utils/memory_integration.py, uses chromadb.PersistentClient -- an
-#     embedded local-file store with no listening socket and therefore no
-#     pre-auth surface. ChromaDBRAGStore can construct an HttpClient, but only
-#     when host/port are explicitly configured, and then the vulnerable
-#     component belongs to whoever operates that server.
-#     Revisit when chromadb publishes a fix; the right long-term move is to drop
-#     the chromadb backend entirely, since pgvector and qdrant already cover it.
-PIP_AUDIT_IGNORES := --ignore-vuln PYSEC-2026-311
+# No accepted advisories currently. PYSEC-2026-311 (chromadb, all versions
+# >=1.0.0, no fixed release) used to be ignored here; the chromadb backend
+# (shared/utils/memory_integration.py's ChromaDBMemoryStore,
+# shared/utils/rag_integration.py's ChromaDBRAGStore, and the chromadb
+# dependency itself) was removed instead of carrying the exception forward,
+# since pgvector and qdrant already cover the same ground. A config value
+# that still names "chromadb" now fails fast at the create_memory_manager()/
+# create_rag_manager() call site rather than resolving to a vulnerable
+# dependency.
+PIP_AUDIT_IGNORES :=
 
 venv: ## Create .venv (3.13) from the hash-pinned lockfiles -- published deps only
 	@uv venv -p 3.13 $(VENV)
@@ -116,7 +113,7 @@ test:
 
 test-unit:
 	@echo "Running unit tests..."
-	$(PY) -m pytest tests/unit -v --cov-report=html:htmlcov
+	@scripts/check_collected_floor.sh $(PY) tests/unit -v --cov-report=html:htmlcov
 
 # --no-cov: a tests/integration-only run only exercises a fraction of
 # shared/+services/management/app, so pytest.ini's default --cov addopts
@@ -126,6 +123,10 @@ test-unit:
 test-integration:
 	@echo "Running integration tests..."
 	$(PY) -m pytest tests/integration -v --no-cov
+
+test-valkey:
+	@echo "Running real-Valkey quota tests (REQUIRE_VALKEY_TESTS=1: skip == fail)..."
+	REQUIRE_VALKEY_TESTS=1 $(PY) -m pytest tests/integration/quota -v --no-cov
 
 # tests/e2e/ currently has no pytest tests (only the pre-existing Playwright
 # JS suite + scaffolding; the real pytest suite is on feature/e2e-suite, not
@@ -140,6 +141,24 @@ test-e2e:
 test-functional:
 	@echo "No functional tests defined"
 
+# GPU tier: the `gpu`-marked tests that talk to a REAL Ollama-served model
+# instead of a stub. Deselected from every other target by pytest.ini's marker
+# convention, so they only ever run when asked for explicitly here.
+#
+# Pointed at the MINIMUM supported models on purpose, not the recommended ones
+# -- gemma4:e4b for the routing classifier and shieldgemma:2b for the security
+# auditor. If the floor works, everything above it does; testing only the
+# recommendation would let the floor rot unnoticed.
+#
+# Against a remote box (the daemon there needs OLLAMA_HOST=0.0.0.0:11434 to
+# accept non-local connections):
+#   make test-gpu OLLAMA_HOST=http://gaming-laptop.local:11434
+OLLAMA_HOST ?= http://localhost:11434
+test-gpu: ## Run the real-model (GPU) test tier. Needs Ollama + gemma4:e4b + shieldgemma:2b.
+	@echo "Running GPU-tier tests against $(OLLAMA_HOST)..."
+	@WADDLEAI_GPU_TESTS=1 OLLAMA_HOST=$(OLLAMA_HOST) \
+	  $(PY) -m pytest tests -m gpu -v --no-cov
+
 test-contract:
 	@echo "Running contract snapshot tests..."
 	$(PY) -m pytest tests/contract -v --no-cov
@@ -147,47 +166,12 @@ test-contract:
 test-security: ## Security scans over FIRST-PARTY code. Fails on findings.
 	@echo "=== Security Scans ==="
 	@fail=0; \
-	for t in bandit gitleaks; do \
-	  command -v $$t >/dev/null 2>&1 || { echo "!! MISSING TOOL: $$t -- cannot verify, counting as FAILURE"; fail=1; }; \
-	done; \
+	command -v bandit >/dev/null 2>&1 || { echo "!! MISSING TOOL: bandit -- cannot verify, counting as FAILURE"; fail=1; }; \
 	if command -v bandit >/dev/null 2>&1; then \
 	  echo "-- bandit (first-party, fails on HIGH/MEDIUM) --"; \
 	  bandit -r $(LINT_PATHS) --exclude services/penguincode,tests --severity-level medium --quiet || fail=1; \
 	fi; \
-	if command -v gitleaks >/dev/null 2>&1; then \
-	  echo "-- gitleaks --"; \
-	  gitleaks detect --source . --no-git --redact --config .gitleaks.toml \
-	    --exit-code 1 --log-level error || fail=1; \
-	fi; \
-	echo "-- pip-audit --"; \
-	if [ -x $(VENV)/bin/pip-audit ]; then \
-	  for r in requirements.txt proxy/requirements.txt services/management/requirements.txt; do \
-	    tmp=$$(mktemp); \
-	    counts=$$(awk -v target="en-core-web-lg" -v outfile="$$tmp" '{is_start=(length($$0)>0 && substr($$0,1,1) !~ /[ \t#]/); if (is_start) {name=$$0; sub(/[ \t@=\[].*/,"",name); gsub(/_/,"-",name); name=tolower(name); skip=(name==target); if (skip) excluded++; else count++} if (!skip) print > outfile} END{print count+0, excluded+0}' $$r); \
-	    set -- $$counts; audited=$$1; excluded=$$2; \
-	    echo "pip-audit: $$audited requirements audited, $$excluded excluded ($$r) -- en_core_web_lg is a spaCy model wheel from github.com/explosion release, hash-pinned in $$r, no PyPI entry"; \
-	    if [ "$$audited" -eq 0 ]; then echo "!! pip-audit: 0 requirements audited in $$r -- filter produced an empty file, counting as FAILURE"; fail=1; fi; \
-	    $(VENV)/bin/pip-audit -r $$tmp --strict $(PIP_AUDIT_IGNORES) || fail=1; \
-	    rm -f "$$tmp"; \
-	  done; \
-	else echo "!! pip-audit not in $(VENV) -- run 'make venv'; counting as FAILURE"; fail=1; fi; \
-	if [ -n "$$(find . -name go.mod -not -path './.venv/*' -not -path '*/vendor/*' -not -path './.worktrees/*' -not -path './services/penguincode/*')" ]; then \
-	  for t in gosec govulncheck; do \
-	    command -v $$t >/dev/null 2>&1 || { echo "!! Go present but $$t MISSING -- FAILURE"; fail=1; }; \
-	  done; \
-	  for t in gosec govulncheck; do \
-	    command -v $$t >/dev/null 2>&1 && find . -name go.mod -not -path './.venv/*' -not -path '*/vendor/*' -not -path './.worktrees/*' -not -path './services/penguincode/*' \
-	      | xargs -r -I{} dirname {} | xargs -r -I{} sh -c "cd {} && $$t ./..." || fail=1; \
-	  done; \
-	else echo "-- gosec/govulncheck -- (no go.mod outside vendor; skipped legitimately)"; fi; \
-	echo "-- npm audit --"; \
-	for d in $$(find . -name package.json -maxdepth 3 -not -path './.git/*' -not -path './.venv/*' -not -path './.worktrees/*' -not -path '*/node_modules/*' | xargs -r -n1 dirname); do \
-	  if [ -f "$$d/package-lock.json" ]; then \
-	    (cd $$d && npm audit --audit-level=high) || fail=1; \
-	  else \
-	    echo "!! $$d has package.json but NO package-lock.json -- dependency pinning violation (critical-rules.md); counting as FAILURE"; fail=1; \
-	  fi; \
-	done; \
+	VENV=$(VENV) PIP_AUDIT_IGNORES="$(PIP_AUDIT_IGNORES)" bash scripts/dependency-security-scan.sh || fail=1; \
 	echo "-- pip-licenses (OSI gate) --"; bash scripts/check-licenses.sh || fail=1; \
 	[ $$fail -eq 0 ] || { echo "=== SECURITY SCANS FAILED ==="; exit 1; }; \
 	echo "=== security scans clean ==="
@@ -195,6 +179,9 @@ test-security: ## Security scans over FIRST-PARTY code. Fails on findings.
 smoke-test:
 	@echo "Running smoke tests..."
 	@bash tests/smoke/test_management_build.sh
+	@echo ""
+	@echo "Running telemetry emission + logging conformance smoke gate..."
+	@$(PY) tests/smoke/test_telemetry_emission.py
 
 smoke-test-production: ## Live prod checks (network + real deployment required) -- not part of pre-commit
 	@echo "Running production smoke tests..."

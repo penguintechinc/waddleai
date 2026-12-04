@@ -1,4 +1,4 @@
-FROM python:3.13-slim-bookworm@sha256:01f42367a0a94ad4bc17111776fd66e3500c1d87c15bbd6055b7371d39c124fb
+FROM python:3.13-slim-bookworm@sha256:c45a22ea000adfd9cda29364bbe7edd23001ce5cc2ad15857cfbf7766943b9ca
 
 WORKDIR /app
 
@@ -13,14 +13,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # this must be qualified as proxy/requirements.txt -- an unqualified
 # `COPY requirements.txt .` silently resolves to the ROOT requirements.txt
 # instead (both exist at context root), which is missing hypercorn/quart/
-# redis/celery/grpc (proxy/requirements.in's `-r ../requirements.txt` pulls
-# the root file in as a *subset*, then adds proxy-only deps on top -- the two
-# files are not interchangeable). That mismatch let `pip install` succeed
-# and the image build/push green while the container silently couldn't run:
-# `exec: "hypercorn": executable file not found in $PATH` at container start,
-# caught by integration-test's "Start services" step. Mirrors the explicit
-# full-path COPY services/management/Dockerfile already uses for the same
-# repo-root-context reason.
+# redis/celery/grpc. That mismatch let `pip install` succeed and the image
+# build/push green while the container silently couldn't run.
+#
+# proxy/requirements.txt is a CPU-only lock: it is compiled from the root
+# direct deps with the torch/transformers/sentence-transformers trio removed
+# (proxy/requirements-overrides.txt), so no nvidia-*/cuda-*/triton wheels are
+# pulled. PII redaction needs only Presidio + spaCy en_core_web_lg (CPU).
+# Do NOT re-add `-r ../requirements.txt` to proxy/requirements.in -- that
+# re-pins the root lock and brings the CUDA stack back (~GBs).
 COPY proxy/requirements.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
@@ -45,5 +46,17 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # Set Python path to include /app for shared module imports
 ENV PYTHONPATH=/app
 
-# Run the application with hypercorn
-CMD ["hypercorn", "apps.proxy_server.main:app", "--bind", "0.0.0.0:8080", "--workers", "4"]
+# O9: worker count and graceful-drain window are overridable at runtime via
+# HYPERCORN_WORKERS / HYPERCORN_GRACEFUL_TIMEOUT (see
+# k8s/helm/waddleai/values.yaml proxy.workers / proxy.gracefulTimeoutSeconds)
+# instead of a value baked into the image. Defaults below preserve this
+# image's previous fixed `--workers 4` behavior for anyone running it
+# outside the chart (docker run, local dev) with no env override.
+ENV HYPERCORN_WORKERS=4 \
+    HYPERCORN_GRACEFUL_TIMEOUT=30
+
+# `sh -c 'exec ...'` (not the shell form of CMD) so hypercorn becomes PID 1
+# after exec -- SIGTERM from the kubelet/Docker goes straight to hypercorn
+# for its own graceful shutdown instead of being absorbed by an intermediate
+# shell process. USER waddleai is already set above, so this stays rootless.
+CMD ["sh", "-c", "exec hypercorn apps.proxy_server.main:app --bind 0.0.0.0:8080 --workers ${HYPERCORN_WORKERS} --graceful-timeout ${HYPERCORN_GRACEFUL_TIMEOUT}"]

@@ -325,6 +325,16 @@ spec:
         timeoutSeconds: {{ .Values.ollama.readinessProbe.timeoutSeconds }}
         failureThreshold: {{ .Values.ollama.readinessProbe.failureThreshold }}
       {{- end }}
+      {{- if .Values.ollama.startupProbe.enabled }}
+      startupProbe:
+        httpGet:
+          path: {{ .Values.ollama.startupProbe.httpGet.path }}
+          port: {{ .Values.ollama.startupProbe.httpGet.port }}
+        initialDelaySeconds: {{ .Values.ollama.startupProbe.initialDelaySeconds }}
+        periodSeconds: {{ .Values.ollama.startupProbe.periodSeconds }}
+        timeoutSeconds: {{ .Values.ollama.startupProbe.timeoutSeconds }}
+        failureThreshold: {{ .Values.ollama.startupProbe.failureThreshold }}
+      {{- end }}
       resources:
         {{- if .Values.ollama.gpu.enabled }}
         requests:
@@ -364,6 +374,225 @@ spec:
   nodeSelector:
     {{- toYaml .Values.ollama.nodeSelector | nindent 4 }}
   {{- with .Values.ollama.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+
+{{/*
+Image name for the dedicated ollama-embeddings Deployment.
+*/}}
+{{- define "waddleai.ollamaEmbeddings.image" -}}
+{{- if .Values.ollamaEmbeddings.image.digest -}}
+{{- printf "%s@%s" .Values.ollamaEmbeddings.image.repository .Values.ollamaEmbeddings.image.digest }}
+{{- else -}}
+{{- printf "%s:%s" .Values.ollamaEmbeddings.image.repository .Values.ollamaEmbeddings.image.tag }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Ollama-embedding bulkhead (ops-audit O10/O5, Gemini High) pod template --
+an OPTIONAL, separate Ollama Deployment dedicated to bulk embedding traffic
+(penguincode doc/code indexing, GraphRAG query embedding, mem0 memory
+embedder, and the proxy's semantic-cache embedding), so a document-indexing
+burst can no longer saturate the SAME Ollama instance serving live chat
+completions (templates/ollama-daemonset.yaml / ollama-deployment.yaml).
+Deliberately a near-duplicate of `waddleai.ollama.podTemplate` above
+(parameterized against `.Values.ollamaEmbeddings.*` instead of
+`.Values.ollama.*`) rather than a shared/parameterized helper -- the two
+Ollama workloads are independently gated (`ollamaEmbeddings.enabled`
+defaults FALSE; opt-in only) and independently scheduled (own
+nodeSelector/tolerations, so it can be pinned to its own node pool/GPU),
+and keeping them textually separate means this new, optional workload can
+never change the existing chat-serving Ollama's rendered manifest -- a
+template bug here has zero blast radius on the always-on chat path.
+Always a Deployment (never a DaemonSet/pool-mode split like chat-serving
+Ollama) -- a bulk-embedding bulkhead is sized by request volume, not
+"one per GPU node".
+*/}}
+{{- define "waddleai.ollamaEmbeddings.podTemplate" -}}
+metadata:
+  labels:
+    {{- include "waddleai.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ollama-embeddings
+spec:
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  serviceAccountName: {{ include "waddleai.serviceAccountName" . }}
+  securityContext:
+    fsGroup: 1000
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  {{- if .Values.ollamaEmbeddings.models }}
+  initContainers:
+    - name: serve
+      restartPolicy: Always # native K8s 1.29+ sidecar — stays up for the whole pod lifetime
+      image: {{ include "waddleai.ollamaEmbeddings.image" . }}
+      imagePullPolicy: {{ .Values.ollamaEmbeddings.image.pullPolicy }}
+      args: ["serve"]
+      env:
+        - name: OLLAMA_MODELS
+          value: /models
+        - name: HOME
+          value: /tmp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: RuntimeDefault
+        capabilities:
+          drop:
+            - ALL
+      readinessProbe: # gates the kubelet from starting the pull-* initContainers below until serve is actually accepting connections
+        exec:
+          command: ["/usr/bin/ollama", "list"]
+        initialDelaySeconds: 2
+        periodSeconds: 3
+        timeoutSeconds: 5
+        failureThreshold: 20
+      {{- if .Values.ollamaEmbeddings.gpu.enabled }}
+      resources:
+        limits:
+          {{ .Values.ollamaEmbeddings.gpu.type | default "nvidia" }}.com/gpu: {{ .Values.ollamaEmbeddings.gpu.count | default 1 }}
+      {{- end }}
+      volumeMounts:
+        - name: ollama-embeddings-models
+          mountPath: /models
+        - name: tmp
+          mountPath: /tmp
+    {{- range .Values.ollamaEmbeddings.models }}
+    - name: pull-{{ include "waddleai.ollama.modelSlug" . }}
+      image: {{ include "waddleai.ollamaEmbeddings.image" $ }}
+      imagePullPolicy: {{ $.Values.ollamaEmbeddings.image.pullPolicy }}
+      args: ["pull", {{ . | quote }}]
+      env:
+        - name: OLLAMA_HOST # explicit loopback — targets the "serve" sidecar above, same pod network namespace
+          value: "127.0.0.1:11434"
+        - name: OLLAMA_MODELS
+          value: /models
+        - name: HOME
+          value: /tmp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: RuntimeDefault
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: ollama-embeddings-models
+          mountPath: /models
+        - name: tmp
+          mountPath: /tmp
+    {{- end }}
+  {{- end }}
+  containers:
+    - name: ollama-embeddings
+      image: {{ include "waddleai.ollamaEmbeddings.image" . }}
+      imagePullPolicy: {{ .Values.ollamaEmbeddings.image.pullPolicy }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: RuntimeDefault
+        capabilities:
+          drop:
+            - ALL
+      ports:
+        - name: http
+          containerPort: {{ .Values.ollamaEmbeddings.service.targetPort }}
+          protocol: TCP
+      env:
+        - name: OLLAMA_MODELS
+          value: /models
+        - name: HOME
+          value: /tmp
+        {{- range $key, $value := .Values.ollamaEmbeddings.env }}
+        - name: {{ $key }}
+          value: {{ $value | quote }}
+        {{- end }}
+      {{- if .Values.ollamaEmbeddings.livenessProbe.enabled }}
+      livenessProbe:
+        httpGet:
+          path: {{ .Values.ollamaEmbeddings.livenessProbe.httpGet.path }}
+          port: {{ .Values.ollamaEmbeddings.livenessProbe.httpGet.port }}
+        initialDelaySeconds: {{ .Values.ollamaEmbeddings.livenessProbe.initialDelaySeconds }}
+        periodSeconds: {{ .Values.ollamaEmbeddings.livenessProbe.periodSeconds }}
+        timeoutSeconds: {{ .Values.ollamaEmbeddings.livenessProbe.timeoutSeconds }}
+        failureThreshold: {{ .Values.ollamaEmbeddings.livenessProbe.failureThreshold }}
+      {{- end }}
+      {{- if .Values.ollamaEmbeddings.readinessProbe.enabled }}
+      readinessProbe:
+        httpGet:
+          path: {{ .Values.ollamaEmbeddings.readinessProbe.httpGet.path }}
+          port: {{ .Values.ollamaEmbeddings.readinessProbe.httpGet.port }}
+        initialDelaySeconds: {{ .Values.ollamaEmbeddings.readinessProbe.initialDelaySeconds }}
+        periodSeconds: {{ .Values.ollamaEmbeddings.readinessProbe.periodSeconds }}
+        timeoutSeconds: {{ .Values.ollamaEmbeddings.readinessProbe.timeoutSeconds }}
+        failureThreshold: {{ .Values.ollamaEmbeddings.readinessProbe.failureThreshold }}
+      {{- end }}
+      {{- if .Values.ollamaEmbeddings.startupProbe.enabled }}
+      startupProbe:
+        httpGet:
+          path: {{ .Values.ollamaEmbeddings.startupProbe.httpGet.path }}
+          port: {{ .Values.ollamaEmbeddings.startupProbe.httpGet.port }}
+        initialDelaySeconds: {{ .Values.ollamaEmbeddings.startupProbe.initialDelaySeconds }}
+        periodSeconds: {{ .Values.ollamaEmbeddings.startupProbe.periodSeconds }}
+        timeoutSeconds: {{ .Values.ollamaEmbeddings.startupProbe.timeoutSeconds }}
+        failureThreshold: {{ .Values.ollamaEmbeddings.startupProbe.failureThreshold }}
+      {{- end }}
+      resources:
+        {{- if .Values.ollamaEmbeddings.gpu.enabled }}
+        requests:
+          {{ .Values.ollamaEmbeddings.gpu.type | default "nvidia" }}.com/gpu: {{ .Values.ollamaEmbeddings.gpu.count | default 1 }}
+          {{- with .Values.ollamaEmbeddings.resources.requests }}
+          memory: {{ .memory }}
+          cpu: {{ .cpu }}
+          {{- end }}
+        limits:
+          {{ .Values.ollamaEmbeddings.gpu.type | default "nvidia" }}.com/gpu: {{ .Values.ollamaEmbeddings.gpu.count | default 1 }}
+          {{- with .Values.ollamaEmbeddings.resources.limits }}
+          memory: {{ .memory }}
+          cpu: {{ .cpu }}
+          {{- end }}
+        {{- else }}
+        {{- toYaml .Values.ollamaEmbeddings.resources | nindent 8 }}
+        {{- end }}
+      volumeMounts:
+        - name: ollama-embeddings-models
+          mountPath: /models
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: ollama-embeddings-models
+      {{- if .Values.ollamaEmbeddings.persistence.hostPath }}
+      hostPath:
+        path: {{ .Values.ollamaEmbeddings.persistence.hostPath }}
+        type: DirectoryOrCreate
+      {{- else if .Values.ollamaEmbeddings.persistence.enabled }}
+      persistentVolumeClaim:
+        claimName: {{ include "waddleai.fullname" . }}-ollama-embeddings-models
+      {{- else }}
+      emptyDir: {}
+      {{- end }}
+    - name: tmp
+      emptyDir: {}
+  {{- with .Values.ollamaEmbeddings.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.ollamaEmbeddings.tolerations }}
   tolerations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -496,4 +725,98 @@ pulling in CILIUM_TOPOLOGY would add a second hook-ordering dependency
     secretKeyRef:
       name: waddleai-secrets
       key: database-url
+{{- end }}
+
+{{/*
+wait-for-schema-head initContainer — BLOCKS (never migrates) until the
+Alembic `alembic_version` table equals the script directory's head(s).
+
+Why it exists: the migration Job (migration-job.yaml) is a post-install,
+post-upgrade hook so Postgres (a plain, non-hook resource that must survive
+`helm upgrade` with its data) exists before the Job's wait-for-postgres
+runs. That means the management/proxy Deployments are created BEFORE the
+migration runs. Both services call SQLAlchemy/PyDAL create_all on startup
+(management: app/models_sqlalchemy.py init_schema; proxy:
+shared/database/models.py define_tables), and gh-215's 001_baseline REFUSES
+a database that already holds tables beyond its frozen baseline — so the
+app containers must never start ahead of the migration. This initContainer
+enforces that ordering. It only waits: the single hook Job stays the sole
+migration runner (running `alembic upgrade` per replica would race at 3+
+replicas). It runs from the management image (the only one that ships
+alembic + the versions/ directory), so the proxy pod uses it too.
+
+ROLLBACK SAFETY: `helm rollback` runs only rollback hooks, never the
+post-upgrade migration Job, so the DB stays at the NEWER head. The gate
+therefore starts when the DB is at OR AHEAD of this image's head (a revision
+this image's script directory doesn't know), logging a WARNING; it keeps
+waiting only for an empty DB or a known-but-behind revision. Safe rollback
+requires expand/contract (backward-compatible) migrations. The gate timeout
+is kept below the Deployments' progressDeadlineSeconds (timeout + 300).
+
+CAVEAT: a bare `helm ... --wait` (watcher/legacy) makes Helm wait for
+Deployment readiness BEFORE it runs post-* hooks, which deadlocks against
+this gate on a fresh install or an upgrade carrying a new migration. Helm 4's
+default (no --wait flag = hookOnly) is correct: it still waits for, and
+fails the release on, the migration hook. Use `kubectl rollout status`
+afterwards for readiness.
+*/}}
+{{- define "waddleai.waitForSchemaHead" -}}
+{{- if .Values.migrations.enabled }}
+- name: wait-for-schema-head
+  image: {{ include "waddleai.management.image" . }}
+  imagePullPolicy: {{ .Values.management.image.pullPolicy }}
+  workingDir: /app
+  securityContext:
+    {{- $ctx := mergeOverwrite (deepCopy .Values.securityContext) (dict "readOnlyRootFilesystem" true) (.Values.management.securityContext | default dict) }}
+    {{- toYaml $ctx | nindent 4 }}
+  command:
+    - /opt/venv/bin/python3
+    - -c
+    - |
+      import os, re, sys, time
+      from alembic.config import Config
+      from alembic.script import ScriptDirectory
+      from sqlalchemy import create_engine, text
+      url = os.environ["DATABASE_URL"]
+      if url.startswith("postgres://"):
+          url = url.replace("postgres://", "postgresql://", 1)
+      script = ScriptDirectory.from_config(Config("alembic.ini"))
+      heads = set(script.get_heads())
+      def known(rev):
+          try:
+              return script.get_revision(rev) is not None
+          except Exception:
+              return False
+      def clean(exc):
+          return re.sub(r"(://[^:/@\s]*):[^@\s]*@", r"\1:***@", (str(exc).splitlines() or [""])[0])[:300]
+      deadline = time.time() + {{ int .Values.migrations.waitForHead.timeoutSeconds }}
+      engine = create_engine(url)
+      while True:
+          try:
+              with engine.connect() as conn:
+                  cur = {r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version"))}
+              if cur and cur == heads:
+                  print("schema at alembic head: %s" % sorted(cur), flush=True)
+                  sys.exit(0)
+              unknown = sorted(r for r in cur if not known(r))
+              if unknown:
+                  print("WARNING: database revision(s) %s are NEWER than this image (head %s) -- rollback or older image; proceeding, assuming a backward-compatible (expand/contract) schema" % (unknown, sorted(heads)), flush=True)
+                  sys.exit(0)
+              print("waiting for migration: current=%s head=%s" % (sorted(cur) or "none (empty database)", sorted(heads)), flush=True)
+          except Exception as exc:
+              print("waiting for alembic_version: %s: %s" % (type(exc).__name__, clean(exc)), flush=True)
+          if time.time() > deadline:
+              print("timed out waiting for alembic head", file=sys.stderr, flush=True)
+              sys.exit(1)
+          time.sleep(3)
+  env:
+    {{- include "waddleai.management.databaseUrlEnv" . | nindent 4 }}
+  resources:
+    requests:
+      memory: "64Mi"
+      cpu: "50m"
+    limits:
+      memory: "256Mi"
+      cpu: "250m"
+{{- end }}
 {{- end }}

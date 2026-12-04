@@ -4,12 +4,18 @@ This module provides the flask_app, client, and auth token fixtures used by
 all route-level test modules. Import via conftest.py using pytest_plugins.
 """
 
+# Deferred annotations: `_patch[MagicMock]` below is a valid static type but
+# `unittest.mock._patch` is not subscriptable at runtime, so evaluating the
+# annotation eagerly raises TypeError at import and breaks collection for every
+# route test module that loads this plugin.
+from __future__ import annotations
+
 import os
 import sys
 from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta
 from functools import lru_cache
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, _patch, patch
 
 import jwt as _jwt
 import pytest
@@ -39,7 +45,7 @@ def _make_mock_redis() -> MagicMock:
     return mock_redis
 
 
-def _patch_route_module_db(module_name: str, mock_db: MagicMock) -> patch:
+def _patch_route_module_db(module_name: str, mock_db: MagicMock) -> _patch[MagicMock]:
     """Return a patcher that swaps 'db' in a route module with mock_db."""
     return patch(f"{module_name}.db", mock_db)
 
@@ -136,6 +142,15 @@ def app_mock_db(flask_app) -> MagicMock:
 
 @lru_cache(maxsize=1)
 def _test_oidc_provider():
+    """Build the shared test OIDC provider under a dev-tier FLASK_ENV.
+
+    ``create_oidc_provider()`` refuses a ``MemoryKeyStore`` fallback outside
+    development/testing (see ``shared.auth.penguin_auth
+    .OIDCKeystoreMisconfiguredError``); unit tests never set ``FLASK_ENV`` in
+    the real process environment, so ``setdefault`` here is what keeps this
+    call from being treated as a production boot with no ``SIGNING_KEY_FILE``.
+    """
+    os.environ.setdefault("FLASK_ENV", "testing")
     return create_oidc_provider()
 
 
@@ -171,7 +186,10 @@ def make_token(
         role_enum = Role(role)
     except ValueError:
         role_enum = Role.USER
-    permissions = {p.value for p in ROLE_PERMISSIONS.get(role_enum, set())}
+    # UserContext.permissions wants the Permission enum members themselves;
+    # user_context_to_claims() below stringifies via `.value` when issuing
+    # the token, so this produces the same claim either way.
+    permissions = ROLE_PERMISSIONS.get(role_enum, set())
     user_context = UserContext(
         user_id=user_id,
         username=username,
@@ -302,6 +320,7 @@ def make_mock_key(
     key.expires_at = None
     key.last_used = None
     key.created_at = datetime(2025, 1, 1, 12, 0, 0)
+    key.api_key_id = None  # legacy virtual key: no linked proxy credential to sync
     return key
 
 

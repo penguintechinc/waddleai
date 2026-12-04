@@ -1,6 +1,11 @@
 """RAG (Retrieval-Augmented Generation) Integration for WaddleAI.
 
 Provides knowledge base management with multiple vector store backends.
+
+The chromadb backend was removed: PYSEC-2026-311 is a pre-authentication
+code injection in chromadb's server component with no fixed release in any
+version >=1.0.0. ``create_rag_manager(backend="chromadb")`` now fails
+fast -- see its docstring for the replacement backends.
 """
 
 import asyncio
@@ -10,7 +15,7 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 
 def _sentence_transformer(model_name: str):
@@ -34,6 +39,7 @@ def _sentence_transformer(model_name: str):
 
 # Supabase import (optional)
 try:
+    from postgrest import CountMethod
     from supabase import Client, create_client
 
     HAS_SUPABASE = True
@@ -44,6 +50,7 @@ except ImportError:
 try:
     from qdrant_client import QdrantClient
     from qdrant_client.models import (
+        Condition,
         Distance,
         FieldCondition,
         Filter,
@@ -55,15 +62,6 @@ try:
     HAS_QDRANT = True
 except ImportError:
     HAS_QDRANT = False
-
-# ChromaDB import (optional)
-try:
-    import chromadb
-    from chromadb.config import Settings
-
-    HAS_CHROMADB = True
-except ImportError:
-    HAS_CHROMADB = False
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +167,18 @@ class SupabaseVectorStore(RAGStore):
             logger.error(f"Failed to initialize Supabase: {e}")
             raise
 
+    async def _ensure_client(self) -> Client:
+        """Return the Supabase client, initializing it on first use.
+
+        Centralizes the None-narrowing so callers get a concrete `Client`
+        instead of the `Client | None` attribute type mypy sees on `self.client`.
+        """
+        if self.client is None:
+            await self.initialize()
+        if self.client is None:
+            raise RuntimeError("Supabase client failed to initialize")
+        return self.client
+
     def _generate_embedding(self, text: str) -> list[float] | None:
         """Generate embedding for text."""
         if not self.encoder:
@@ -184,10 +194,9 @@ class SupabaseVectorStore(RAGStore):
     async def add_documents(self, documents: list[Document], collection: str = "default") -> bool:
         """Add documents to Supabase."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            records = []
+            records: list[dict[str, Any]] = []
             for doc in documents:
                 # Generate embedding if not provided
                 if doc.embedding is None:
@@ -209,7 +218,7 @@ class SupabaseVectorStore(RAGStore):
 
             # Insert into Supabase
             if records:
-                self.client.table(self.table_name).insert(records).execute()
+                client.table(self.table_name).insert(records).execute()
                 logger.info(f"Added {len(records)} documents to Supabase collection '{collection}'")
 
             return True
@@ -228,8 +237,7 @@ class SupabaseVectorStore(RAGStore):
     ) -> list[SearchResult]:
         """Search in Supabase using pgvector."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
             # Generate query embedding
             query_embedding = self._generate_embedding(query)
@@ -238,7 +246,7 @@ class SupabaseVectorStore(RAGStore):
 
             # Build RPC call for vector similarity search
             # Note: Requires pgvector extension and similarity function
-            response = self.client.rpc(
+            response = client.rpc(
                 "match_documents",
                 {
                     "query_embedding": query_embedding,
@@ -248,9 +256,22 @@ class SupabaseVectorStore(RAGStore):
                 },
             ).execute()
 
+            # postgrest-py types RPC response.data as the recursive `JSON`
+            # alias (None | bool | str | int | float | Sequence[JSON] |
+            # Mapping[str, JSON]) rather than the concrete "list of row
+            # dicts" shape match_documents actually returns; narrow it
+            # explicitly instead of trusting the stub.
+            raw_rows = response.data
+            if not isinstance(raw_rows, list):
+                logger.warning("Unexpected response shape from match_documents RPC")
+                return []
+
             # Convert to SearchResult objects
             results = []
-            for item in response.data:
+            for raw_row in raw_rows:
+                if not isinstance(raw_row, dict):
+                    continue
+                item = cast(dict[str, Any], raw_row)  # see JSON-alias note above
                 doc = Document(
                     id=item["id"],
                     content=item["content"],
@@ -271,10 +292,9 @@ class SupabaseVectorStore(RAGStore):
     async def delete_document(self, document_id: str, collection: str = "default") -> bool:
         """Delete document from Supabase."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            self.client.table(self.table_name).delete().eq("id", document_id).eq(
+            client.table(self.table_name).delete().eq("id", document_id).eq(
                 "collection", collection
             ).execute()
             return True
@@ -286,10 +306,9 @@ class SupabaseVectorStore(RAGStore):
     async def delete_collection(self, collection: str) -> bool:
         """Delete collection from Supabase."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            self.client.table(self.table_name).delete().eq("collection", collection).execute()
+            client.table(self.table_name).delete().eq("collection", collection).execute()
             return True
 
         except Exception as e:
@@ -299,12 +318,17 @@ class SupabaseVectorStore(RAGStore):
     async def list_collections(self) -> list[str]:
         """List all collections in Supabase."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            response = self.client.table(self.table_name).select("collection").execute()
-            collections = list(set([row["collection"] for row in response.data]))
-            return collections
+            response = client.table(self.table_name).select("collection").execute()
+            raw_rows = response.data
+            collection_names: set[str] = set()
+            for raw_row in raw_rows if isinstance(raw_rows, list) else []:
+                if not isinstance(raw_row, dict):
+                    continue
+                row = cast(dict[str, Any], raw_row)  # see JSON-alias note in search()
+                collection_names.add(row["collection"])
+            return list(collection_names)
 
         except Exception as e:
             logger.error(f"Failed to list collections: {e}")
@@ -313,12 +337,11 @@ class SupabaseVectorStore(RAGStore):
     async def get_collection_stats(self, collection: str) -> dict[str, Any]:
         """Get statistics for a collection."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
             response = (
-                self.client.table(self.table_name)
-                .select("*", count="exact")
+                client.table(self.table_name)
+                .select("*", count=CountMethod.exact)
                 .eq("collection", collection)
                 .execute()
             )
@@ -381,6 +404,19 @@ class QdrantRAGStore(RAGStore):
             logger.error(f"Failed to initialize Qdrant: {e}")
             raise
 
+    async def _ensure_client(self) -> QdrantClient:
+        """Return the Qdrant client, initializing it on first use.
+
+        Centralizes the None-narrowing so callers get a concrete
+        `QdrantClient` instead of the `QdrantClient | None` attribute type
+        mypy sees on `self.client`.
+        """
+        if self.client is None:
+            await self.initialize()
+        if self.client is None:
+            raise RuntimeError("Qdrant client failed to initialize")
+        return self.client
+
     def _generate_embedding(self, text: str) -> list[float] | None:
         """Generate embedding for text."""
         if not self.encoder:
@@ -396,11 +432,12 @@ class QdrantRAGStore(RAGStore):
     async def _ensure_collection_exists(self, collection: str):
         """Ensure collection exists in Qdrant."""
         try:
-            collections = self.client.get_collections().collections
+            client = await self._ensure_client()
+            collections = client.get_collections().collections
             collection_names = [c.name for c in collections]
 
             if collection not in collection_names:
-                self.client.create_collection(
+                client.create_collection(
                     collection_name=collection,
                     vectors_config=VectorParams(size=self.vector_size, distance=Distance.COSINE),
                 )
@@ -413,8 +450,7 @@ class QdrantRAGStore(RAGStore):
     async def add_documents(self, documents: list[Document], collection: str = "default") -> bool:
         """Add documents to Qdrant."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
             await self._ensure_collection_exists(collection)
 
@@ -445,7 +481,7 @@ class QdrantRAGStore(RAGStore):
 
             # Upsert points
             if points:
-                self.client.upsert(collection_name=collection, points=points)
+                client.upsert(collection_name=collection, points=points)
                 logger.info(f"Added {len(points)} documents to Qdrant collection '{collection}'")
 
             return True
@@ -464,8 +500,7 @@ class QdrantRAGStore(RAGStore):
     ) -> list[SearchResult]:
         """Search in Qdrant."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
             # Generate query embedding
             query_embedding = self._generate_embedding(query)
@@ -475,7 +510,7 @@ class QdrantRAGStore(RAGStore):
             # Build filter if provided
             query_filter = None
             if filters:
-                conditions = []
+                conditions: list[Condition] = []
                 for key, value in filters.items():
                     conditions.append(
                         FieldCondition(key=f"metadata.{key}", match=MatchValue(value=value))
@@ -483,10 +518,12 @@ class QdrantRAGStore(RAGStore):
                 if conditions:
                     query_filter = Filter(must=conditions)
 
-            # Search
-            search_results = self.client.search(
+            # qdrant-client 1.19.0 (pinned, requirements.txt) removed
+            # QdrantClient.search() in favor of query_points(); see
+            # shared/vectorstore/qdrant_backend.py for the same migration.
+            response = client.query_points(
                 collection_name=collection,
-                query_vector=query_embedding,
+                query=query_embedding,
                 limit=limit,
                 score_threshold=min_score,
                 query_filter=query_filter,
@@ -494,11 +531,12 @@ class QdrantRAGStore(RAGStore):
 
             # Convert to SearchResult objects
             results = []
-            for hit in search_results:
+            for hit in response.points:
+                payload = hit.payload or {}
                 doc = Document(
-                    id=hit.payload.get("doc_id", ""),
-                    content=hit.payload.get("content", ""),
-                    metadata=hit.payload.get("metadata", {}),
+                    id=payload.get("doc_id", ""),
+                    content=payload.get("content", ""),
+                    metadata=payload.get("metadata", {}),
                     collection=collection,
                 )
 
@@ -515,11 +553,10 @@ class QdrantRAGStore(RAGStore):
     async def delete_document(self, document_id: str, collection: str = "default") -> bool:
         """Delete document from Qdrant."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
             # Delete by payload filter
-            self.client.delete(
+            client.delete(
                 collection_name=collection,
                 points_selector=Filter(
                     must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))]
@@ -534,10 +571,9 @@ class QdrantRAGStore(RAGStore):
     async def delete_collection(self, collection: str) -> bool:
         """Delete collection from Qdrant."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            self.client.delete_collection(collection_name=collection)
+            client.delete_collection(collection_name=collection)
             return True
 
         except Exception as e:
@@ -547,10 +583,9 @@ class QdrantRAGStore(RAGStore):
     async def list_collections(self) -> list[str]:
         """List all collections in Qdrant."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            collections = self.client.get_collections().collections
+            collections = client.get_collections().collections
             return [c.name for c in collections]
 
         except Exception as e:
@@ -560,250 +595,31 @@ class QdrantRAGStore(RAGStore):
     async def get_collection_stats(self, collection: str) -> dict[str, Any]:
         """Get statistics for a collection."""
         try:
-            if not self.client:
-                await self.initialize()
+            client = await self._ensure_client()
 
-            info = self.client.get_collection(collection_name=collection)
+            info = client.get_collection(collection_name=collection)
+
+            # Named-vector collections report a dict of VectorParams per
+            # vector name; this backend only ever creates single, unnamed
+            # vectors (see _ensure_collection_exists), so fall back to the
+            # configured vector_size for any other shape rather than crash.
+            vectors_config = info.config.params.vectors
+            vector_size = (
+                vectors_config.size
+                if isinstance(vectors_config, VectorParams)
+                else self.vector_size
+            )
 
             return {
                 "collection": collection,
                 "document_count": info.points_count,
-                "vector_size": info.config.params.vectors.size,
+                "vector_size": vector_size,
                 "backend": "qdrant",
             }
 
         except Exception as e:
             logger.error(f"Failed to get collection stats: {e}")
             return {"collection": collection, "document_count": 0, "backend": "qdrant"}
-
-
-class ChromaDBRAGStore(RAGStore):
-    """ChromaDB-based RAG storage (separate from conversation memory)."""
-
-    def __init__(
-        self,
-        persist_directory: str = "./chroma_rag_data",
-        host: str | None = None,
-        port: int | None = None,
-    ):
-        """Store ChromaDB connection info and eagerly load the sentence-transformer encoder."""
-        if not HAS_CHROMADB:
-            raise ImportError("chromadb package not installed. Install with: pip install chromadb")
-
-        self.persist_directory = persist_directory
-        self.host = host
-        self.port = port
-        self.client = None
-        self.encoder = None
-
-        # Initialize embedding model
-        self._init_encoder()
-
-    def _init_encoder(self):
-        """Initialize sentence transformer for embeddings."""
-        try:
-            self.encoder = _sentence_transformer("all-MiniLM-L6-v2")
-            logger.info("Initialized SentenceTransformer encoder")
-        except Exception as e:
-            logger.error(f"Failed to initialize encoder: {e}")
-            self.encoder = None
-
-    async def initialize(self):
-        """Initialize ChromaDB client."""
-        try:
-            if self.host and self.port:
-                # HTTP client
-                self.client = chromadb.HttpClient(host=self.host, port=self.port)
-            else:
-                # Persistent client
-                self.client = chromadb.PersistentClient(
-                    path=self.persist_directory,
-                    settings=Settings(anonymized_telemetry=False, allow_reset=True),
-                )
-
-            logger.info("Initialized ChromaDB RAG store")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize ChromaDB: {e}")
-            raise
-
-    def _generate_embedding(self, text: str) -> list[float] | None:
-        """Generate embedding for text."""
-        if not self.encoder:
-            return None
-
-        try:
-            embedding = self.encoder.encode(text, convert_to_tensor=False)
-            return embedding.tolist()
-        except Exception as e:
-            logger.error(f"Failed to generate embedding: {e}")
-            return None
-
-    async def add_documents(self, documents: list[Document], collection: str = "default") -> bool:
-        """Add documents to ChromaDB."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            # Get or create collection
-            try:
-                chroma_collection = self.client.get_collection(name=collection)
-            except Exception:
-                chroma_collection = self.client.create_collection(
-                    name=collection, metadata={"description": "WaddleAI RAG knowledge base"}
-                )
-
-            ids = []
-            contents = []
-            metadatas = []
-            embeddings = []
-
-            for doc in documents:
-                # Generate embedding if not provided
-                if doc.embedding is None:
-                    doc.embedding = self._generate_embedding(doc.content)
-
-                if doc.embedding is None:
-                    logger.warning(f"Skipping document {doc.id} - no embedding")
-                    continue
-
-                ids.append(doc.id)
-                contents.append(doc.content)
-                metadatas.append(doc.metadata)
-                embeddings.append(doc.embedding)
-
-            # Add to collection
-            if ids:
-                chroma_collection.add(
-                    ids=ids, documents=contents, metadatas=metadatas, embeddings=embeddings
-                )
-                logger.info(f"Added {len(ids)} documents to ChromaDB collection '{collection}'")
-
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to add documents to ChromaDB: {e}")
-            return False
-
-    async def search(
-        self,
-        query: str,
-        collection: str = "default",
-        limit: int = 5,
-        min_score: float = 0.7,
-        filters: dict[str, Any] | None = None,
-    ) -> list[SearchResult]:
-        """Search in ChromaDB."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            # Get collection
-            try:
-                chroma_collection = self.client.get_collection(name=collection)
-            except Exception:
-                logger.warning(f"Collection '{collection}' not found")
-                return []
-
-            # Generate query embedding
-            query_embedding = self._generate_embedding(query)
-            if not query_embedding:
-                return []
-
-            # Build where clause from filters
-            where_clause = filters if filters else None
-
-            # Search
-            search_results = chroma_collection.query(
-                query_embeddings=[query_embedding],
-                n_results=limit,
-                where=where_clause,
-                include=["documents", "metadatas", "distances"],
-            )
-
-            # Convert to SearchResult objects
-            results = []
-            if search_results and search_results["documents"]:
-                for i in range(len(search_results["documents"][0])):
-                    distance = (
-                        search_results["distances"][0][i]
-                        if search_results.get("distances")
-                        else 0.0
-                    )
-                    score = 1.0 - distance  # Convert distance to score
-
-                    if score < min_score:
-                        continue
-
-                    doc = Document(
-                        id=search_results["ids"][0][i],
-                        content=search_results["documents"][0][i],
-                        metadata=search_results["metadatas"][0][i],
-                        collection=collection,
-                    )
-
-                    results.append(SearchResult(document=doc, score=score, distance=distance))
-
-            return results
-
-        except Exception as e:
-            logger.error(f"Failed to search in ChromaDB: {e}")
-            return []
-
-    async def delete_document(self, document_id: str, collection: str = "default") -> bool:
-        """Delete document from ChromaDB."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            chroma_collection = self.client.get_collection(name=collection)
-            chroma_collection.delete(ids=[document_id])
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete document: {e}")
-            return False
-
-    async def delete_collection(self, collection: str) -> bool:
-        """Delete collection from ChromaDB."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            self.client.delete_collection(name=collection)
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete collection: {e}")
-            return False
-
-    async def list_collections(self) -> list[str]:
-        """List all collections in ChromaDB."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            collections = self.client.list_collections()
-            return [c.name for c in collections]
-
-        except Exception as e:
-            logger.error(f"Failed to list collections: {e}")
-            return []
-
-    async def get_collection_stats(self, collection: str) -> dict[str, Any]:
-        """Get statistics for a collection."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            chroma_collection = self.client.get_collection(name=collection)
-            count = chroma_collection.count()
-
-            return {"collection": collection, "document_count": count, "backend": "chromadb"}
-
-        except Exception as e:
-            logger.error(f"Failed to get collection stats: {e}")
-            return {"collection": collection, "document_count": 0, "backend": "chromadb"}
 
 
 def chunk_text(text: str, chunk_size: int = 512, chunk_overlap: int = 50) -> list[str]:
@@ -933,7 +749,7 @@ def create_rag_manager(
     """Factory function to create RAG manager.
 
     Args:
-        backend: RAG backend ("pgvector", "supabase", "qdrant", or "chromadb")
+        backend: RAG backend ("pgvector", "supabase", or "qdrant")
         write_db: Primary DAL connection (required for pgvector; also used as
                   the ``db`` arg passed to RAGManager for legacy backends)
         replica_pool: ReadReplicaPool for pgvector read scaling (optional)
@@ -941,12 +757,21 @@ def create_rag_manager(
                            instance is created automatically if not provided
         **kwargs: Backend-specific configuration
 
+    Raises:
+        ValueError: For an unrecognized backend, including "chromadb" -- that
+            backend was removed (PYSEC-2026-311, pre-auth code injection in
+            chromadb's server component with no fixed release); use
+            "pgvector" (default) or "qdrant" instead. A config value that
+            still says "chromadb" must fail loudly here rather than silently
+            resolving to a different backend and moving someone's data store.
+
     Returns:
         RAGManager instance
 
     """
     # Legacy callers may pass db as the first positional arg via write_db
     db = write_db
+    rag_store: RAGStore
 
     if backend == "pgvector":
         # Lazy import to avoid circular imports
@@ -979,17 +804,13 @@ def create_rag_manager(
             prefer_grpc=kwargs.get("prefer_grpc", False),
         )
     elif backend == "chromadb":
-        if not HAS_CHROMADB:
-            raise ImportError("chromadb package not installed. Install with: pip install chromadb")
-        rag_store = ChromaDBRAGStore(
-            persist_directory=kwargs.get("persist_directory", "./chroma_rag_data"),
-            host=kwargs.get("host"),
-            port=kwargs.get("port"),
+        raise ValueError(
+            "The chromadb RAG backend was removed (PYSEC-2026-311, "
+            "pre-authentication code injection in chromadb's server component, "
+            "no fixed release available). Use 'pgvector' (default) or 'qdrant' instead."
         )
     else:
-        raise ValueError(
-            f"Unknown RAG backend: {backend}. Use 'pgvector', 'supabase', 'qdrant', or 'chromadb'"
-        )
+        raise ValueError(f"Unknown RAG backend: {backend}. Use 'pgvector', 'supabase', or 'qdrant'")
 
     return RAGManager(db, rag_store)
 
@@ -1081,12 +902,19 @@ class PgvectorRAGStore(RAGStore):
         self,
         query: str,
         collection: str = "default",
-        organization_id: int = 0,
         limit: int = 5,
         min_score: float = 0.7,
         filters: dict[str, Any] | None = None,
+        organization_id: int = 0,
     ) -> list[SearchResult]:
-        """Vector similarity search routed to a read replica for scalability."""
+        """Vector similarity search routed to a read replica for scalability.
+
+        `organization_id` is appended after the abstract `RAGStore.search`
+        parameters (rather than inserted before `limit`, its previous
+        position) so this override keeps the same positional signature as
+        the base class -- see mypy [override]. All current call sites pass
+        it by keyword, so this is not a behavior change.
+        """
         try:
             loop = asyncio.get_event_loop()
             embedding = await loop.run_in_executor(None, self.embedding_manager.embed, query)

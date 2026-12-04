@@ -32,13 +32,31 @@ management:
     port: 8001
     targetPort: 8001
 
+  # Presidio loads spaCy en_core_web_lg (NER_SPACY_MODEL, a deliberate
+  # project choice) in EACH hypercorn worker (workers: 2 below) -- observed
+  # OOMKilled at 256Mi and 1Gi, Ready only at 3Gi.
   resources:
     requests:
-      memory: "256Mi"
+      memory: "2Gi"
       cpu: "250m"
     limits:
-      memory: "512Mi"
+      memory: "4Gi"
       cpu: "500m"
+
+  # HorizontalPodAutoscaler (O4: "No HPA anywhere"). Stateless behind
+  # management-service.yaml's ClusterIP -- safe to scale horizontally.
+  # Disable per-environment (e.g. a cluster with no metrics-server) via
+  # management.autoscaling.enabled: false; the Deployment's own
+  # replicaCount is used as a fixed count whenever this is off (see
+  # management-deployment.yaml, which omits `replicas:` entirely when
+  # autoscaling is enabled so Helm never fights the HPA over pod count).
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 4
+    # CPU only: spaCy en_core_web_lg is a high FIXED memory baseline, so a
+    # memory-% target would peg the HPA at max replicas permanently.
+    targetCPUUtilizationPercentage: 75
 
   livenessProbe:
     enabled: true
@@ -51,14 +69,49 @@ management:
     failureThreshold: 3
 
   readinessProbe:
+    # O4: readiness must NOT mirror liveness -- /healthz above is
+    # deliberately tolerant of a down DB during startup (see
+    # services/management/app/__init__.py). /readyz gates on real
+    # dependencies (DB + Redis via SQLAlchemy/redis-py checks) and returns
+    # 503 until they're up, so the Service only routes traffic to pods that
+    # can actually serve requests.
     enabled: true
     httpGet:
-      path: /healthz
+      path: /readyz
       port: 8001
     initialDelaySeconds: 10
     periodSeconds: 10
     timeoutSeconds: 5
     failureThreshold: 3
+
+  # O4-b: covers first-start slow paths (SQLAlchemy/PyDAL bootstrap, spaCy
+  # NER_SPACY_MODEL load in some deployments) so livenessProbe's own
+  # initialDelaySeconds never races a cold start. The kubelet does not begin
+  # the liveness/readiness probes at all until this one succeeds once --
+  # 5s + 24*5s = ~125s of grace before a slow-starting pod is killed.
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /healthz
+      port: 8001
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 24
+
+  # O5-a: pod-level drain window. Must be >= preStopSleepSeconds + the app's
+  # own shutdown work (hypercorn's graceful-timeout default of 3s, SQLAlchemy
+  # pool teardown) with headroom for an in-flight admin request.
+  terminationGracePeriodSeconds: 60
+  # O5-a: preStop sleep so the endpoint has time to deregister (Service/
+  # EndpointSlice removal + any in-flight kube-proxy/Cilium update) before
+  # the app receives SIGTERM -- prevents a dropped request from a client that
+  # already resolved the (now-terminating) pod's IP.
+  preStopSleepSeconds: 5
+  # O9: Hypercorn worker count, overridable per environment -- previously a
+  # hardcoded `--workers 2` baked into services/management/Dockerfile's CMD.
+  # Wired to the HYPERCORN_WORKERS env var the image now reads at startup.
+  workers: 2
 
   env:
     DB_TYPE: postgres
@@ -134,13 +187,28 @@ proxy:
     grpcPort: 50051
     grpcTargetPort: 50051
 
+  # en_core_web_lg (NER_SPACY_MODEL) loads in EACH hypercorn worker at ~1.3-1.5Gi
+  # apiece (proxy OOMKilled at 256Mi x4 workers). Keep limit >= workers x ~1.5Gi;
+  # scale throughput with replicas/HPA, not workers.
   resources:
     requests:
-      memory: "128Mi"
+      memory: "2Gi"
       cpu: "100m"
     limits:
-      memory: "256Mi"
+      memory: "4Gi"
       cpu: "250m"
+
+  # HorizontalPodAutoscaler (O4: "No HPA anywhere"). Proxy is the data-plane
+  # workload (/v1/chat/completions, /mem0/*) -- the most request-volume-
+  # sensitive of the three, so it gets the widest max. Disable per-
+  # environment via proxy.autoscaling.enabled: false; see the management
+  # block above for the replicas/HPA interaction note.
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 6
+    # CPU only (fixed spaCy-lg memory baseline; see management.autoscaling).
+    targetCPUUtilizationPercentage: 70
 
   livenessProbe:
     enabled: true
@@ -162,9 +230,52 @@ proxy:
     timeoutSeconds: 3
     failureThreshold: 3
 
+  # O4-b: proxy loads shared/security/ner_filter.py's en_core_web_lg spaCy
+  # model on first start, observed 60-120s on a cold pod -- the old
+  # livenessProbe.initialDelaySeconds of 10 could kill a pod mid-load before
+  # the NER filter ever finished initializing. failureThreshold*periodSeconds
+  # (30*5=150s) covers the full 60-120s window with headroom; livenessProbe
+  # above is left as-is since the kubelet never runs it until this succeeds.
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /healthz
+      port: 8080
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 30
+
+  # O5-a: proxy streams LLM completions that can run well past 30s -- the
+  # pod-level grace period must comfortably outlast the longest in-flight
+  # stream plus preStopSleepSeconds plus the app's own drain
+  # (gracefulTimeoutSeconds + grpcShutdownGraceSeconds below).
+  terminationGracePeriodSeconds: 300
+  # O5-a: preStop sleep before SIGTERM, so the proxy's Service/EndpointSlice
+  # entry has time to propagate removal and in-flight requests already
+  # routed here aren't dropped by a client racing endpoint deregistration.
+  preStopSleepSeconds: 10
+  # O9: Hypercorn worker count -- previously hardcoded `--workers 4` in
+  # proxy/Dockerfile's CMD. Wired to HYPERCORN_WORKERS, read at container
+  # start.
+  workers: 2
+  # O5-a: Hypercorn's own in-process graceful drain window (stops accepting
+  # new connections, waits up to this long for in-flight requests/streams to
+  # finish before closing). Wired to HYPERCORN_GRACEFUL_TIMEOUT. Keep
+  # strictly less than terminationGracePeriodSeconds - preStopSleepSeconds so
+  # the pod is never SIGKILLed mid-drain.
+  gracefulTimeoutSeconds: 30
+  # O5-a: grace period (seconds) passed to the internal gRPC server's own
+  # stop() in proxy/apps/proxy_server/main.py's ProxyServer.shutdown() --
+  # was hardcoded `grace=5`; now read from PROXY_GRPC_SHUTDOWN_GRACE_SECONDS.
+  grpcShutdownGraceSeconds: 5
+
   env:
     LOG_LEVEL: INFO
     HTTP_PORT: "8080"
+    # mem0 creates its cache dir at import time. The proxy runs with
+    # readOnlyRootFilesystem: true, so point it at the writable /tmp emptyDir.
+    MEM0_DIR: "/tmp/.mem0"
     GRPC_PORT: "50051"
     # See management.env above for the same three keys — proxy reads them
     # too (proxy/apps/proxy_server/main.py, shared/security/ner_filter.py).
@@ -221,10 +332,27 @@ webui:
       memory: "128Mi"
       cpu: "200m"
 
+  # HorizontalPodAutoscaler (O4: "No HPA anywhere"). Static nginx content --
+  # CPU is the only meaningful scaling signal (no memory target; a static
+  # file server's memory footprint doesn't move with request volume).
+  # Disable per-environment via webui.autoscaling.enabled: false.
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 75
+
+  # O4-c: liveness and readiness were previously byte-for-byte identical
+  # (templates/webui-deployment.yaml hardcoded both to the same httpGet
+  # check, ignoring these values entirely). nginx ships no app-specific
+  # health endpoint distinct from "/" without an image change (out of
+  # scope here -- see PR notes), so the two are split by MECHANISM instead:
+  # liveness is a cheap TCP accept-only check (process alive, nginx
+  # listening) and readiness is the full HTTP GET that proves nginx is
+  # actually serving the index.
   livenessProbe:
     enabled: true
-    httpGet:
-      path: /
+    tcpSocket:
       port: 8080
     initialDelaySeconds: 10
     periodSeconds: 30
@@ -241,14 +369,37 @@ webui:
     timeoutSeconds: 3
     failureThreshold: 3
 
+  # O4-b: static nginx content starts fast, but still gets a (modest)
+  # startupProbe for consistency with every other Deployment in this chart
+  # and so a slow image pull / cold node never races livenessProbe.
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 8080
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 6
+
+  # O5-a: nginx itself drains near-instantly; this is mostly about giving
+  # the Service/EndpointSlice time to propagate removal before SIGTERM.
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+
 # PostgreSQL Database
 postgres:
   enabled: true
   replicaCount: 1
   image:
-    repository: postgres
-    tag: "17-bookworm"
-    digest: "sha256:5530681ea5d3e2ed4ce396f9b5cb443efbac6baf2a8a19c0c0635e40ae7eadce"
+    # pgvector/pgvector = stock postgres + the `vector` extension the Alembic
+    # chain's DDL requires (stock postgres fails: extension "vector" is not
+    # available). pg17 keeps the PG17 major of the previous postgres:17-bookworm
+    # pin, so existing PGDATA volumes stay compatible. Digest is the multi-arch
+    # (amd64+arm64) index digest of pgvector/pgvector:pg17.
+    repository: pgvector/pgvector
+    tag: "pg17"
+    digest: "sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d"
     pullPolicy: IfNotPresent
 
   service:
@@ -477,6 +628,31 @@ cilium:
       management: { "app.kubernetes.io/name": waddleai, "app.kubernetes.io/component": management }
       postgres: { "app.kubernetes.io/name": waddleai, "app.kubernetes.io/component": postgres }
       valkey: { "app.kubernetes.io/name": waddleai, "app.kubernetes.io/component": valkey }
+    # Cross-chart Ollama ingress for penguincode's server workload (blocker-2,
+    # kp-b2). penguincode's own chart already carries the matching egress rule
+    # (services/penguincode/k8s/helm/penguincode/values.yaml cilium.egress.ollama)
+    # -- this is the WaddleAI-side admit for that same flow, added as a second
+    # `ingress[]` entry on waddleai-allow-fleet-ingress alongside (never instead
+    # of) the existing AIProxy allow. Least privilege: scoped to the Ollama
+    # serving port only (never llamacpp) and to penguincode's `server` pods by
+    # namespace + label, never a namespace-wide allow. Default true -- the
+    # penguincode integration needs this the moment penguincode is deployed;
+    # set false to fall back to AIProxy-only Ollama ingress. `namespace` here
+    # must track penguincode's `global.namespace` for the target environment
+    # (values.yaml default here mirrors penguincode's own prod default) --
+    # override per env below (values-alpha.yaml/values-beta.yaml).
+    # NOTE: this only covers the bootstrap CiliumNetworkPolicy rendered by this
+    # chart. The runtime reconciler (services/management/app/services/
+    # cilium_policy.py) re-applies its own topology-derived policy set on every
+    # reconcile and does not yet model penguincode as a topology component --
+    # tracked separately, not covered by this change.
+    penguincodeIngress:
+      enabled: true
+      namespace: penguincode-prod
+      selector:
+        app.kubernetes.io/name: penguincode
+        app.kubernetes.io/component: server
+      ollamaPort: 11434
 
 # External / bare-metal fleet node access control (spec §10.3, Task 15).
 # Ollama/llama.cpp have no native auth, and CiliumNetworkPolicy only governs
@@ -567,18 +743,25 @@ secrets:
   credentialEncryptionKey: ""
 
 # Alembic database migration Job (templates/migration-job.yaml) — runs
-# `alembic upgrade head` from the management image as a pre-install,
-# pre-upgrade Helm hook, ahead of the management Deployment's own rollout.
-# See services/management/app/extensions.py for why this is still needed
-# even with migrations.enabled: init_extensions() only creates the legacy
-# PyDAL bootstrap schema + default data (idempotent, safe on every pod
-# start); the newer SQLAlchemy-model tables (content filter, memory scope,
-# fleet, integrations, security v2 — services/management/alembic/versions/)
-# are Alembic-only and are never created by application startup code.
+# `alembic upgrade head` from the management image as a post-install,
+# post-upgrade Helm hook (Postgres, a plain resource, must exist first); the
+# management/proxy pods gate on it via a wait-for-schema-head initContainer.
+# On a fresh, EMPTY database the Job builds the full head schema itself
+# (services/management/alembic/versions/001_baseline.py creates the frozen
+# baseline, then the real 002..head chain applies migration DDL + seed rows,
+# all in one transaction, gh-215); on an already-populated database it runs
+# the normal versioned upgrade. The Job is therefore the single schema authority —
+# application startup code must not be relied on to create tables.
 migrations:
   enabled: true
   activeDeadlineSeconds: 300
   backoffLimit: 3
+  # wait-for-schema-head initContainer on management + proxy (see
+  # _helpers.tpl "waddleai.waitForSchemaHead"): max seconds to block for the
+  # post-install/post-upgrade migration hook before the init container fails
+  # (and kubelet restarts it).
+  waitForHead:
+    timeoutSeconds: 900
   resources:
     requests:
       memory: "256Mi"
@@ -681,6 +864,135 @@ ollama:
     periodSeconds: 10
     timeoutSeconds: 5
     failureThreshold: 3
+
+  # O4-b: Ollama's own livenessProbe above already carries a generous
+  # initialDelaySeconds (60s) for GPU/model-load startup; this adds a
+  # dedicated startupProbe on top so a slow driver/model load never
+  # competes with the (intentionally tighter) steady-state liveness check
+  # once the pod is actually up. Covers up to ~10 minutes
+  # (10s + 60*10s) for a cold GPU node pulling a large model.
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 11434
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 60
+
+# Ollama-embedding bulkhead (ops-audit O10/O5, Gemini High) -- an OPTIONAL,
+# dedicated Ollama Deployment serving ONLY embedding traffic (penguincode
+# doc/code indexing, GraphRAG query embedding, mem0 memory embedder, and the
+# proxy's semantic-cache embedding), so a bulk document-indexing burst can
+# no longer saturate the SAME Ollama instance serving live chat completions
+# above. Disabled by default: `enabled: false` means every embedding-call
+# site falls back to the single `ollama` block above, i.e. current behavior
+# is completely unchanged until an operator opts in. The proxy chart wires
+# `WADDLEAI_OLLAMA_EMBEDDING_URL` (canonical; see
+# docs/deployment/CONFIGURATION.md "Ollama endpoints") automatically once
+# `enabled: true` here -- for penguincode (deployed separately, its own
+# chart), also set `WADDLEAI_OLLAMA_EMBEDDING_URL` (or legacy
+# `OLLAMA_EMBEDDING_URL`/`PENGUINCODE_EMBEDDING_OLLAMA_URL`) so its embedding
+# calls actually route here -- see docs/penguincode/ARCHITECTURE.md and
+# docs/ARCHITECTURE.md for the full wiring and when to enable this.
+ollamaEmbeddings:
+  enabled: false
+
+  # Always a Deployment (never daemonset/pool-mode like the chat-serving
+  # ollama block) -- sized by embedding request volume, not "one per GPU node".
+  replicaCount: 1
+  strategy: RollingUpdate
+
+  # Reuses the same hardened image as the chat-serving ollama block by
+  # default (digest: "" required in prod per house SHA256-pinning rule; tag
+  # OK alpha/beta, PenguinTech-owned image).
+  image:
+    repository: ghcr.io/penguintechinc/waddleai/ollama
+    tag: "hardened"
+    pullPolicy: IfNotPresent
+
+  # NOT configurable at runtime -- see templates/ollama-embeddings-service.yaml,
+  # which hardcodes ClusterIP (spec §10.3). Field kept for visibility only.
+  service:
+    port: 11434
+    targetPort: 11434
+
+  # Unset (no GPU pinning, no node pool) by default -- override to pin this
+  # workload to its own node pool/GPU, independent of the chat-serving
+  # ollama block's nodeSelector/tolerations above.
+  nodeSelector: {}
+  tolerations: []
+
+  gpu:
+    enabled: false
+    type: nvidia
+    count: 1
+
+  resources:
+    requests:
+      memory: "4Gi"
+      cpu: "1000m"
+    limits:
+      memory: "8Gi"
+      cpu: "2000m"
+
+  persistence:
+    enabled: false
+    size: 20Gi
+    storageClass: ""
+    accessMode: ReadWriteMany
+
+  # Typically just the embedding model(s), e.g. ["nomic-embed-text"] -- this
+  # deployment has no chat-completion use, so it never needs a chat/LLM model.
+  models: []
+
+  env:
+    OLLAMA_HOST: "0.0.0.0"
+    OLLAMA_KEEP_ALIVE: "24h"
+    OLLAMA_MAX_LOADED_MODELS: "1"
+    OLLAMA_NUM_PARALLEL: "4"
+
+  livenessProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 11434
+    initialDelaySeconds: 60
+    periodSeconds: 30
+    timeoutSeconds: 15
+    failureThreshold: 5
+
+  readinessProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 11434
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 11434
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 60
+
+  # See templates/monitoring/servicemonitor-ollama-embeddings.yaml's module
+  # comment for why this is its OWN flag, independent of the global
+  # monitoring.serviceMonitor.enabled switch: upstream Ollama exposes no
+  # Prometheus /metrics endpoint today, so this stays FALSE until one
+  # actually exists (sidecar exporter or an upstream feature) -- flipping
+  # the global switch on (as beta already does) must never make this
+  # Service start getting scraped at a path that 404s every interval.
+  serviceMonitor:
+    enabled: false
+    path: /metrics
 
 # llama.cpp Inference Engine (self-managed alternative to Ollama)
 # llama-server serves exactly ONE model per process (unlike `ollama serve`, which
@@ -858,6 +1170,8 @@ tetragon:
         allowedExecs:
           - /usr/local/bin/python3
           - /usr/local/bin/hypercorn
+          # wait-for-schema-head initContainer runs from the management image (venv)
+          - /opt/venv/bin/python3
       # Management — this repo's own image (services/management/Dockerfile),
       # installed into a venv at /opt/venv.
       management:
@@ -940,3 +1254,109 @@ podSecurityAdmission:
   enforce: baseline
   audit: restricted
   warn: restricted
+
+# Observability baseline (O2 fix): Prometheus Operator ServiceMonitor +
+# PrometheusRule + Grafana sidecar-discovered dashboards for management and
+# proxy. Default OFF cluster-wide -- `helm template`/`helm install` must
+# render cleanly on a cluster that never installed the Prometheus Operator
+# CRDs (alpha/local). Flip monitoring.enabled=true once the operator is
+# present (see values-beta.yaml for dal2-beta's kube-prometheus-stack).
+# Individually-togglable sub-flags let an operator keep e.g. dashboards but
+# skip PrometheusRule (or vice versa) without an all-or-nothing switch.
+# SLO targets and thresholds are intentionally plain values (not computed
+# from a formula in-template -- Helm/Sprig has no fractional arithmetic) so
+# they match docs/operations/SLOS.md exactly; see that doc for how each
+# default was derived from the Google SRE multi-window multi-burn-rate
+# method.
+monitoring:
+  enabled: false
+  # Namespace the Prometheus Operator's Prometheus CR watches for
+  # ServiceMonitor/PrometheusRule objects (its
+  # serviceMonitorNamespaceSelector/ruleNamespaceSelector). Empty = same
+  # namespace as this release (.Values.namespace) -- the common case when
+  # the operator watches all namespaces or this one explicitly.
+  namespace: ""
+  # Extra labels merged onto every ServiceMonitor/PrometheusRule object --
+  # most kube-prometheus-stack installs scope their Prometheus CR's
+  # serviceMonitorSelector/ruleSelector to a release label (e.g.
+  # `release: kube-prometheus-stack`), otherwise the operator ignores
+  # objects that don't carry it.
+  extraLabels: {}
+  # Namespace running the cluster's Prometheus Operator/Prometheus pods --
+  # used ONLY to scope the Cilium ingress-allow for the scrape itself
+  # (templates/monitoring/cilium-allow-scrape.yaml), independent of the
+  # `namespace` key above (CRD discovery vs. actual scrape traffic can be
+  # different namespaces in some installs).
+  scrapeSourceNamespaceLabels:
+    kubernetes.io/metadata.name: monitoring
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /metrics
+  prometheusRule:
+    enabled: true
+    management:
+      slo:
+        availabilityTargetPercent: "99.9"
+        latencyP95Seconds: "2"
+        latencyP99Seconds: "5"
+        errorBudgetWindow: 30d
+        # Multi-window multi-burn-rate thresholds (error ratio, 0-1) --
+        # see docs/operations/SLOS.md "Error-budget burn derivation" for the
+        # Google SRE workbook formula each was computed from, target=99.9%.
+        burnRateFast:
+          longWindow: 2h
+          shortWindow: 10m
+          threshold: "0.0072"
+        burnRateMid:
+          longWindow: 6h
+          shortWindow: 30m
+          threshold: "0.006"
+        burnRateSlow:
+          longWindow: 1d
+          shortWindow: 2h
+          threshold: "0.003"
+        burnRateSlowest:
+          longWindow: 3d
+          shortWindow: 6h
+          threshold: "0.001"
+    proxy:
+      slo:
+        # Proxy's non-LLM-path availability target; LLM paths (chat
+        # completions/messages) are excluded from the latency SLO below
+        # (upstream provider latency dominates and is outside this
+        # service's control) and get their own, looser budget.
+        availabilityTargetPercent: "99.9"
+        latencyP95Seconds: "2"
+        latencyP99Seconds: "5"
+        llmLatencyP95Seconds: "30"
+        llmLatencyP99Seconds: "60"
+        errorBudgetWindow: 30d
+        burnRateFast:
+          longWindow: 2h
+          shortWindow: 10m
+          threshold: "0.0072"
+        burnRateMid:
+          longWindow: 6h
+          shortWindow: 30m
+          threshold: "0.006"
+        burnRateSlow:
+          longWindow: 1d
+          shortWindow: 2h
+          threshold: "0.003"
+        burnRateSlowest:
+          longWindow: 3d
+          shortWindow: 6h
+          threshold: "0.001"
+        # Saturation: in-flight requests (waddleai_proxy_inflight_requests,
+        # shared/utils/metrics.py -- exists) vs. the proxy's own concurrency
+        # cap (PROXY_MAX_CONCURRENT_PER_WORKER). No gauge publishes the
+        # configured cap itself yet (proxy_concurrency_limit is a known
+        # dangling reference -- see prometheusrule-proxy.yaml), so this
+        # threshold is currently unused by a firing alert.
+        inflightSaturationPercent: "90"
+  dashboards:
+    enabled: true
+    sidecarLabelKey: grafana_dashboard
+    sidecarLabelValue: "1"

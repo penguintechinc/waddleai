@@ -20,6 +20,7 @@ from proxy.apps.proxy_server.pipeline.stages import (
     SecurityOutStage,
 )
 from shared.security.bypass import BYPASS_SCOPE, BypassGrant, BypassResolver, BypassStore
+from shared.security.content_filter import AuditorResult
 from shared.security.intent_classifier import IntentResult
 from shared.security.output_guardrails import OutputGuardrails
 from shared.security.policy_engine import SecurityPolicyEngine, SecurityVerdict
@@ -55,16 +56,17 @@ class _StubCF:
         self.calls.append("tier3")
         return []
 
-    async def _invoke_llm_auditor(self, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+    async def _invoke_llm_auditor(self, *args: Any, **kwargs: Any) -> AuditorResult:
         self.calls.append("tier4")
-        return False, "allow"
+        return AuditorResult(should_block=False, reason="allow")
 
     def _determine_action(self, text: str, violations: list[Any]) -> tuple[str, str]:
         if not violations:
             return "allow", text
         redacted = text
         for v in violations:
-            redacted = redacted.replace(v.full_matched_text, "[REDACTED]")
+            # Mirror production: real redaction names the PII type.
+            redacted = redacted.replace(v.full_matched_text, f"[REDACTED:{v.rule_name.upper()}]")
         return "redact", redacted
 
 
@@ -99,7 +101,9 @@ class _AlwaysFeaturesOff:
 
 def _ctx(**overrides: Any) -> PipelineContext:
     user = Mock(id=1, tenant_id="org1", user_id=1, organization_id="org1")
-    base = dict(user=user, body={}, model="gpt-4", messages=[{"role": "user", "content": "hi"}])
+    base: dict[str, Any] = dict(
+        user=user, body={}, model="gpt-4", messages=[{"role": "user", "content": "hi"}]
+    )
     base.update(overrides)
     return PipelineContext(**base)
 
@@ -165,7 +169,7 @@ class TestSecurityInStageV2Wiring:
 
         assert "tier1" in cf.calls
         real_content_filter.filter_input.assert_not_awaited()  # v1 path never ran
-        assert "[REDACTED]" in result.messages[0]["content"]
+        assert "[REDACTED:" in result.messages[0]["content"]
 
 
 class TestSecurityInStageBypass:
@@ -330,7 +334,7 @@ class TestSecurityOutStageV2Wiring:
         result = await stage(ctx)
 
         real_content_filter.filter_output.assert_not_awaited()
-        assert "[REDACTED]" in result.response_text
+        assert "[REDACTED:" in result.response_text
 
     @pytest.mark.asyncio
     async def test_flag_off_uses_v1_path_even_with_guardrails_wired(self) -> None:
@@ -440,7 +444,7 @@ class TestDispatchStageUpstreamFilter:
         class _StubUpstreamFilter:
             async def apply(self, text, resolved, destination_kind, ctx=None):
                 calls.append(destination_kind)
-                redacted = text.replace("123-45-6789", "[REDACTED]")
+                redacted = text.replace("123-45-6789", "[REDACTED:SSN]")
                 return SimpleNamespace(text=redacted, mapping_id=None, counts={})
 
             async def depseudonymize(self, text, mapping_id):
@@ -469,7 +473,7 @@ class TestDispatchStageUpstreamFilter:
         result = await stage(ctx)
 
         assert calls == ["commercial"]
-        assert "[REDACTED]" in result.messages[0]["content"]
+        assert "[REDACTED:" in result.messages[0]["content"]
 
     @pytest.mark.asyncio
     async def test_upstream_filter_skipped_when_flag_off(self) -> None:
