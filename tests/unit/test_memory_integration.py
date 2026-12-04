@@ -681,12 +681,12 @@ class TestPgvectorMemoryStoreInitialize:
 class TestPgvectorMemoryStoreStoreMemory:
     """store_memory write-path error handling."""
 
-    async def test_exception_returns_false(self):
-        """A write failure is caught and returns False rather than raising."""
+    async def test_exception_raises(self):
+        """A write failure raises loudly rather than returning False (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        ok = await store.store_memory(_memory_entry())
-        assert ok is False
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.store_memory(_memory_entry())
 
 
 class TestPgvectorMemoryStoreSearchMemoriesExtra:
@@ -729,12 +729,12 @@ class TestPgvectorMemoryStoreSearchMemoriesExtra:
         entries = await store.search_memories("q", user_id=5, organization_id=3)
         assert entries[0].metadata["role"] == "user"
 
-    async def test_exception_returns_empty_list(self):
-        """An embed/query failure is caught and returns [] rather than raising."""
+    async def test_exception_raises(self):
+        """An embed/query failure raises loudly rather than returning [] (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        entries = await store.search_memories("q", user_id=5, organization_id=3)
-        assert entries == []
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.search_memories("q", user_id=5, organization_id=3)
 
 
 class TestPgvectorMemoryStoreConversationHistory:
@@ -777,14 +777,12 @@ class TestPgvectorMemoryStoreConversationHistory:
         )
         assert entries[0].metadata["role"] == "user"
 
-    async def test_exception_returns_empty_list(self):
-        """A query failure is caught and returns [] rather than raising."""
+    async def test_exception_raises(self):
+        """A query failure raises loudly rather than returning [] (gh-334)."""
         store, _ = _pgvector_store()
         store.write_db.raises = RuntimeError("boom")
-        entries = await store.get_conversation_history(
-            user_id=5, organization_id=3, session_id="s1"
-        )
-        assert entries == []
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.get_conversation_history(user_id=5, organization_id=3, session_id="s1")
 
 
 class TestPgvectorMemoryStoreClearMemories:
@@ -798,12 +796,12 @@ class TestPgvectorMemoryStoreClearMemories:
         assert "session_id = %s" in sql
         assert "s9" in params
 
-    async def test_exception_returns_false(self):
-        """A delete failure is caught and returns False rather than raising."""
+    async def test_exception_raises(self):
+        """A delete failure raises loudly rather than returning False (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        ok = await store.clear_memories(user_id=5, organization_id=3)
-        assert ok is False
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.clear_memories(user_id=5, organization_id=3)
 
 
 class TestPgvectorMemoryStoreStats:
@@ -863,12 +861,12 @@ class TestPgvectorMemoryStoreGetRecentMemories:
         entries = await store.get_recent_memories(user_id=5, organization_id=3)
         assert entries[0].metadata["role"] == "user"
 
-    async def test_exception_returns_empty_list(self):
-        """A query failure is caught and returns [] rather than raising."""
+    async def test_exception_raises(self):
+        """A query failure raises loudly rather than returning [] (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        entries = await store.get_recent_memories(user_id=5, organization_id=3)
-        assert entries == []
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.get_recent_memories(user_id=5, organization_id=3)
 
 
 class TestPgvectorMemoryStoreDeleteMemory:
@@ -881,12 +879,12 @@ class TestPgvectorMemoryStoreDeleteMemory:
         assert ok is True
         assert len(db.calls) == 1
 
-    async def test_exception_returns_false(self):
-        """A delete failure is caught and returns False rather than raising."""
+    async def test_exception_raises(self):
+        """A delete failure raises loudly rather than returning False (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        ok = await store.delete_memory("42")
-        assert ok is False
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.delete_memory("42")
 
 
 class TestPgvectorMemoryStoreCleanupOldMemories:
@@ -904,12 +902,12 @@ class TestPgvectorMemoryStoreCleanupOldMemories:
         count = await store.cleanup_old_memories(days=30)
         assert count == 0
 
-    async def test_exception_returns_zero(self):
-        """A delete failure is caught and returns 0 rather than raising."""
+    async def test_exception_raises(self):
+        """A delete failure raises loudly rather than returning 0 (gh-334)."""
         db = FakeDB(raises=RuntimeError("boom"))
         store = PgvectorMemoryStore(write_db=db, embedding_manager=FakeEmbedder())
-        count = await store.cleanup_old_memories(days=30)
-        assert count == 0
+        with pytest.raises(RuntimeError, match="boom"):
+            await store.cleanup_old_memories(days=30)
 
 
 # ---------------------------------------------------------------------------
