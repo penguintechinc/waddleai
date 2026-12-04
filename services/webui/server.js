@@ -13,6 +13,7 @@ const path = require('node:path')
 const http = require('node:http')
 const express = require('express')
 const compression = require('compression')
+const rateLimit = require('express-rate-limit')
 const httpProxy = require('http-proxy')
 
 const DEFAULT_API_UPSTREAM = 'http://waddleai-management.waddleai.svc.cluster.local:8001'
@@ -162,7 +163,14 @@ function createApp({ distDir, apiUpstream } = {}) {
 
   // SPA fallback: only for navigations — a missing asset must 404 rather
   // than return index.html with 200 (which breaks module loading opaquely).
-  app.use((req, res, next) => {
+  const spaFallbackLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 600,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+  })
+
+  app.use(spaFallbackLimiter, (req, res, next) => {
     const isAsset = req.path.startsWith('/assets/') || ASSET_EXT.test(req.path)
     if ((req.method !== 'GET' && req.method !== 'HEAD') || isAsset) {
       return res.status(404).type('text/plain').send('Not Found\n')
