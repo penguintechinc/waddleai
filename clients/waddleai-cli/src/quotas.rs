@@ -504,7 +504,7 @@ mod tests {
             QuotasCommand::SetUser {
                 user_id: 1,
                 token_quota_daily: Some(1000),
-                token_quota_monthly: None,
+                token_quota_monthly: Some(20000),
             }
         )
         .await
@@ -513,20 +513,20 @@ mod tests {
             &c,
             QuotasCommand::SetOrg {
                 org_id: 2,
-                token_quota_daily: None,
+                token_quota_daily: Some(5000),
                 token_quota_monthly: Some(50000),
             }
         )
         .await
         .is_ok());
-        assert!(execute_quotas(
+        assert!(run_quotas(
             &c,
             QuotasCommand::SetKey {
                 key_id: 3,
                 budget_limit_daily: Some(5.0),
-                budget_limit_monthly: None,
-                tpm_limit: None,
-                rpm_limit: None,
+                budget_limit_monthly: Some(50.0),
+                tpm_limit: Some(10000),
+                rpm_limit: Some(60),
             }
         )
         .await
@@ -541,10 +541,22 @@ mod tests {
         .await
         .is_ok());
 
-        assert!(execute_pooled(
+        assert!(run_pooled(
             &c,
             PooledQuotaCommand::OrgPool {
                 action: OrgPoolCommand::Get
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute_pooled(
+            &c,
+            PooledQuotaCommand::OrgPool {
+                action: OrgPoolCommand::Set {
+                    cycle_anchor_date: Some("2026-01-01".into()),
+                    pool_credits: Some(1000),
+                    enabled: Some(true),
+                }
             }
         )
         .await
@@ -568,14 +580,50 @@ mod tests {
         .is_ok());
         assert!(execute_pooled(
             &c,
+            PooledQuotaCommand::Overrides {
+                action: OverridesCommand::Create {
+                    user_id: 1,
+                    model: Some("gpt-4o".into()),
+                    provider: Some("openai".into()),
+                    cap_credits: 500,
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute_pooled(
+            &c,
+            PooledQuotaCommand::Overrides {
+                action: OverridesCommand::Delete { override_id: 9 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute_pooled(
+            &c,
             PooledQuotaCommand::ConversionRates {
                 action: ConversionRatesCommand::Get
             }
         )
         .await
         .is_ok());
+        assert!(execute_pooled(
+            &c,
+            PooledQuotaCommand::ConversionRates {
+                action: ConversionRatesCommand::Set {
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    input_rate: Some(1.0),
+                    output_rate: Some(3.0),
+                    base_cost_per_waddleai_token: 0.001,
+                    enabled: true,
+                }
+            }
+        )
+        .await
+        .is_ok());
         assert!(
-            execute_pooled(&c, PooledQuotaCommand::Usage { cycle: None })
+            execute_pooled(&c, PooledQuotaCommand::Usage { cycle: Some(2) })
                 .await
                 .is_ok()
         );
@@ -605,7 +653,7 @@ mod tests {
                     team_id: 4,
                     user_id: 1,
                     guaranteed_credits: Some(25),
-                    daily_subcap: None,
+                    daily_subcap: Some(10),
                 }
             }
         )

@@ -374,6 +374,88 @@ mod tests {
         .await
         .is_ok());
         assert!(execute(&c, HooksCommand::Metrics).await.is_ok());
-        assert!(execute(&c, HooksCommand::Policy).await.is_ok());
+        assert!(run(&c, HooksCommand::Policy).await.is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Rules {
+                action: HookRulesCommand::Create {
+                    decision: "deny".into(),
+                    reason: Some("blocked".into()),
+                    scope_type: Some("org".into()),
+                    scope_ref: Some("1".into()),
+                    ecosystem: Some("mcp".into()),
+                    event: Some("pre_tool".into()),
+                    tool_name_pattern: Some("shell_*".into()),
+                    match_pattern: Some("rm -rf".into()),
+                    enabled: Some(true),
+                    priority: Some(10),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Rules {
+                action: HookRulesCommand::Update {
+                    rule_id: 1,
+                    ecosystem: Some("claude".into()),
+                    event: Some("post_tool".into()),
+                    tool_name_pattern: Some("exec_*".into()),
+                    match_pattern: Some("sudo".into()),
+                    decision: Some("warn".into()),
+                    reason: Some("audit".into()),
+                    enabled: Some(false),
+                    priority: Some(20),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Rules {
+                action: HookRulesCommand::Delete { rule_id: 1 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Denylist {
+                action: HookDenylistCommand::Create {
+                    pattern: "*.pem".into(),
+                    reason: Some("secret".into()),
+                    scope_type: Some("global".into()),
+                    scope_ref: Some("*".into()),
+                    enabled: Some(true),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Denylist {
+                action: HookDenylistCommand::Delete { entry_id: 2 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            HooksCommand::Configs {
+                action: HookConfigsCommand::Upsert {
+                    scope_type: "org".into(),
+                    scope_ref: Some("1".into()),
+                    remote_eval_enabled: Some(true),
+                    remote_eval_timeout_ms: Some(250),
+                    remote_eval_fail_mode: Some("closed".into()),
+                    capture_raw_payloads: Some(false),
+                }
+            }
+        )
+        .await
+        .is_ok());
     }
 }

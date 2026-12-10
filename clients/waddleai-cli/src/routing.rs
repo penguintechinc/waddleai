@@ -867,11 +867,329 @@ mod tests {
             &c,
             RoutingCommand::DryRun {
                 prompt: "hello".into(),
-                tool_type: None,
-                organization_id: None,
+                tool_type: Some("code".into()),
+                organization_id: Some(1),
             }
         )
         .await
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn routing_all_crud_and_option_branches() {
+        let server = MockServer::start().await;
+        for (m, p) in [
+            ("PUT", "/api/v1/routing/policies/1"),
+            ("DELETE", "/api/v1/routing/policies/1"),
+            ("GET", "/api/v1/routing/assignments/"),
+            ("GET", "/api/v1/routing/assignments/10"),
+            ("POST", "/api/v1/routing/assignments/"),
+            ("PUT", "/api/v1/routing/assignments/10"),
+            ("DELETE", "/api/v1/routing/assignments/10"),
+            ("GET", "/api/v1/routing/rules/"),
+            ("GET", "/api/v1/routing/rules/20"),
+            ("POST", "/api/v1/routing/rules/"),
+            ("PUT", "/api/v1/routing/rules/20"),
+            ("DELETE", "/api/v1/routing/rules/20"),
+            ("GET", "/api/v1/routing/aliases/"),
+            ("GET", "/api/v1/routing/aliases/30"),
+            ("POST", "/api/v1/routing/aliases/"),
+            ("PUT", "/api/v1/routing/aliases/30"),
+            ("DELETE", "/api/v1/routing/aliases/30"),
+            ("GET", "/api/v1/routing/access-policies/"),
+            ("GET", "/api/v1/routing/access-policies/40"),
+            ("POST", "/api/v1/routing/access-policies/"),
+            ("PUT", "/api/v1/routing/access-policies/40"),
+            ("DELETE", "/api/v1/routing/access-policies/40"),
+            ("GET", "/api/v1/routing/decisions/"),
+        ] {
+            Mock::given(method(m))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+                .mount(&server)
+                .await;
+        }
+        let c = client(&server);
+
+        assert!(run(
+            &c,
+            RoutingCommand::Policies {
+                action: PoliciesCommand::Upsert {
+                    organization_id: 1,
+                    mode: Some("auto".into()),
+                    escalation_threshold: Some(3),
+                    escalation_target: Some("gpt-4o".into()),
+                    classifier_prompt: Some("classify".into()),
+                    de_escalation: Some("gradual".into()),
+                    idle_reset_minutes: Some(15),
+                    sensitivity_routing: Some("strict".into()),
+                    budget_pressure_enabled: Some(true),
+                    provider_failover: Some("round_robin".into()),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Policies {
+                action: PoliciesCommand::Delete { organization_id: 1 }
+            }
+        )
+        .await
+        .is_ok());
+
+        assert!(execute(
+            &c,
+            RoutingCommand::Assignments {
+                action: AssignmentsCommand::List {
+                    tool_type: Some("code".into()),
+                    scope: Some("org".into()),
+                    enabled: Some(true),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Assignments {
+                action: AssignmentsCommand::Get { entry_id: 10 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Assignments {
+                action: AssignmentsCommand::Create {
+                    tool_type: "code".into(),
+                    model_name: "gpt-4o".into(),
+                    scope: Some("org".into()),
+                    scope_ref: Some(1),
+                    vram_gb: Some(24.0),
+                    capability_score: Some(0.95),
+                    enabled: Some(true),
+                    credential_label: Some("default".into()),
+                    escalation_model: Some("o3".into()),
+                    fallback_models: Some(vec!["gpt-4o-mini".into()]),
+                    model_params: Some(r#"{"temperature":0.2}"#.into()),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Assignments {
+                action: AssignmentsCommand::Update {
+                    entry_id: 10,
+                    model_name: Some("gpt-4.1".into()),
+                    vram_gb: Some(32.0),
+                    capability_score: Some(0.98),
+                    enabled: Some(false),
+                    credential_label: Some("prod".into()),
+                    escalation_model: Some("o3-pro".into()),
+                    fallback_models: Some(vec!["gpt-4o".into()]),
+                    model_params: Some(r#"{"top_p":0.9}"#.into()),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Assignments {
+                action: AssignmentsCommand::Delete { entry_id: 10 }
+            }
+        )
+        .await
+        .is_ok());
+
+        assert!(execute(
+            &c,
+            RoutingCommand::Rules {
+                action: RulesCommand::List {
+                    enabled: Some(true)
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Rules {
+                action: RulesCommand::Get { rule_id: 20 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Rules {
+                action: RulesCommand::Create {
+                    name: "r2".into(),
+                    match_expr: r#"{"tool":"chat"}"#.into(),
+                    action: r#"{"model":"claude"}"#.into(),
+                    priority: Some(10),
+                    enabled: Some(true),
+                    organization_id: Some(1),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Rules {
+                action: RulesCommand::Update {
+                    rule_id: 20,
+                    name: Some("r2-upd".into()),
+                    priority: Some(5),
+                    match_expr: Some(r#"{"tool":"code"}"#.into()),
+                    action: Some(r#"{"model":"gpt-4o"}"#.into()),
+                    enabled: Some(false),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Rules {
+                action: RulesCommand::Delete { rule_id: 20 }
+            }
+        )
+        .await
+        .is_ok());
+
+        assert!(execute(
+            &c,
+            RoutingCommand::Aliases {
+                action: AliasesCommand::List {
+                    source_model: Some("gpt-4".into())
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Aliases {
+                action: AliasesCommand::Get { alias_id: 30 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Aliases {
+                action: AliasesCommand::Create {
+                    source_model: "gpt-4".into(),
+                    target_model: "gpt-4o".into(),
+                    target_provider: Some("openai".into()),
+                    organization_id: Some(1),
+                    enabled: Some(true),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Aliases {
+                action: AliasesCommand::Update {
+                    alias_id: 30,
+                    source_model: Some("gpt-4-turbo".into()),
+                    target_model: Some("gpt-4.1".into()),
+                    target_provider: Some("azure".into()),
+                    enabled: Some(false),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::Aliases {
+                action: AliasesCommand::Delete { alias_id: 30 }
+            }
+        )
+        .await
+        .is_ok());
+
+        assert!(execute(
+            &c,
+            RoutingCommand::AccessPolicies {
+                action: AccessPoliciesCommand::List {
+                    scope_type: Some("org".into())
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::AccessPolicies {
+                action: AccessPoliciesCommand::Get { policy_id: 40 }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::AccessPolicies {
+                action: AccessPoliciesCommand::Create {
+                    scope_type: "org".into(),
+                    scope_ref: Some("1".into()),
+                    model_pattern: "gpt-*".into(),
+                    action: "allow".into(),
+                    fallback_model: Some("gpt-4o-mini".into()),
+                    reason: Some("approved".into()),
+                    enabled: Some(true),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::AccessPolicies {
+                action: AccessPoliciesCommand::Update {
+                    policy_id: 40,
+                    model_pattern: Some("claude-*".into()),
+                    action: Some("deny".into()),
+                    fallback_model: Some("gpt-4o".into()),
+                    reason: Some("restricted".into()),
+                    enabled: Some(false),
+                }
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            RoutingCommand::AccessPolicies {
+                action: AccessPoliciesCommand::Delete { policy_id: 40 }
+            }
+        )
+        .await
+        .is_ok());
+
+        assert!(execute(
+            &c,
+            RoutingCommand::Decisions {
+                action: DecisionsCommand::List {
+                    org: Some("1".into()),
+                    from: Some("2026-01-01".into()),
+                    to: Some("2026-12-31".into()),
+                }
+            }
+        )
+        .await
+        .is_ok());
+
+        let err = parse_json_arg("not-json", "match").unwrap_err();
+        assert!(matches!(err, CliError::InvalidInput(_)));
     }
 }

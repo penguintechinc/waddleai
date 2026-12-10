@@ -367,4 +367,86 @@ mod tests {
         .is_ok());
         assert!(execute(&c, KeysCommand::Delete { key_id: 7 }).await.is_ok());
     }
+
+    #[tokio::test]
+    async fn keys_list_table_empty_json_and_all_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "keys": [{
+                    "id": 1,
+                    "name": "prod",
+                    "key_prefix": "wa-abc",
+                    "enabled": true,
+                    "rpm_limit": 60,
+                    "tpm_limit": 10000
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/keys"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 9})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/keys/9"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 9})))
+            .mount(&server)
+            .await;
+
+        let c = client(&server);
+        let tbl = execute(&c, KeysCommand::List { json: false })
+            .await
+            .expect("table");
+        assert!(tbl.contains("prod"));
+        assert!(run(&c, KeysCommand::List { json: true }).await.is_ok());
+        assert!(execute(
+            &c,
+            KeysCommand::Create {
+                name: "full".into(),
+                user_id: Some(1),
+                organization_id: Some(2),
+                expires_days: Some(30),
+                allowed_models: Some(vec!["gpt-4o".into()]),
+                allowed_providers: Some(vec!["openai".into()]),
+                budget_limit_daily: Some(10.0),
+                budget_limit_monthly: Some(100.0),
+                tpm_limit: Some(50000),
+                rpm_limit: Some(120),
+                team_id: Some(3),
+            }
+        )
+        .await
+        .is_ok());
+        assert!(execute(
+            &c,
+            KeysCommand::Update {
+                key_id: 9,
+                name: Some("renamed".into()),
+                allowed_models: Some(vec!["claude".into()]),
+                allowed_providers: Some(vec!["anthropic".into()]),
+                budget_limit_daily: Some(20.0),
+                budget_limit_monthly: Some(200.0),
+                tpm_limit: Some(80000),
+                rpm_limit: Some(240),
+                enabled: Some(true),
+                expires_at: Some("2027-01-01T00:00:00Z".into()),
+            }
+        )
+        .await
+        .is_ok());
+
+        let empty_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys": []})))
+            .mount(&empty_server)
+            .await;
+        let empty = execute(&client(&empty_server), KeysCommand::List { json: false })
+            .await
+            .expect("empty");
+        assert_eq!(empty, "No virtual keys found.");
+    }
 }
