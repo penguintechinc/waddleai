@@ -159,6 +159,79 @@ def define_tables(db):
         Field("enabled", "boolean", default=True),
     )
 
+    # Teams (teams subsystem spec §4). The proxy reads ``team_members`` at auth time to
+    # resolve ``UserContext.team_role`` and ``api_keys.team_id`` for the acting team, so
+    # both need a runtime definition here. SQLAlchemy (models_sqlalchemy.py) stays the schema
+    # authority; the composite UNIQUE constraints live only there and in Alembic 024_teams.
+    _define_table_if_absent(
+        db,
+        "teams",
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("name", "string", notnull=True),
+        Field("enabled", "boolean", default=True),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "team_members",
+        Field("team_id", "reference teams", notnull=True),
+        Field("user_id", "reference users", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("team_role", "string", notnull=True),  # owner, admin, member, viewer
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+
+    # Elastic pooled quota (spec §5). The proxy reads the four config tables and writes the
+    # ledger; SQLAlchemy stays the schema authority (composite UNIQUE/CHECK live only there
+    # and in Alembic 026_pooled_quota).
+    _define_table_if_absent(
+        db,
+        "quota_org_pool",
+        Field("org_id", "reference organizations", notnull=True),
+        Field("cycle_anchor_date", "date"),
+        Field("pool_credits", "bigint", default=0),
+        Field("enabled", "boolean", default=False),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_team_pool",
+        Field("team_id", "reference teams", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("pool_credits", "bigint", default=0),
+        Field("shared_buffer_credits", "bigint", default=0),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_user_reservation",
+        Field("team_id", "reference teams", notnull=True),
+        Field("user_id", "reference users", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("guaranteed_credits", "bigint", default=0),
+        Field("daily_subcap", "bigint"),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_override",
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("user_id", "reference users"),
+        Field("model", "string"),
+        Field("provider", "string"),
+        Field("cap_credits", "bigint", notnull=True),
+        Field("created_at", "datetime", default=datetime.utcnow),
+    )
+    _define_table_if_absent(
+        db,
+        "quota_usage_ledger",
+        Field("scope_type", "string", notnull=True),
+        Field("scope_id", "integer", notnull=True),
+        Field("organization_id", "reference organizations", notnull=True),
+        Field("cycle_index", "integer", notnull=True),
+        Field("credits_used", "bigint", default=0),
+        Field("updated_at", "datetime", default=datetime.utcnow),
+    )
+
     # API Keys with Usage Limits
     _define_table_if_absent(
         db,
@@ -179,6 +252,7 @@ def define_tables(db):
         Field("permissions", "json"),  # Scoped permissions
         Field("allowed_endpoints", "list:string"),  # Endpoint restrictions
         Field("api_access_level", "string"),  # admin_api, management_api, proxy_api
+        Field("team_id", "reference teams"),  # Acting team (spec D3); NULL = teamless
     )
 
     # Connection Links (LLM Providers)

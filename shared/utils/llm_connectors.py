@@ -341,10 +341,33 @@ class OpenAIConnector(LLMConnector):
         }
         self.default_encoder = tiktoken.encoding_for_model("gpt-3.5-turbo")
 
+    # OpenAI reasoning families reject `max_tokens` (HTTP 400) and require
+    # `max_completion_tokens` instead. NOTE: for o-series/gpt-5 that limit also
+    # covers hidden reasoning tokens, so a very small caller `max_tokens` can
+    # return empty content with finish_reason="length".
+    _REASONING_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+
+    @classmethod
+    def _adapt_token_limit(cls, model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Return kwargs with ``max_tokens`` renamed for reasoning models.
+
+        Non-reasoning models (e.g. gpt-4o) are returned unchanged; an explicit
+        caller-supplied ``max_completion_tokens`` is never overwritten.
+        """
+        if "max_tokens" not in kwargs or not model.lower().startswith(
+            cls._REASONING_MODEL_PREFIXES
+        ):
+            return kwargs
+        adapted = dict(kwargs)
+        value = adapted.pop("max_tokens")
+        adapted.setdefault("max_completion_tokens", value)
+        return adapted
+
     async def chat_completion(
         self, messages: list[dict[str, str]], model: str, **kwargs
     ) -> tuple[str, dict[str, Any]]:
         """Generate OpenAI chat completion."""
+        kwargs = self._adapt_token_limit(model, kwargs)
         try:
             response = await self.client.chat.completions.create(
                 model=model,
@@ -423,6 +446,7 @@ class OpenAIConnector(LLMConnector):
         final usage-bearing chunk. Without it streamed requests would meter zero
         tokens, bypassing quota and billing.
         """
+        kwargs = self._adapt_token_limit(model, kwargs)
         try:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             raw_stream = await self.client.chat.completions.create(
@@ -712,6 +736,15 @@ def _extract_anthropic_text(content: Any) -> str:
     return ""
 
 
+def _empty_failure_reason(stop_reason: str) -> str:
+    """Map an Anthropic stop_reason on an empty-text response to a failure_reason code."""
+    if stop_reason == "max_tokens":
+        return "output_budget_exhausted"
+    if stop_reason == "refusal":
+        return "refusal"
+    return f"empty_response_{stop_reason}"
+
+
 class AnthropicConnector(LLMConnector):
     """Anthropic Claude API connector."""
 
@@ -738,41 +771,65 @@ class AnthropicConnector(LLMConnector):
                 else:
                     user_messages.append(msg)
 
-            # Anthropic API call. The SDK's stub only accepts a sentinel
-            # `Omit`/absent value for "no system prompt", not a literal
-            # `None` -- cast to preserve the exact runtime value (`None`)
-            # this connector has always sent in that case.
-            response = await self.client.messages.create(
-                model=model,
-                max_tokens=kwargs.get("max_tokens", 1000),
-                system=cast(
-                    "str | Iterable[TextBlockParam]", system_message if system_message else None
-                ),
-                messages=cast(list[MessageParam], user_messages),
-            )
+            # Anthropic API call. `system` must be OMITTED when there is no
+            # system prompt: a literal None serializes to `"system": null`
+            # and Anthropic rejects it with HTTP 400 "system: Input should be
+            # a valid array" (the SDK only strips its own Omit sentinels).
+            create_kwargs: dict[str, Any] = {
+                "model": model,
+                "max_tokens": kwargs.get("max_tokens", 1000),
+                "messages": cast(list[MessageParam], user_messages),
+            }
+            if system_message:
+                create_kwargs["system"] = cast("str | Iterable[TextBlockParam]", system_message)
+            response = await self.client.messages.create(**create_kwargs)
 
             # getattr rather than isinstance(..., TextBlock): duck-types the
             # same way the rest of this module treats SDK response objects
             # (e.g. _extract_anthropic_text below), so this still accepts
             # test doubles that aren't real anthropic.types.TextBlock
             # instances while satisfying the type checker.
-            content = getattr(response.content[0], "text", None)
-            if content is None:
-                raise ProviderServerError(
-                    provider="anthropic",
-                    model=model,
-                    message="Anthropic response's first content block was not text",
+            # The API returns an ordered list of typed blocks; a thinking or
+            # tool_use block can precede the text, so scan all of them.
+            text_parts = [
+                t for block in response.content if (t := getattr(block, "text", None)) is not None
+            ]
+            content = "".join(text_parts)
+            empty_failure_reason: str | None = None
+            stop_reason = getattr(response, "stop_reason", None)
+            if not content:
+                # regression: refusal/empty-but-valid responses must meter real usage +
+                # return failure_reason, never raise/retry/discard-usage. The rule is
+                # "did we get a valid stop_reason?", not "is there text?": the outcome
+                # is deterministic and already billed upstream, so retrying only
+                # re-spends tokens. Only a response with NO stop_reason is anomalous.
+                block_types = [getattr(b, "type", type(b).__name__) for b in response.content]
+                if not stop_reason:
+                    logger.warning(
+                        "Anthropic response had no text and no stop_reason; block types=%s",
+                        block_types,
+                    )
+                    raise ProviderServerError(
+                        provider="anthropic",
+                        model=model,
+                        message="Anthropic response contained no text content block",
+                    )
+                empty_failure_reason = _empty_failure_reason(stop_reason)
+                logger.warning(
+                    "Anthropic response text-empty: stop_reason=%s; block types=%s",
+                    stop_reason,
+                    block_types,
                 )
 
-            # Estimate token usage (fallback for when the API doesn't report
-            # real usage -- see below). Content may be a block array (e.g.
-            # shared.cache.upstream's cache_control injection converts a
-            # string message to [{"type": "text", ...}]), not just a string.
-            input_text = system_message + " ".join(
-                _extract_anthropic_text(msg["content"]) for msg in user_messages
+            # Real usage from the provider (billing/quota truth). The tiktoken
+            # estimate is only a loud fallback when the API genuinely omits it.
+            response_usage = getattr(response, "usage", None)
+            input_tokens, output_tokens = self._resolve_token_counts(
+                response_usage,
+                model=model,
+                estimate_input=lambda: self._estimate_input_tokens(system_message, user_messages),
+                estimate_output=lambda: len(self.token_estimator.encode(content)),
             )
-            input_tokens = len(self.token_estimator.encode(input_text))
-            output_tokens = len(self.token_estimator.encode(content))
 
             usage_info = {
                 "input_tokens": input_tokens,
@@ -782,11 +839,12 @@ class AnthropicConnector(LLMConnector):
                 "finish_reason": response.stop_reason,
                 "provider": "anthropic",
             }
+            if empty_failure_reason:
+                usage_info["failure_reason"] = empty_failure_reason
 
             # Real prompt-cache usage fields (spec §6.3), when the API reports
             # them -- surfaced additively; existing keys above are unchanged
             # so this is safe for callers that don't know about caching yet.
-            response_usage = getattr(response, "usage", None)
             cache_creation = (
                 getattr(response_usage, "cache_creation_input_tokens", 0) if response_usage else 0
             )
@@ -824,6 +882,12 @@ class AnthropicConnector(LLMConnector):
                     status_code=status_code,
                 ) from e
             else:  # 4xx
+                # Server-side only: upstream reason must not reach the client.
+                logger.warning(
+                    "Anthropic completion 4xx: status=%s detail=%s",
+                    getattr(e, "status_code", None),
+                    str(getattr(e, "body", None) or getattr(e, "message", None))[:500],
+                )
                 raise ProviderClientError(
                     provider="anthropic",
                     model=model,
@@ -837,6 +901,54 @@ class AnthropicConnector(LLMConnector):
                 model=model,
                 message=f"Anthropic completion failed: {str(e)[:100]}",
             ) from e
+
+    def _estimate_input_tokens(self, system_message: str, user_messages: list[Any]) -> int:
+        """Estimate prompt tokens via tiktoken (fallback only; content may be a block array)."""
+        input_text = system_message + " ".join(
+            _extract_anthropic_text(msg["content"]) for msg in user_messages
+        )
+        return len(self.token_estimator.encode(input_text))
+
+    def _resolve_token_counts(
+        self,
+        usage: Any,
+        model: str,
+        estimate_input: Callable[[], int],
+        estimate_output: Callable[[], int],
+    ) -> tuple[int, int]:
+        """Return the provider's real (input, output) token counts.
+
+        Falls back to the tiktoken estimate ONLY when ``usage`` is absent or
+        lacks integer counts, and then fails loud (warning log + a
+        ``waddleai_proxy_usage_estimated_total`` increment) -- a silent
+        estimate would bill/meter guesses invisibly.
+        """
+        real_in = getattr(usage, "input_tokens", None) if usage is not None else None
+        real_out = getattr(usage, "output_tokens", None) if usage is not None else None
+        if (
+            isinstance(real_in, int)
+            and not isinstance(real_in, bool)
+            and isinstance(real_out, int)
+            and not isinstance(real_out, bool)
+        ):
+            return real_in, real_out
+        logger.warning(
+            "Anthropic response for %s lacked usage token counts; billing falls back to "
+            "tiktoken ESTIMATE",
+            model,
+        )
+        self._record_usage_estimated_metric()
+        return estimate_input(), estimate_output()
+
+    @staticmethod
+    def _record_usage_estimated_metric() -> None:
+        """Increment the usage-estimated fault counter; telemetry never fails a request."""
+        try:
+            from shared.utils.metrics import get_proxy_metrics
+
+            get_proxy_metrics().record_usage_estimated("anthropic")
+        except Exception:  # noqa: BLE001 -- telemetry must never fail the request
+            logger.debug("usage_estimated metric emission failed", exc_info=True)
 
     async def count_tokens(self, text: str, model: str) -> int:
         """Estimate tokens for Anthropic models."""
@@ -892,22 +1004,50 @@ class AnthropicConnector(LLMConnector):
             # AttributeError on EVERY Anthropic streaming call -- swallowed by
             # the `except Exception` below and re-raised as ProviderServerError,
             # so it read as an upstream outage rather than a client-side defect.
-            async with self.client.messages.stream(
-                model=model,
-                max_tokens=kwargs.get("max_tokens", 1000),
-                system=cast(
-                    "str | Iterable[TextBlockParam]", system_message if system_message else None
-                ),
-                messages=cast(list[MessageParam], user_messages),
-            ) as stream:
+            streamed_parts: list[str] = []
+            # Omit `system` when empty (system=None -> JSON null -> HTTP 400).
+            stream_kwargs: dict[str, Any] = {
+                "model": model,
+                "max_tokens": kwargs.get("max_tokens", 1000),
+                "messages": cast(list[MessageParam], user_messages),
+            }
+            if system_message:
+                stream_kwargs["system"] = cast("str | Iterable[TextBlockParam]", system_message)
+            async with self.client.messages.stream(**stream_kwargs) as stream:
                 # Iterate through events asynchronously
                 async for event in stream:
                     # Check for content_block_delta events with text deltas
                     if hasattr(event, "type") and event.type == "content_block_delta":
                         if hasattr(event, "delta") and hasattr(event.delta, "text"):
+                            streamed_parts.append(event.delta.text)
                             yield StreamChunk(delta=event.delta.text, done=False)
-            # Anthropic streaming does not include final usage; send done=True signal
-            yield StreamChunk(delta="", usage=None, done=True)
+                # The final message carries the provider's real usage and stop
+                # reason; fetched inside the context so the stream is complete.
+                final_message = await stream.get_final_message()
+            # Same resolver as the non-streaming path: rejects bool/non-int,
+            # and on absence falls back to a tiktoken estimate of the prompt +
+            # streamed text with a loud log + counter (never meters zero).
+            input_tokens, output_tokens = self._resolve_token_counts(
+                getattr(final_message, "usage", None),
+                model=model,
+                estimate_input=lambda: self._estimate_input_tokens(system_message, user_messages),
+                estimate_output=lambda: len(self.token_estimator.encode("".join(streamed_parts))),
+            )
+            final_stop_reason = getattr(final_message, "stop_reason", None)
+            final_usage: dict[str, Any] = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "model": model,
+                "finish_reason": final_stop_reason or "stop",
+                "provider": "anthropic",
+            }
+            if not streamed_parts and final_stop_reason:
+                # regression: refusal/empty-but-valid responses must meter real usage +
+                # return failure_reason, never raise/retry/discard-usage
+                final_usage["failure_reason"] = _empty_failure_reason(final_stop_reason)
+                logger.warning("Anthropic stream text-empty: stop_reason=%s", final_stop_reason)
+            yield StreamChunk(delta="", usage=final_usage, done=True)
 
         except anthropic.APITimeoutError as e:
             raise ProviderTimeoutError(
@@ -932,6 +1072,12 @@ class AnthropicConnector(LLMConnector):
                     status_code=status_code,
                 ) from e
             else:  # 4xx
+                # Server-side only: upstream reason must not reach the client.
+                logger.warning(
+                    "Anthropic stream 4xx: status=%s detail=%s",
+                    getattr(e, "status_code", None),
+                    str(getattr(e, "body", None) or getattr(e, "message", None))[:500],
+                )
                 raise ProviderClientError(
                     provider="anthropic",
                     model=model,
@@ -1014,6 +1160,9 @@ class GeminiConnector(LLMConnector):
                 "max_output_tokens": kwargs.get("max_tokens", 1024),
                 "temperature": kwargs.get("temperature", 0.7),
             }
+            if system_message:
+                # System prompt belongs in GenerateContentConfig, not a kwarg.
+                config_kwargs["system_instruction"] = system_message
             cached_content = kwargs.get("cached_content")
             if cached_content:
                 config_kwargs["cached_content"] = cached_content
@@ -1024,15 +1173,9 @@ class GeminiConnector(LLMConnector):
             generation_config = genai.types.GenerateContentConfig(**config_kwargs)
 
             # Call Gemini API
-            # NOTE (found while fixing mypy types, not fixed here per hard
-            # rule against behaviour changes): generate_content() has no
-            # `system_prompt` parameter (only model/contents/config) -- this
-            # call raises TypeError on every invocation, caught below and
-            # re-raised as ProviderServerError. See PR/session report.
             response = await self.client.aio.models.generate_content(
                 model=f"models/{model}",
                 contents=gemini_messages,
-                system_prompt=system_message if system_message else None,
                 config=generation_config,
             )
 
@@ -1044,10 +1187,14 @@ class GeminiConnector(LLMConnector):
                     message="Gemini response contained no text",
                 )
 
-            # Estimate token usage
+            usage_metadata = getattr(response, "usage_metadata", None)
             input_text = system_message + " ".join([msg["content"] for msg in messages])
-            input_tokens = len(self.token_estimator.encode(input_text))
-            output_tokens = len(self.token_estimator.encode(content))
+            input_tokens, output_tokens = self._resolve_token_counts(
+                usage_metadata,
+                model,
+                lambda: len(self.token_estimator.encode(input_text)),
+                lambda: len(self.token_estimator.encode(content)),
+            )
 
             usage_info: dict[str, Any] = {
                 "input_tokens": input_tokens,
@@ -1061,7 +1208,6 @@ class GeminiConnector(LLMConnector):
             }
 
             # Gemini CachedContent usage (spec §6.3), when reported.
-            usage_metadata = getattr(response, "usage_metadata", None)
             cached_count = (
                 getattr(usage_metadata, "cached_content_token_count", 0) if usage_metadata else 0
             )
@@ -1099,6 +1245,63 @@ class GeminiConnector(LLMConnector):
                     model=model,
                     message=f"Gemini completion failed: {str(e)[:100]}",
                 ) from e
+
+    @staticmethod
+    def _int_or_zero(value: Any) -> int:
+        """Return ``value`` if it is a non-bool int, else 0 (absent/None optional counters)."""
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def _resolve_token_counts(
+        self,
+        usage_metadata: Any,
+        model: str,
+        estimate_input: Callable[[], int],
+        estimate_output: Callable[[], int],
+    ) -> tuple[int, int]:
+        """Return Gemini's real billed (input, output) token counts.
+
+        input = prompt + tool-use prompt; output = candidates + thoughts, raised so that
+        input + output is never below the reported ``total_token_count``.
+
+        Falls back to the tiktoken estimate ONLY when ``usage_metadata`` is
+        absent or lacks integer counts, and then fails loud (warning log plus a
+        ``waddleai_proxy_usage_estimated_total`` increment).
+        """
+        real_in = getattr(usage_metadata, "prompt_token_count", None)
+        real_out = getattr(usage_metadata, "candidates_token_count", None)
+        if (
+            isinstance(real_in, int)
+            and not isinstance(real_in, bool)
+            and isinstance(real_out, int)
+            and not isinstance(real_out, bool)
+        ):
+            extra_in = self._int_or_zero(
+                getattr(usage_metadata, "tool_use_prompt_token_count", None)
+            )
+            extra_out = self._int_or_zero(getattr(usage_metadata, "thoughts_token_count", None))
+            billed_in = real_in + extra_in
+            billed_out = real_out + extra_out  # thinking tokens are billed as output
+            total = getattr(usage_metadata, "total_token_count", None)
+            if (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and total > (billed_in + billed_out)
+            ):
+                # Never bill less than Google's reported total: put the gap on output.
+                billed_out += total - (billed_in + billed_out)
+            return billed_in, billed_out
+        logger.warning(
+            "Gemini response for %s lacked usage_metadata token counts; billing falls back "
+            "to tiktoken ESTIMATE",
+            model,
+        )
+        try:
+            from shared.utils.metrics import get_proxy_metrics
+
+            get_proxy_metrics().record_usage_estimated("gemini")
+        except Exception:  # noqa: BLE001 -- telemetry must never fail the request
+            logger.debug("usage_estimated metric emission failed", exc_info=True)
+        return estimate_input(), estimate_output()
 
     async def count_tokens(self, text: str, model: str) -> int:
         """Count tokens for Gemini models using the native API."""
@@ -1204,6 +1407,9 @@ class GeminiConnector(LLMConnector):
                 "max_output_tokens": kwargs.get("max_tokens", 1024),
                 "temperature": kwargs.get("temperature", 0.7),
             }
+            if system_message:
+                # System prompt belongs in GenerateContentConfig, not a kwarg.
+                config_kwargs["system_instruction"] = system_message
             cached_content = kwargs.get("cached_content")
             if cached_content:
                 config_kwargs["cached_content"] = cached_content
@@ -1214,20 +1420,50 @@ class GeminiConnector(LLMConnector):
             generation_config = genai.types.GenerateContentConfig(**config_kwargs)
 
             # Stream Gemini content
-            # NOTE (found while fixing mypy types, not fixed here per hard
-            # rule against behaviour changes): generate_content_stream() has
-            # no `system_prompt` parameter -- see the identical note in
-            # chat_completion() above. Flagged as a genuine runtime bug.
+            last_usage: Any = None
+            streamed_text: list[str] = []
+            finish_reason = "unknown"
             async for chunk in await self.client.aio.models.generate_content_stream(
                 model=f"models/{model}",
                 contents=gemini_messages,
-                system_prompt=system_message if system_message else None,
                 config=generation_config,
             ):
+                chunk_usage = getattr(chunk, "usage_metadata", None)
+                if chunk_usage is not None:
+                    last_usage = chunk_usage  # cumulative; the last chunk is final
+                candidates = getattr(chunk, "candidates", None)
+                if isinstance(candidates, list | tuple) and candidates:
+                    fr = getattr(getattr(candidates[0], "finish_reason", None), "name", None)
+                    if fr:
+                        finish_reason = fr
                 if chunk.text:
+                    streamed_text.append(chunk.text)
                     yield StreamChunk(delta=chunk.text, done=False)
-            # Gemini streaming does not include final usage; send done=True signal
-            yield StreamChunk(delta="", usage=None, done=True)
+
+            input_text = system_message + " ".join(m["content"] for m in messages)
+            full_text = "".join(streamed_text)
+            input_tokens, output_tokens = self._resolve_token_counts(
+                last_usage,
+                model,
+                lambda: len(self.token_estimator.encode(input_text)),
+                lambda: len(self.token_estimator.encode(full_text)),
+            )
+            cached_count = getattr(last_usage, "cached_content_token_count", 0)
+            yield StreamChunk(
+                delta="",
+                usage={
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                    "model": model,
+                    "finish_reason": finish_reason,
+                    "provider": "gemini",
+                    "cached_content_token_count": cached_count
+                    if isinstance(cached_count, int)
+                    else 0,
+                },
+                done=True,
+            )
 
         except Exception as e:
             logger.error(f"Gemini stream failed: {e}")

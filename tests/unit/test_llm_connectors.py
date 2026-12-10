@@ -535,7 +535,8 @@ class TestGeminiConnector:
             assert response == "Response"
             # Verify that system message was passed separately
             call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
-            assert call_kwargs["system_prompt"] == "You are helpful"
+            assert "system_prompt" not in call_kwargs
+            assert call_kwargs["config"].system_instruction == "You are helpful"
 
     @pytest.mark.asyncio
     async def test_chat_completion_error(self):
@@ -1651,6 +1652,9 @@ class TestStreamingConnectors:
                     else:
                         raise StopAsyncIteration
 
+                async def get_final_message(self):
+                    return Mock(usage=Mock(input_tokens=5, output_tokens=2), stop_reason="end_turn")
+
             mock_client.messages.stream = Mock(return_value=MockStreamContext())
 
             config = {"api_key": "ant-key", "model_list": ["claude-3-haiku-20240307"]}
@@ -1663,6 +1667,8 @@ class TestStreamingConnectors:
             assert len(chunks) >= 2
             assert isinstance(chunks[0], StreamChunk)
             assert chunks[-1].done is True
+            assert chunks[-1].usage["input_tokens"] == 5
+            assert chunks[-1].usage["output_tokens"] == 2
 
     @pytest.mark.asyncio
     async def test_ollama_stream_chat_completion(self):
@@ -2407,6 +2413,9 @@ class TestAnthropicConnectorErrorMapping:
                     return next(self._events)
                 except StopIteration:
                     raise StopAsyncIteration from None
+
+            async def get_final_message(self):
+                return Mock(usage=Mock(input_tokens=3, output_tokens=1), stop_reason="end_turn")
 
         with patch("shared.utils.llm_connectors.anthropic.AsyncAnthropic") as mock_anthropic:
             client = AsyncMock()
@@ -3832,6 +3841,9 @@ class TestAnthropicConnectorRemainingBranches:
                 except StopIteration:
                     raise StopAsyncIteration from None
 
+            async def get_final_message(self):
+                return Mock(usage=Mock(input_tokens=3, output_tokens=1), stop_reason="end_turn")
+
         with patch("shared.utils.llm_connectors.anthropic.AsyncAnthropic") as mock_anthropic:
             client = AsyncMock()
             mock_anthropic.return_value = client
@@ -3897,7 +3909,8 @@ class TestGeminiConnectorRemainingBranches:
             ]
 
         call_kwargs = client.aio.models.generate_content_stream.call_args.kwargs
-        assert call_kwargs["system_prompt"] == "be nice"
+        assert "system_prompt" not in call_kwargs
+        assert mock_config.call_args.kwargs["system_instruction"] == "be nice"
         assert mock_config.call_args.kwargs["cached_content"] == "cachedContents/xyz"
         assert chunks[-1].done is True
 

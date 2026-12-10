@@ -1,7 +1,7 @@
 # Core Framework
 py4web>=1.20241201.1
 # Async and HTTP
-aiohttp>=3.14.3
+aiohttp>=3.14.4
 # OpenAI and LLM Clients
 openai>=1.6.0
 anthropic>=0.87.0
@@ -99,7 +99,7 @@ mypy>=1.8.0
 # Upper bound is deliberate: 1.28.1 carries the security fix, but 2.0.0
 # removed mcp.server.fastmcp, which this codebase imports. Lifting the
 # bound requires migrating to the 2.x server API first.
-mcp>=1.28.1,<2.0
+mcp>=1.30.0,<2.0
 # Performance
 ujson>=5.13.0
 orjson>=3.9.10
@@ -110,4 +110,4 @@ orjson>=3.9.10
 # has no metadata reason to keep it and silently drops the pin, which then
 # fails `pip install --require-hashes` ("all requirements must have their
 # versions pinned with =="). Declared explicitly so any resolver keeps it.
-setuptools==84.0.0
+setuptools==84.2.1

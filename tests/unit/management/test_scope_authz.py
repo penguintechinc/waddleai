@@ -112,19 +112,28 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.OLLAMA_MODEL_ADMIN.value,
     Permission.PROVIDER_ADMIN.value,
     Permission.QUOTA_ORG_UPDATE.value,
+    Permission.QUOTA_ADMIN.value,
     Permission.ROUTING_ASSIGNMENT_ADMIN.value,
     Permission.ROUTING_DRY_RUN_ADMIN.value,
     Permission.ROUTING_POLICY_DELETE.value,
     Permission.SECURITY_POLICY_ADMIN.value,
     Permission.MODEL_ACCESS_POLICY_DELETE.value,
+    # Not a require_role migration: the teams subsystem's org-layer scope (POST /teams).
+    # Team-layer routes authorize via ``_team_authz.authorize_team`` on live membership
+    # instead, so they carry no ``_required_scopes`` -- ``test_teams_routes.py`` enumerates them.
+    Permission.TEAM_ORG_ADMIN.value,
 }
 
-_EXPECTED_ROUTE_COUNT = 113  # audited require_role call sites, both migration waves,
-#   +3 net-new (not a require_role migration):
+_EXPECTED_ROUTE_COUNT = 124  # audited require_role call sites, both migration waves,
+#   +4 net-new (not a require_role migration; +1 teams: POST /teams -> TEAM_ORG_ADMIN):
 #   94 from the original OIDC migration, +16 from branches cut before it landed
 #   (6 fleet, 9 hook_rules, 1 hook_metrics), +3 from the model-access-policy
 #   CRUD blueprint (POST/PUT -> MODEL_ACCESS_POLICY_WRITE, DELETE ->
 #   MODEL_ACCESS_POLICY_DELETE; GET/GET-by-id are require_auth only).
+#   +3 pooled-quota org pool/team pool routes (GET/PUT org-pool, PUT team pool -> QUOTA_ORG_UPDATE).
+#   +3 pooled-quota overrides (GET/POST/DELETE -> QUOTA_ORG_UPDATE).
+#   +2 pooled-quota conversion rates (GET/PUT -> QUOTA_ADMIN, admin-only).
+#   +2 pooled-quota usage/rebuild (GET usage, POST rebuild -> QUOTA_ORG_UPDATE).
 
 
 def _concrete_path(rule_str: str) -> str:

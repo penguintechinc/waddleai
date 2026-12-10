@@ -11,7 +11,9 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -97,6 +99,137 @@ class User(Base):
     service_kind = Column(String(50), nullable=True)
 
 
+class Team(Base):
+    """A team nested under one organization (tenant): the authz tier between org and user."""
+
+    __tablename__ = "teams"
+    __table_args__ = (UniqueConstraint("organization_id", "name", name="uq_teams_org_name"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    name = Column(String(255), nullable=False)
+    enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TeamMember(Base):
+    """A user's membership and role (owner/admin/member/viewer) in exactly one team per tenant.
+
+    ``organization_id`` is denormalized from the team purely so
+    ``UNIQUE(user_id, organization_id)`` can enforce "one team per (user, tenant)" (D2).
+    """
+
+    __tablename__ = "team_members"
+    __table_args__ = (
+        UniqueConstraint("user_id", "organization_id", name="uq_team_members_user_org"),
+        UniqueConstraint("team_id", "user_id", name="uq_team_members_team_user"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    team_role = Column(String(20), nullable=False)  # owner | admin | member | viewer
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaOrgPool(Base):
+    """Per-tenant credit pool + anchored 30-day cycle start (pooled-quota spec §5, D3/D6).
+
+    A row exists per org (migration 026 backfills it ``enabled = false``); enforcement is a
+    no-op until an admin sets the anchor, pool, and enables it.
+    """
+
+    __tablename__ = "quota_org_pool"
+    __table_args__ = (UniqueConstraint("org_id", name="uq_quota_org_pool_org"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    org_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    cycle_anchor_date = Column(Date, nullable=True)
+    pool_credits = Column(BigInteger, nullable=False, default=0)
+    enabled = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaTeamPool(Base):
+    """A team's sub-pool and lendable shared buffer, in WaddleAI-token credits (spec §5, D3/D4)."""
+
+    __tablename__ = "quota_team_pool"
+    __table_args__ = (
+        UniqueConstraint("team_id", name="uq_quota_team_pool_team"),
+        Index("ix_quota_team_pool_org", "organization_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    pool_credits = Column(BigInteger, nullable=False, default=0)
+    shared_buffer_credits = Column(BigInteger, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaUserReservation(Base):
+    """A user's private guaranteed credits (never lent) and optional daily sub-cap (spec §5, D4)."""
+
+    __tablename__ = "quota_user_reservation"
+    __table_args__ = (
+        UniqueConstraint("user_id", "organization_id", name="uq_quota_user_res_user_org"),
+        Index("ix_quota_user_res_team", "team_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    guaranteed_credits = Column(BigInteger, nullable=False, default=0)
+    daily_subcap = Column(BigInteger, nullable=True)
+
+
+class QuotaOverride(Base):
+    """A hard cap keyed by user and/or model and/or provider; further-restricts only (spec D5)."""
+
+    __tablename__ = "quota_override"
+    __table_args__ = (
+        CheckConstraint(
+            "user_id IS NOT NULL OR model IS NOT NULL OR provider IS NOT NULL",
+            name="ck_quota_override_has_dimension",
+        ),
+        Index("ix_quota_override_org", "organization_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    model = Column(String(255), nullable=True)
+    provider = Column(String(100), nullable=True)
+    cap_credits = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class QuotaUsageLedger(Base):
+    """Durable per-scope, per-cycle credit rollup: reporting + Valkey counter rebuild (spec §5).
+
+    ``scope_type`` is ``user`` (reservation consumption), ``team_buffer`` or ``override``.
+    """
+
+    __tablename__ = "quota_usage_ledger"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_type", "scope_id", "organization_id", "cycle_index",
+            name="uq_quota_ledger_scope_cycle",
+        ),
+        Index("ix_quota_ledger_org_cycle", "organization_id", "cycle_index"),
+    )  # fmt: skip
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scope_type = Column(String(20), nullable=False)
+    scope_id = Column(Integer, nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    cycle_index = Column(Integer, nullable=False)
+    credits_used = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
 class APIKey(Base):
     """A hashed API credential issued to a user, carrying its own quotas, rate limit, and scopes."""
 
@@ -123,6 +256,11 @@ class APIKey(Base):
     # embedding_cache/schema_dedup). NULL = feature defaults apply.
     # See shared/memory/config.py::resolve_proxy_memory_config.
     proxy_memory = Column(JSON, nullable=True)
+    # Acting team (teams spec D3): the team a request authenticated by this key acts
+    # in. NULL = teamless (legacy/unassigned). Backfilled by migration 024_teams.
+    team_id = Column(
+        Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class AIProvider(Base):
@@ -341,6 +479,12 @@ class VirtualKey(Base):
     expires_at = Column(DateTime)
     last_used = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # The proxy-auth ``api_keys`` row minted alongside this key (teams spec D10 /
+    # issue #303) so revoke/rotate/disable here can reach the credential the proxy
+    # actually authenticates. NULL = legacy key that never authenticated at the proxy.
+    api_key_id = Column(
+        Integer, ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class TokenUsage(Base):
@@ -404,6 +548,9 @@ class TokenConversionRate(Base):
     """Per-provider-model cost rates used to convert LLM tokens into WaddleAI token accounting."""
 
     __tablename__ = "token_conversion_rates"
+    __table_args__ = (
+        UniqueConstraint("provider", "model", name="uq_token_conversion_rates_provider_model"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     provider = Column(String(100), nullable=False)
