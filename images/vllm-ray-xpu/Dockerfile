@@ -39,8 +39,8 @@ WORKDIR /tmp/neo
 # same versions as vLLM v0.32.0 docker/Dockerfile.xpu.
 # Base ships the kobuk-team PPA already; every package (Ubuntu + PPA) is pinned to the exact version the
 # digest-pinned base resolves via `apt-cache policy` (transitive deps follow from those pins).
-RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates=20260816ubuntu0.24.04.2 curl=8.5.0-2ubuntu10.16 \
-    libaio-dev=0.3.113-6build1.1 numactl=2.0.18-1ubuntu0.24.04.1 libsndfile1=1.2.2-1ubuntu5.24.04.1 libgl1=1.7.0-1build1 \
+RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates=20261130ubuntu0.24.04.1 curl=8.5.0-2ubuntu10.16 \
+    libaio-dev=0.3.113-6build1.1 numactl=2.0.18-1ubuntu0.24.04.1 libsndfile1=1.2.2-1ubuntu5.24.04.3 libgl1=1.7.0-1build1 \
     libsm6=2:1.2.3-1build3 libxext6=2:1.3.4-1build2 ffmpeg=7:6.1.1-3ubuntu5 \
     && while read -r _ url; do curl -fsSLO "$url"; done < /tmp/debs.sha256 \
     && while read -r sum url; do echo "${sum}  ${url##*/}"; done < /tmp/debs.sha256 | sha256sum -c - \
@@ -75,7 +75,7 @@ ENV VLLM_TARGET_DEVICE=xpu CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH=/o
     SETUPTOOLS_SCM_PRETEND_VERSION=${VLLM_VERSION}
 COPY build-requirements.txt /tmp/build-requirements.txt
 # hadolint ignore=DL3008
-RUN apt-get update -y && apt-get install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4 \
+RUN apt-get update -y && apt-get install -y --no-install-recommends git=1:2.43.0-1ubuntu7.5 \
     && rm -rf /var/lib/apt/lists/* \
     && uv pip install --no-cache --require-hashes --no-deps -r /tmp/build-requirements.txt
 WORKDIR /src/vllm

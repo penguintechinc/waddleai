@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from tests.e2e.conftest import _free_port
 
@@ -60,20 +61,38 @@ class _PostgresHandle:
     container_name: str
 
 
-def _wait_for_postgres(container_name: str, deadline_s: float) -> None:
-    """Poll ``pg_isready`` inside ``container_name`` until ready, or ``pytest.fail``."""
+def _wait_for_postgres(container_name: str, database_url: str, deadline_s: float) -> None:
+    """Poll ``pg_isready`` and confirm a real TCP login, or ``pytest.fail``."""
     deadline = time.time() + deadline_s
     last_output = ""
     check_argv = ["docker", "exec", container_name, "pg_isready", "-U", "waddleai"]
+    ready = False
     while time.time() < deadline:
         # Fixed argv, no shell, this process's own container name.
         result = subprocess.run(check_argv, capture_output=True, text=True, timeout=5)  # noqa: S603, S607
 
         if result.returncode == 0:
-            return
+            ready = True
+            break
         last_output = result.stdout + result.stderr
         time.sleep(1)
-    pytest.fail(f"Postgres container {container_name!r} never became ready: {last_output}")
+    if not ready:
+        pytest.fail(f"Postgres container {container_name!r} never became ready: {last_output}")
+
+    # pg_isready flips before the entrypoint init-script restart finishes; confirm a real TCP login.
+    last_err = ""
+    while time.time() < deadline:
+        eng = sa.create_engine(database_url)
+        try:
+            with eng.connect() as conn:
+                conn.execute(sa.text("SELECT 1"))
+            return
+        except sa.exc.OperationalError as exc:
+            last_err = str(exc)
+            time.sleep(1)
+        finally:
+            eng.dispose()
+    pytest.fail(f"Postgres container {container_name!r} never accepted TCP connections: {last_err}")
 
 
 def _bootstrap_schema(database_url: str) -> None:
@@ -136,7 +155,7 @@ def real_schema_db() -> Any:
 
     database_url = f"postgresql://waddleai:{password}@127.0.0.1:{port}/waddleai"
     try:
-        _wait_for_postgres(name, deadline_s=60.0)
+        _wait_for_postgres(name, database_url, deadline_s=60.0)
         _bootstrap_schema(database_url)
         yield _PostgresHandle(database_url=database_url, container_name=name)
     finally:
