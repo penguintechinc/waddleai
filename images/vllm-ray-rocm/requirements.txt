@@ -1115,9 +1115,9 @@ fastsafetensors==0.5.0 \
     --hash=sha256:dff56f2e405948404703c5e14ef349b9b613def88ffbe6542602c592cad6dd94 \
     --hash=sha256:f4bf63b147c430d23eb86693e80bf6484f3870d4b4c5671c3f1a34f45c37b3fa
     # via -r requirements.in
-filelock==4.2.9 \
-    --hash=sha256:96530b7c538d4ea08493ab067247aab7948c54d8cd622cce711c97cccc5d9896 \
-    --hash=sha256:a379c50a729e5b68c8519a4d26489f755d9769960a236ecd838190e2a78db2e9
+filelock==4.4.2 \
+    --hash=sha256:6387bd4d45630542a034e393a66e014c9b65a31c5f384b8bdbe383084d9ff55d \
+    --hash=sha256:e7b6e583ddc6ed5c6989122d4d01ce7b3f7a7fbcf1399397cb6a35b0bec849ce
     # via
     #   -r requirements.in
     #   datasets
