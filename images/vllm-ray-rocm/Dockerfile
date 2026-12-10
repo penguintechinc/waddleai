@@ -54,8 +54,8 @@ ENV VLLM_TARGET_DEVICE=rocm PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH} CARGO_HOME=/o
     PATH=/opt/cargo/bin:${PATH} SETUPTOOLS_SCM_PRETEND_VERSION=${VLLM_VERSION}
 COPY build-requirements.txt /tmp/build-requirements.txt
 # hadolint ignore=DL3008
-RUN apt-get update -y && apt-get install -y --no-install-recommends git=1:2.34.1-1ubuntu1.18 curl=7.81.0-1ubuntu1.30 \
-    ca-certificates=20260816ubuntu0.22.04.2 mold=1.0.3+dfsg-2 \
+RUN apt-get update -y && apt-get install -y --no-install-recommends git=1:2.34.1-1ubuntu1.20 curl=7.81.0-1ubuntu1.30 \
+    ca-certificates=20261130ubuntu0.22.04.1 mold=1.0.3+dfsg-2 \
     && rm -rf /var/lib/apt/lists/* \
     && uv pip install --no-cache --require-hashes --no-deps -r /tmp/build-requirements.txt
 WORKDIR /src/vllm
