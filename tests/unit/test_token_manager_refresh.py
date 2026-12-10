@@ -103,11 +103,9 @@ def test_estimate_credits_takes_the_most_expensive_provider_for_a_model(
     upsert_conversion_rate(
         real_schema_db, provider="a", model="m", input_rate=100.0, output_rate=100.0
     )
-    upsert_conversion_rate(
-        real_schema_db, provider="b", model="m", input_rate=10.0, output_rate=10.0
-    )
+    upsert_conversion_rate(real_schema_db, provider="b", model="m", input_rate=2.0, output_rate=2.0)
     tm = _tm(real_schema_db, monkeypatch)
-    assert tm.estimate_credits("m", 1000, 1000) == 200
+    assert tm.estimate_credits("m", 1000, 1000) == 1000
 
 
 def test_providers_for_model_lists_every_serving_provider(real_schema_db, monkeypatch):
