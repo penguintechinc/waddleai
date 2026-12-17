@@ -1,0 +1,561 @@
+syntax = "proto3";
+
+package waddleai.assistant.v1;
+
+// AssistantService exposes the versioned gRPC contract between wrapper clients
+// (hooks, MCP, LSP, CLI, hub-api) and the svc-assistant data-plane native host.
+// Standard gRPC health checking is exposed alongside this service via grpc.health.v1.
+service AssistantService {
+  // Processes an AI harness lifecycle hook event and returns recall context,
+  // diagnostics, doc-watch alerts, and optional block/allow guidance.
+  rpc HandleHook(HandleHookRequest) returns (HandleHookResponse);
+
+  // Executes a unified action across memories, tasks, notes, rules,
+  // proposals, packages, doc watches, handoffs, and pane activity.
+  rpc UniversalAction(UniversalActionRequest) returns (UniversalActionResponse);
+
+  // Provides Mem0-compatible memory operations scoped by tenant, team,
+  // workspace, and user UUIDs.
+  rpc Mem0Compat(Mem0CompatRequest) returns (Mem0CompatResponse);
+
+  // Evaluates a source or documentation file for diagnostics, hover context,
+  // code actions, rule matches, and doc-watch staleness.
+  rpc EvaluateDocument(EvaluateDocumentRequest) returns (EvaluateDocumentResponse);
+
+  // Returns an edge snapshot of active rules, doc watches, cross-pane
+  // activities, memories, packages, tasks, diagnostics, and handoffs.
+  rpc GetEdgeSnapshot(GetEdgeSnapshotRequest) returns (GetEdgeSnapshotResponse);
+
+  // Creates a structured context handoff between sessions, panes, or harnesses.
+  rpc CreateHandoff(CreateHandoffRequest) returns (CreateHandoffResponse);
+
+  // Runs lesson and skill distillation over recent workspace signals.
+  rpc RunDistillation(RunDistillationRequest) returns (RunDistillationResponse);
+
+  // Imports external memory records with sanitization and deduplication.
+  rpc ImportMemories(ImportMemoriesRequest) returns (ImportMemoriesResponse);
+
+  // Streams real-time workspace events (cross-pane activity, diagnostics,
+  // doc watches, rules, memories, packages, and handoffs) to subscribers.
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream AssistantEvent);
+}
+
+// Common tenant/team/workspace/session identity carried on every request.
+// All entity references are UUID public_ids; harness_kind uses HarnessKind codes.
+message RequestContext {
+  string tenant_id = 1;
+  string team_id = 2;
+  string workspace_id = 3;
+  string user_id = 4;
+  string session_id = 5;
+  string pane_id = 6;
+  int32 harness_kind = 7;
+  string workspace_root = 8;
+  string request_id = 9;
+}
+
+// Typed key/value attribute pair for structured hook/action metadata.
+message KeyValueEntry {
+  string key = 1;
+  string value = 2;
+}
+
+// Zero-based line and UTF-16 character offset matching LSP coordinates.
+message TextPosition {
+  uint32 line = 1;
+  uint32 character = 2;
+}
+
+// Inclusive-start, exclusive-end source span for diagnostics, hover, and edits.
+message TextRange {
+  TextPosition start = 1;
+  TextPosition end = 2;
+}
+
+// Single source text replacement emitted by a CodeAction.
+message TextEdit {
+  string file_path = 1;
+  TextRange range = 2;
+  string new_text = 3;
+}
+
+// Suggested quick-fix or refactoring action returned by document evaluation.
+message CodeAction {
+  string id = 1;
+  string title = 2;
+  string kind = 3;
+  bool is_preferred = 4;
+  repeated string diagnostic_ids = 5;
+  repeated TextEdit edits = 6;
+  string command_name = 7;
+  repeated string command_args = 8;
+  string rationale = 9;
+}
+
+// Rule or doc-watch diagnostic emitted during hook or document evaluation.
+message Diagnostic {
+  string id = 1;
+  string rule_id = 2;
+  string rule_code = 3;
+  string file_path = 4;
+  TextRange range = 5;
+  int32 severity_code = 6;
+  int32 domain_code = 7;
+  string source = 8;
+  string message = 9;
+  string rationale = 10;
+  repeated string tags = 11;
+  repeated CodeAction quick_fixes = 12;
+}
+
+// Contextual hover card surfaced for a symbol, rule match, or doc watch.
+message HoverInfo {
+  string title = 1;
+  string markdown_body = 2;
+  TextRange range = 3;
+  string rule_id = 4;
+  string rule_code = 5;
+  int32 severity_code = 6;
+  repeated string related_memory_ids = 7;
+  repeated string doc_watch_ids = 8;
+}
+
+// Active cross-pane activity snapshot emitted by concurrent wrapper panes.
+message PaneActivity {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string workspace_id = 4;
+  string session_id = 5;
+  string pane_id = 6;
+  string user_id = 7;
+  int32 harness_kind = 8;
+  int32 domain_code = 9;
+  string activity_kind = 10;
+  string summary = 11;
+  string active_file_path = 12;
+  string tool_name = 13;
+  string git_branch = 14;
+  repeated string touched_paths = 15;
+  int32 status_code = 16;
+  int64 occurred_at_unix_ms = 17;
+}
+
+// Governance or architectural rule enforced during evaluation and hooks.
+message RuleRecord {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string workspace_id = 4;
+  string code = 5;
+  string title = 6;
+  string description = 7;
+  string pattern_glob = 8;
+  string match_expression = 9;
+  int32 scope_code = 10;
+  int32 domain_code = 11;
+  int32 severity_code = 12;
+  int32 status_code = 13;
+  bool blocking = 14;
+  repeated string tags = 15;
+  int64 updated_at_unix_ms = 16;
+}
+
+// Distilled candidate rule awaiting review via ProposalStatusCode.
+message RuleProposal {
+  string id = 1;
+  string tenant_id = 2;
+  string workspace_id = 3;
+  string title = 4;
+  string rationale = 5;
+  string proposed_rule_code = 6;
+  string proposed_pattern_glob = 7;
+  string proposed_match_expression = 8;
+  int32 lesson_kind = 9;
+  int32 severity_code = 10;
+  int32 proposal_status = 11;
+  repeated string source_memory_ids = 12;
+  double confidence = 13;
+  int64 created_at_unix_ms = 14;
+}
+
+// Documentation watch tracking code globs against a target document path.
+message DocWatch {
+  string id = 1;
+  string tenant_id = 2;
+  string workspace_id = 3;
+  string title = 4;
+  string doc_path = 5;
+  repeated string watched_code_globs = 6;
+  string expected_section = 7;
+  int32 severity_code = 8;
+  int32 status_code = 9;
+  string last_doc_hash = 10;
+  string last_code_hash = 11;
+  bool is_stale = 12;
+  int64 last_verified_unix_ms = 13;
+}
+
+// Match result produced when a changed file triggers a DocWatch.
+message DocWatchHit {
+  string watch_id = 1;
+  string doc_path = 2;
+  string trigger_file_path = 3;
+  int32 severity_code = 4;
+  string reason = 5;
+  bool is_stale = 6;
+}
+
+// Persisted memory or distilled lesson record with scope/domain/status codes.
+message MemoryRecord {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string workspace_id = 4;
+  string user_id = 5;
+  int32 scope_code = 6;
+  int32 domain_code = 7;
+  int32 status_code = 8;
+  int32 lesson_kind = 9;
+  string title = 10;
+  string content = 11;
+  repeated string tags = 12;
+  repeated string file_refs = 13;
+  double relevance_score = 14;
+  uint32 recall_count = 15;
+  int64 created_at_unix_ms = 16;
+  int64 updated_at_unix_ms = 17;
+  bool sanitized = 18;
+}
+
+// Input item for bulk memory import.
+message MemoryImportItem {
+  string external_id = 1;
+  int32 scope_code = 2;
+  int32 domain_code = 3;
+  int32 lesson_kind = 4;
+  string title = 5;
+  string content = 6;
+  repeated string tags = 7;
+  repeated string file_refs = 8;
+  int64 created_at_unix_ms = 9;
+  repeated float embedding = 10;
+  string metadata_json = 11;
+}
+
+// Distilled reusable skill/rule bundle managed via PackageStatusCode.
+message SkillPackage {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string workspace_id = 4;
+  string slug = 5;
+  string name = 6;
+  string version = 7;
+  string summary = 8;
+  string instructions_markdown = 9;
+  int32 scope_code = 10;
+  int32 domain_code = 11;
+  int32 package_status = 12;
+  repeated string trigger_globs = 13;
+  repeated string source_memory_ids = 14;
+  repeated string rule_ids = 15;
+  int64 created_at_unix_ms = 16;
+  int64 updated_at_unix_ms = 17;
+}
+
+// Structured cross-session or cross-pane context handoff record.
+message HandoffRecord {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string workspace_id = 4;
+  string from_session_id = 5;
+  string to_session_id = 6;
+  string from_pane_id = 7;
+  string to_pane_id = 8;
+  int32 from_harness = 9;
+  int32 to_harness = 10;
+  int32 status_code = 11;
+  string title = 12;
+  string summary = 13;
+  repeated string open_files = 14;
+  repeated string next_steps = 15;
+  repeated string blocker_notes = 16;
+  repeated string task_ids = 17;
+  repeated string memory_ids = 18;
+  int64 created_at_unix_ms = 19;
+  int64 expires_at_unix_ms = 20;
+}
+
+// Kanban task item tracked for EA/TPM coordination.
+message TaskRecord {
+  string id = 1;
+  string tenant_id = 2;
+  string workspace_id = 3;
+  string title = 4;
+  string description = 5;
+  int32 task_status = 6;
+  int32 priority_code = 7;
+  int32 domain_code = 8;
+  string assignee_user_id = 9;
+  repeated string tags = 10;
+  repeated string linked_files = 11;
+  int64 created_at_unix_ms = 12;
+  int64 updated_at_unix_ms = 13;
+}
+
+// Structured workspace or decision note.
+message NoteRecord {
+  string id = 1;
+  string tenant_id = 2;
+  string workspace_id = 3;
+  string title = 4;
+  string body = 5;
+  int32 note_kind = 6;
+  int32 scope_code = 7;
+  int32 domain_code = 8;
+  int32 status_code = 9;
+  repeated string tags = 10;
+  int64 created_at_unix_ms = 11;
+  int64 updated_at_unix_ms = 12;
+}
+
+// Lifecycle hook request forwarded from a harness wrapper.
+message HandleHookRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string hook_event = 3;
+  string tool_name = 4;
+  string prompt_text = 5;
+  string active_file_path = 6;
+  repeated string changed_paths = 7;
+  string command_line = 8;
+  string tool_output_summary = 9;
+  uint32 token_budget = 10;
+  string git_branch = 11;
+  int64 timestamp_unix_ms = 12;
+  repeated KeyValueEntry metadata = 13;
+}
+
+// Lifecycle hook response returning recall context, warnings, and gate status.
+message HandleHookResponse {
+  bool allow = 1;
+  string block_reason = 2;
+  string injected_context = 3;
+  uint32 estimated_tokens = 4;
+  repeated string warnings = 5;
+  repeated MemoryRecord recalled_memories = 6;
+  repeated Diagnostic diagnostics = 7;
+  repeated DocWatchHit doc_watch_hits = 8;
+  repeated HandoffRecord active_handoffs = 9;
+  repeated TaskRecord suggested_tasks = 10;
+  repeated PaneActivity peer_activities = 11;
+}
+
+// Unified MCP/CLI action request across assistant resources.
+message UniversalActionRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string resource = 3;
+  string verb = 4;
+  string target_id = 5;
+  string query = 6;
+  int32 scope_code = 7;
+  int32 domain_code = 8;
+  int32 status_code = 9;
+  int32 priority_code = 10;
+  int32 kind_code = 11;
+  string title = 12;
+  string body = 13;
+  repeated string tags = 14;
+  repeated string file_refs = 15;
+  uint32 limit = 16;
+  uint32 offset = 17;
+  repeated KeyValueEntry attributes = 18;
+}
+
+// Unified action response containing typed results for the requested resource.
+message UniversalActionResponse {
+  bool ok = 1;
+  string summary = 2;
+  uint32 total_count = 3;
+  repeated MemoryRecord memories = 4;
+  repeated TaskRecord tasks = 5;
+  repeated NoteRecord notes = 6;
+  repeated RuleRecord rules = 7;
+  repeated RuleProposal proposals = 8;
+  repeated SkillPackage packages = 9;
+  repeated DocWatch doc_watches = 10;
+  repeated HandoffRecord handoffs = 11;
+  repeated PaneActivity activities = 12;
+}
+
+// Mem0 compatibility request for legacy MCP tool callers.
+message Mem0CompatRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string operation = 3;
+  string memory_id = 4;
+  string content = 5;
+  string query = 6;
+  int32 scope_code = 7;
+  int32 domain_code = 8;
+  repeated string tags = 9;
+  uint32 limit = 10;
+  repeated KeyValueEntry metadata = 11;
+}
+
+// Mem0 compatibility response carrying single or searched MemoryRecords.
+message Mem0CompatResponse {
+  bool ok = 1;
+  string message = 2;
+  MemoryRecord memory = 3;
+  repeated MemoryRecord memories = 4;
+}
+
+// Document evaluation request from LSP or pre-stop inspection hooks.
+message EvaluateDocumentRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string file_path = 3;
+  string language_id = 4;
+  string content = 5;
+  string content_sha256 = 6;
+  bool include_hover = 7;
+  TextPosition cursor = 8;
+  bool include_code_actions = 9;
+  bool check_doc_watches = 10;
+}
+
+// Document evaluation response with diagnostics, hover, code actions, and rules.
+message EvaluateDocumentResponse {
+  string file_path = 1;
+  repeated Diagnostic diagnostics = 2;
+  HoverInfo hover = 3;
+  repeated CodeAction code_actions = 4;
+  repeated RuleRecord matched_rules = 5;
+  repeated DocWatchHit doc_watch_hits = 6;
+  bool has_blocking_diagnostics = 7;
+  uint64 evaluation_ms = 8;
+}
+
+// Request for a consolidated edge snapshot for local wrapper/LSP caches.
+message GetEdgeSnapshotRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  uint32 activity_limit = 3;
+  uint32 memory_limit = 4;
+  uint32 diagnostic_limit = 5;
+  bool include_packages = 6;
+  bool include_handoffs = 7;
+}
+
+// Consolidated edge snapshot response with monotonic generation number.
+message GetEdgeSnapshotResponse {
+  int64 snapshot_unix_ms = 1;
+  uint64 generation = 2;
+  repeated RuleRecord rules = 3;
+  repeated DocWatch doc_watches = 4;
+  repeated PaneActivity recent_activities = 5;
+  repeated MemoryRecord pinned_memories = 6;
+  repeated SkillPackage active_packages = 7;
+  repeated HandoffRecord active_handoffs = 8;
+  repeated TaskRecord open_tasks = 9;
+  repeated Diagnostic active_diagnostics = 10;
+}
+
+// Request to create a context handoff between panes or sessions.
+message CreateHandoffRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string to_session_id = 3;
+  string to_pane_id = 4;
+  int32 to_harness = 5;
+  string title = 6;
+  string summary = 7;
+  repeated string open_files = 8;
+  repeated string next_steps = 9;
+  repeated string blocker_notes = 10;
+  repeated string task_ids = 11;
+  repeated string memory_ids = 12;
+  int64 ttl_seconds = 13;
+}
+
+// Created handoff response.
+message CreateHandoffResponse {
+  HandoffRecord handoff = 1;
+}
+
+// Request to trigger lesson and skill package distillation.
+message RunDistillationRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  int32 domain_code = 3;
+  int32 scope_code = 4;
+  uint32 lookback_hours = 5;
+  uint32 min_signal_count = 6;
+  bool dry_run = 7;
+  bool auto_propose_rules = 8;
+}
+
+// Distillation run summary containing generated memories, packages, and proposals.
+message RunDistillationResponse {
+  string run_id = 1;
+  uint32 examined_events = 2;
+  repeated MemoryRecord distilled_memories = 3;
+  repeated SkillPackage candidate_packages = 4;
+  repeated RuleProposal rule_proposals = 5;
+  int64 completed_at_unix_ms = 6;
+}
+
+// Bulk memory import request.
+message ImportMemoriesRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string source_name = 3;
+  bool dry_run = 4;
+  bool deduplicate = 5;
+  repeated MemoryImportItem items = 6;
+}
+
+// Bulk memory import result with examined, imported, skipped, and rejected counts.
+message ImportMemoriesResponse {
+  uint32 examined_count = 1;
+  uint32 imported_count = 2;
+  uint32 skipped_duplicate_count = 3;
+  uint32 rejected_count = 4;
+  repeated string errors = 5;
+  repeated MemoryRecord imported_memories = 6;
+}
+
+// Server-streaming subscription request for live workspace events.
+message SubscribeEventsRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  repeated int32 event_kinds = 3;
+  int64 since_unix_ms = 4;
+  bool include_all_panes = 5;
+}
+
+// Real-time event emitted on the SubscribeEvents stream.
+message AssistantEvent {
+  string api_version = 1;
+  string event_id = 2;
+  int64 sequence = 3;
+  int64 occurred_at_unix_ms = 4;
+  string workspace_id = 5;
+  string session_id = 6;
+  string pane_id = 7;
+  oneof payload {
+    PaneActivity pane_activity = 10;
+    Diagnostic diagnostic = 11;
+    DocWatchHit doc_watch_hit = 12;
+    RuleRecord rule_updated = 13;
+    RuleProposal proposal_updated = 14;
+    MemoryRecord memory_updated = 15;
+    SkillPackage package_updated = 16;
+    HandoffRecord handoff_created = 17;
+    TaskRecord task_updated = 18;
+  }
+}

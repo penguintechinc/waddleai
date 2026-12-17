@@ -1,0 +1,153 @@
+//! Strongly-typed UUID `public_id` newtypes used across API, gRPC, UDS, and
+//! storage boundaries (never raw strings as PK/FK or cross-boundary IDs).
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Error returned when parsing a UUID public identifier fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EntityIdError {
+    /// Supplied string was empty where a UUID was required.
+    #[error("missing required {kind} UUID")]
+    Missing {
+        /// Logical entity identifier type name.
+        kind: &'static str,
+    },
+    /// Supplied string was not a valid UUID.
+    #[error("invalid {kind} UUID {value:?}: {reason}")]
+    Invalid {
+        /// Logical entity identifier type name.
+        kind: &'static str,
+        /// Raw input string.
+        value: String,
+        /// Underlying UUID parse error message.
+        reason: String,
+    },
+}
+
+macro_rules! define_uuid_id {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident($kind_label:literal);
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            /// Generates a new random UUIDv4 identifier.
+            pub fn new_v4() -> Self {
+                Self(Uuid::new_v4())
+            }
+
+            /// Wraps an existing [`Uuid`].
+            pub const fn from_uuid(id: Uuid) -> Self {
+                Self(id)
+            }
+
+            /// Returns the underlying [`Uuid`].
+            pub const fn as_uuid(self) -> Uuid {
+                self.0
+            }
+
+            /// Parses a non-empty UUID string into this typed identifier.
+            pub fn parse(raw: &str) -> Result<Self, EntityIdError> {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(EntityIdError::Missing { kind: $kind_label });
+                }
+                Uuid::parse_str(trimmed)
+                    .map(Self)
+                    .map_err(|err| EntityIdError::Invalid {
+                        kind: $kind_label,
+                        value: raw.to_string(),
+                        reason: err.to_string(),
+                    })
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl From<Uuid> for $name {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+
+        impl From<$name> for Uuid {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = EntityIdError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+    };
+}
+
+define_uuid_id! {
+    /// Generic entity `public_id` UUID exposed across API/gRPC boundaries.
+    pub struct PublicId("public_id");
+}
+
+define_uuid_id! {
+    /// Tenant `public_id` UUID (hard isolation boundary on every query and call).
+    pub struct TenantId("tenant_id");
+}
+
+define_uuid_id! {
+    /// Team / Organizational Unit `public_id` UUID.
+    pub struct TeamId("team_id");
+}
+
+define_uuid_id! {
+    /// Workspace `public_id` UUID.
+    pub struct WorkspaceId("workspace_id");
+}
+
+define_uuid_id! {
+    /// Tokenized user `public_id` UUID (no raw PII crosses outside the API boundary).
+    pub struct UserId("user_id");
+}
+
+define_uuid_id! {
+    /// WASM bundle `public_id` UUID.
+    pub struct BundleId("bundle_id");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_rejects_uuids() {
+        let tid = TenantId::new_v4();
+        let parsed = TenantId::parse(&tid.to_string()).unwrap();
+        assert_eq!(tid, parsed);
+
+        assert!(matches!(
+            TenantId::parse(""),
+            Err(EntityIdError::Missing { kind: "tenant_id" })
+        ));
+        assert!(matches!(
+            TenantId::parse("not-a-uuid"),
+            Err(EntityIdError::Invalid {
+                kind: "tenant_id",
+                ..
+            })
+        ));
+    }
+}

@@ -1,0 +1,130 @@
+{{/*
+CiliumNetworkPolicy for svc-assistant (NEVER plain NetworkPolicy).
+Selecting the svc-assistant endpoint with both ingress and egress rules puts it
+in default-deny for both directions; only the explicit flows below are allowed:
+  - Ingress :50055 (gRPC)    ONLY from WaddleAI proxy and management pods
+  - Ingress :9090  (metrics) ONLY from monitoring/Prometheus pods
+  - Egress  :53    (DNS)     ONLY to kube-dns in kube-system
+  - Egress  :5432  (PG)      ONLY to Postgres pods
+  - Egress  :6379  (Valkey)  ONLY to Valkey pods
+  - Egress  :4317/4318       ONLY to OTLP collector pods
+  - Egress  :8080  (upstream) ONLY to svc-gateway (Foundation D43)
+Plus mirror egress policies letting proxy and management reach svc-assistant:50055.
+*/}}
+{{- if and .Values.svcAssistant.enabled .Values.svcAssistant.cilium.enabled -}}
+{{- $ns := .Values.namespace -}}
+{{- $sa := .Values.svcAssistant -}}
+{{- $t := .Values.cilium.topology -}}
+{{- $fullname := printf "%s-svc-assistant" (include "waddleai.fullname" .) -}}
+{{- $gwNs := default $ns $sa.cilium.egress.svcGateway.namespace -}}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: svc-assistant
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.aiproxy | nindent 12 }}
+        - matchLabels:
+            {{- toYaml $t.selectors.management | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $sa.service.grpcPort | quote }}
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $sa.cilium.monitoring.selector }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            "k8s:io.kubernetes.pod.namespace": {{ $sa.cilium.monitoring.namespace | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $sa.service.metricsPort | quote }}
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            "k8s:k8s-app": kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.postgres | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $t.postgresPort | quote }}
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.valkey | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $t.valkeyPort | quote }}
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $sa.cilium.egress.otlp.selector }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            "k8s:io.kubernetes.pod.namespace": {{ $sa.cilium.egress.otlp.namespace | quote }}
+      toPorts:
+        - ports:
+            {{- range $sa.cilium.egress.otlp.ports }}
+            - port: {{ . | quote }}
+              protocol: TCP
+            {{- end }}
+    - toEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $sa.cilium.egress.svcGateway.selector }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            "k8s:io.kubernetes.pod.namespace": {{ $gwNs | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $sa.cilium.egress.svcGateway.port | quote }}
+              protocol: TCP
+---
+# Mirror egress policy: allow WaddleAI proxy and management pods to dial
+# svc-assistant on :50055 under namespace default-deny egress.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $fullname }}-allow-callers-egress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - proxy
+          - management
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            {{- include "waddleai.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: svc-assistant
+      toPorts:
+        - ports:
+            - port: {{ $sa.service.grpcPort | quote }}
+              protocol: TCP
+{{- end }}
