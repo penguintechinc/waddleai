@@ -1,0 +1,51 @@
+package penguin:aa-app@1.0.0;
+
+/// Minimal core host primitives (`penguin:core`): clock, structured telemetry, feature flags.
+/// Zero raw DB, zero network, zero host filesystem, zero PII.
+interface core {
+    /// Returns current UTC Unix timestamp in milliseconds.
+    now-unix-ms: func() -> s64;
+
+    /// Emits a structured PII-free log event.
+    log: func(level: string, message: string, fields-json: string);
+
+    /// Increments an OpenTelemetry counter.
+    metric-inc: func(name: string, value: u64, labels-json: string);
+
+    /// Evaluates a PostHog feature flag (fail-closed `false` if unseen/unreachable).
+    get-flag: func(flag-key: string) -> bool;
+}
+
+/// Broker-mediated tool invocation (`penguin:tool`).
+/// App bundles interact with service bundles exclusively through granted `aa:*` tools.
+interface tool {
+    /// Invokes a granted `aa:*` tool on the target service bundle.
+    call-tool: func(tool-name: string, args-json: string) -> result<string, string>;
+}
+
+/// Guest export: AA workflow orchestration hooks ("the what, why, and when").
+interface workflow {
+    /// Routes harness lifecycle hook events (`UserPromptSubmit`, `PostToolUse`, `Stop`, `SubagentCrash`).
+    hook-handle: func(event-json: string) -> result<string, string>;
+
+    /// Infers Kanban task status transitions from turn activity and applies updates via `aa:task_*`.
+    sidecar-infer-task-status: func(turn-json: string) -> result<string, string>;
+
+    /// Orchestrates memory distillation clustering and candidate lesson synthesis via `aa:memory_*`.
+    distill-run: func(options-json: string) -> result<string, string>;
+
+    /// Generates a crash-recovery handoff and marks the interrupted task blocked via `aa:*` tools.
+    subagent-crash-recovery: func(crash-json: string) -> result<string, string>;
+
+    /// Evaluates changed files against active architectural rules and doc-watch patterns via `aa:rule_list`.
+    doc-watch-evaluate: func(eval-json: string) -> result<string, string>;
+}
+
+/// Foundation D21 `kind: app` world for Agentic Assistant (`svc-assistant`).
+/// Imports ONLY `core` (`penguin:core`) and `tool` (`penguin:tool`).
+world aa-app {
+    import core;
+    import tool;
+
+    export workflow;
+}

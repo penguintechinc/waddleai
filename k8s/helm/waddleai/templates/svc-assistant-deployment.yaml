@@ -1,0 +1,462 @@
+{{/*
+svc-assistant — Penguin Foundation v0.8 3-container data-plane Deployment
+(D1, D11, D12, D43, D57) plus dedicated ServiceAccount and optional PDB.
+
+Topology when svcAssistant.extensions.enabled=true:
+  - native    (main container, UID 10001): Rust gRPC data plane (:50055, :9090)
+  - broker    (native sidecar, UID 10002): authz, grants, bundle verify/compile,
+                                           in-pod egress proxy (D12), DB/Valkey
+  - wasm-host (native sidecar, UID 10003): untrusted WASM executor (D11/D57),
+                                           zero DB/secret env vars, zero SA token,
+                                           zero network egress
+
+UDS volume isolation (pair-scoped emptyDir mounts):
+  - uds-c-native-broker -> native, broker ONLY
+  - uds-b-broker-native -> broker, native ONLY
+  - uds-a-class-s       -> broker, wasm-host ONLY (D57 class S)
+  - uds-a-class-a       -> broker, wasm-host ONLY (D57 class A)
+*/}}
+{{- if .Values.svcAssistant.enabled -}}
+{{- $sa := .Values.svcAssistant -}}
+{{- $fullname := printf "%s-svc-assistant" (include "waddleai.fullname" .) -}}
+{{- $saName := default $fullname $sa.serviceAccount.name -}}
+{{- /* Foundation Privileged Split guard (§2, security C-2) */ -}}
+{{- if $sa.extensions.enabled -}}
+  {{- if $sa.podSecurity.hostNetwork -}}
+    {{- fail "svc-assistant: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with hostNetwork=true" -}}
+  {{- end -}}
+  {{- if $sa.podSecurity.privileged -}}
+    {{- fail "svc-assistant: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with privileged=true" -}}
+  {{- end -}}
+  {{- if gt (len $sa.podSecurity.addedCapabilities) 0 -}}
+    {{- fail (printf "svc-assistant: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with added capabilities (%v)" $sa.podSecurity.addedCapabilities) -}}
+  {{- end -}}
+  {{- if ne $sa.podSecurity.profile "standard" -}}
+    {{- fail (printf "svc-assistant: Foundation Privileged Split violation — extensions.enabled=true requires podSecurity.profile='standard' (got %q)" $sa.podSecurity.profile) -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $sa.service.type "ClusterIP" -}}
+  {{- fail (printf "svc-assistant: service.type must be 'ClusterIP' (got %q) — NodePort/LoadBalancer forbidden" $sa.service.type) -}}
+{{- end -}}
+{{- /* Resolve container images with global.imageRegistry + optional SHA256 digest */ -}}
+{{- $nativeImg := printf "%s:%s" $sa.native.image.repository $sa.native.image.tag -}}
+{{- if $sa.native.image.digest -}}
+  {{- $nativeImg = printf "%s@%s" $sa.native.image.repository $sa.native.image.digest -}}
+{{- end -}}
+{{- if .Values.global.imageRegistry -}}
+  {{- $nativeImg = printf "%s/%s" .Values.global.imageRegistry $nativeImg -}}
+{{- end -}}
+{{- $brokerImg := printf "%s:%s" $sa.broker.image.repository $sa.broker.image.tag -}}
+{{- if $sa.broker.image.digest -}}
+  {{- $brokerImg = printf "%s@%s" $sa.broker.image.repository $sa.broker.image.digest -}}
+{{- end -}}
+{{- if .Values.global.imageRegistry -}}
+  {{- $brokerImg = printf "%s/%s" .Values.global.imageRegistry $brokerImg -}}
+{{- end -}}
+{{- $wasmImg := printf "%s:%s" $sa.wasmHost.image.repository $sa.wasmHost.image.tag -}}
+{{- if $sa.wasmHost.image.digest -}}
+  {{- $wasmImg = printf "%s@%s" $sa.wasmHost.image.repository $sa.wasmHost.image.digest -}}
+{{- end -}}
+{{- if .Values.global.imageRegistry -}}
+  {{- $wasmImg = printf "%s/%s" .Values.global.imageRegistry $wasmImg -}}
+{{- end -}}
+{{- if $sa.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+  {{- with $sa.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  replicas: {{ $sa.replicaCount }}
+  strategy:
+    type: {{ $sa.strategy.type }}
+    {{- if eq $sa.strategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxSurge: {{ $sa.strategy.rollingUpdate.maxSurge }}
+      maxUnavailable: {{ $sa.strategy.rollingUpdate.maxUnavailable }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: svc-assistant
+  template:
+    metadata:
+      labels:
+        {{- include "waddleai.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: svc-assistant
+        penguin.io/pod-type: {{ $sa.podType | quote }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ $saName }}
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: {{ $sa.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if $sa.extensions.enabled }}
+      # Kubernetes native sidecars (restartPolicy: Always) start before and stop
+      # after `native` (Foundation §2 Operations).
+      initContainers:
+        - name: broker
+          restartPolicy: Always
+          image: {{ $brokerImg | quote }}
+          imagePullPolicy: {{ $sa.broker.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $sa.broker.uid }}
+            runAsGroup: {{ $sa.broker.gid }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: broker-health
+              containerPort: {{ $sa.broker.healthPort }}
+              protocol: TCP
+          env:
+            - name: PENGUIN_POD_TYPE
+              value: {{ $sa.podType | quote }}
+            {{- if $sa.egress.upstreamProxy }}
+            - name: PENGUIN_EGRESS_UPSTREAM_PROXY
+              value: {{ $sa.egress.upstreamProxy | quote }}
+            {{- end }}
+            - name: PENGUIN_CONFIG_CACHE_MAX_STALE_SECONDS
+              value: {{ $sa.broker.configCacheMaxStaleSeconds | quote }}
+            - name: PENGUIN_BROKER_HEALTH_PORT
+              value: {{ $sa.broker.healthPort | quote }}
+            - name: PENGUIN_UDS_C_PATH
+              value: {{ printf "%s/invoke.sock" $sa.uds.mounts.cNativeBroker | quote }}
+            - name: PENGUIN_UDS_B_PATH
+              value: {{ printf "%s/capabilities.sock" $sa.uds.mounts.bBrokerNative | quote }}
+            - name: PENGUIN_UDS_A_CLASS_S_PATH
+              value: {{ printf "%s/host.sock" $sa.uds.mounts.aClassS | quote }}
+            - name: PENGUIN_UDS_A_CLASS_A_PATH
+              value: {{ printf "%s/host.sock" $sa.uds.mounts.aClassA | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ printf "%s-broker" $sa.otel.serviceName | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $sa.otel.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ $sa.otel.protocol | quote }}
+            - name: POSTHOG_HOST
+              value: {{ $sa.posthog.host | quote }}
+            {{- range $flagKey, $flagVal := $sa.posthog.flags }}
+            - name: {{ printf "POSTHOG_FLAG_%s" ($flagKey | upper | replace "." "_" | replace "-" "_") }}
+              value: {{ $flagVal | quote }}
+            {{- end }}
+            {{- if $sa.broker.database.cfgRoSecret.secretName }}
+            - name: PENGUIN_PG_CFG_RO_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $sa.broker.database.cfgRoSecret.secretName }}
+                  key: {{ $sa.broker.database.cfgRoSecret.key }}
+                  optional: {{ $sa.broker.database.cfgRoSecret.optional }}
+            {{- end }}
+            {{- if $sa.broker.database.dataRwSecret.secretName }}
+            - name: PENGUIN_PG_DATA_RW_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $sa.broker.database.dataRwSecret.secretName }}
+                  key: {{ $sa.broker.database.dataRwSecret.key }}
+                  optional: {{ $sa.broker.database.dataRwSecret.optional }}
+            {{- end }}
+            {{- if $sa.broker.valkey.urlSecret.secretName }}
+            - name: PENGUIN_VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $sa.broker.valkey.urlSecret.secretName }}
+                  key: {{ $sa.broker.valkey.urlSecret.key }}
+                  optional: {{ $sa.broker.valkey.urlSecret.optional }}
+            {{- end }}
+            {{- if $sa.spiffe.enabled }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ printf "unix://%s/agent.sock" $sa.spiffe.workloadApiSocketDir | quote }}
+            {{- end }}
+            {{- range $k, $v := $sa.broker.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          # Broker probes check process-up ONLY (Foundation §2 architect H10) so
+          # broker readiness never depends on `native` or `wasm-host`.
+          startupProbe:
+            grpc:
+              port: {{ $sa.broker.healthPort }}
+            initialDelaySeconds: {{ $sa.broker.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ $sa.broker.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ $sa.broker.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ $sa.broker.probes.startup.failureThreshold }}
+          readinessProbe:
+            grpc:
+              port: {{ $sa.broker.healthPort }}
+              service: {{ $sa.broker.probes.readiness.service | quote }}
+            initialDelaySeconds: {{ $sa.broker.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ $sa.broker.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ $sa.broker.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ $sa.broker.probes.readiness.failureThreshold }}
+          livenessProbe:
+            grpc:
+              port: {{ $sa.broker.healthPort }}
+            initialDelaySeconds: {{ $sa.broker.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ $sa.broker.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ $sa.broker.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ $sa.broker.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml $sa.broker.resources | nindent 12 }}
+          volumeMounts:
+            - name: uds-c-native-broker
+              mountPath: {{ $sa.uds.mounts.cNativeBroker }}
+            - name: uds-b-broker-native
+              mountPath: {{ $sa.uds.mounts.bBrokerNative }}
+            - name: uds-a-class-s
+              mountPath: {{ $sa.uds.mounts.aClassS }}
+            - name: uds-a-class-a
+              mountPath: {{ $sa.uds.mounts.aClassA }}
+            - name: broker-tmp
+              mountPath: /tmp
+            {{- if $sa.spiffe.enabled }}
+            - name: spire-agent-socket
+              mountPath: {{ $sa.spiffe.workloadApiSocketDir }}
+              readOnly: true
+            {{- end }}
+        # Untrusted WASM host (D11, D57):
+        # - ZERO DB/secret/token/SPIRE env vars
+        # - ZERO service account token (automountServiceAccountToken: false)
+        # - ZERO startupProbe/readinessProbe gating `native` (P9: native readiness
+        #   is independent of wasm-host; a wasm-host crash never blocks native)
+        # - Mounts ONLY uds-a-class-s and uds-a-class-a (never uds-c or uds-b)
+        - name: wasm-host
+          restartPolicy: Always
+          image: {{ $wasmImg | quote }}
+          imagePullPolicy: {{ $sa.wasmHost.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $sa.wasmHost.uid }}
+            runAsGroup: {{ $sa.wasmHost.gid }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: PENGUIN_UDS_A_CLASS_S_PATH
+              value: {{ printf "%s/host.sock" $sa.uds.mounts.aClassS | quote }}
+            - name: PENGUIN_UDS_A_CLASS_A_PATH
+              value: {{ printf "%s/host.sock" $sa.uds.mounts.aClassA | quote }}
+            - name: PENGUIN_WASM_CLASS_S_UID
+              value: {{ $sa.wasmHost.classSUid | quote }}
+            - name: PENGUIN_WASM_CLASS_A_UID
+              value: {{ $sa.wasmHost.classAUid | quote }}
+            - name: PENGUIN_WASM_MAX_MEMORY_BYTES
+              value: {{ $sa.wasmHost.wasmtime.maxMemoryBytes | quote }}
+            - name: PENGUIN_WASM_FUEL_LIMIT
+              value: {{ $sa.wasmHost.wasmtime.fuelLimit | quote }}
+            - name: PENGUIN_WASM_EPOCH_TICK_MS
+              value: {{ $sa.wasmHost.wasmtime.epochTickMs | quote }}
+          resources:
+            {{- toYaml $sa.wasmHost.resources | nindent 12 }}
+          volumeMounts:
+            - name: uds-a-class-s
+              mountPath: {{ $sa.uds.mounts.aClassS }}
+            - name: uds-a-class-a
+              mountPath: {{ $sa.uds.mounts.aClassA }}
+            - name: wasm-host-tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: native
+          image: {{ $nativeImg | quote }}
+          imagePullPolicy: {{ $sa.native.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $sa.native.uid }}
+            runAsGroup: {{ $sa.native.gid }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: grpc
+              containerPort: {{ $sa.service.grpcPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ $sa.service.metricsPort }}
+              protocol: TCP
+          env:
+            - name: PENGUIN_POD_TYPE
+              value: {{ $sa.podType | quote }}
+            - name: PENGUIN_EXTENSIONS_ENABLED
+              value: {{ $sa.extensions.enabled | quote }}
+            - name: GRPC_PORT
+              value: {{ $sa.service.grpcPort | quote }}
+            - name: METRICS_PORT
+              value: {{ $sa.service.metricsPort | quote }}
+            {{- if $sa.extensions.enabled }}
+            - name: PENGUIN_UDS_C_PATH
+              value: {{ printf "%s/invoke.sock" $sa.uds.mounts.cNativeBroker | quote }}
+            - name: PENGUIN_UDS_B_PATH
+              value: {{ printf "%s/capabilities.sock" $sa.uds.mounts.bBrokerNative | quote }}
+            {{- end }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ $sa.otel.serviceName | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $sa.otel.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ $sa.otel.protocol | quote }}
+            - name: POSTHOG_HOST
+              value: {{ $sa.posthog.host | quote }}
+            {{- range $flagKey, $flagVal := $sa.posthog.flags }}
+            - name: {{ printf "POSTHOG_FLAG_%s" ($flagKey | upper | replace "." "_" | replace "-" "_") }}
+              value: {{ $flagVal | quote }}
+            {{- end }}
+            {{- if $sa.spiffe.enabled }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ printf "unix://%s/agent.sock" $sa.spiffe.workloadApiSocketDir | quote }}
+            {{- end }}
+            {{- range $k, $v := $sa.native.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          # Native gRPC health probes (grpc.health.v1); readiness is strictly
+          # independent of `wasm-host` (Foundation §2, P9).
+          startupProbe:
+            grpc:
+              port: {{ $sa.service.grpcPort }}
+            initialDelaySeconds: {{ $sa.native.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ $sa.native.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ $sa.native.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ $sa.native.probes.startup.failureThreshold }}
+          readinessProbe:
+            grpc:
+              port: {{ $sa.service.grpcPort }}
+              service: {{ $sa.native.probes.readiness.service | quote }}
+            initialDelaySeconds: {{ $sa.native.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ $sa.native.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ $sa.native.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ $sa.native.probes.readiness.failureThreshold }}
+          livenessProbe:
+            grpc:
+              port: {{ $sa.service.grpcPort }}
+            initialDelaySeconds: {{ $sa.native.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ $sa.native.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ $sa.native.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ $sa.native.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml $sa.native.resources | nindent 12 }}
+          volumeMounts:
+            - name: native-tmp
+              mountPath: /tmp
+            {{- if $sa.extensions.enabled }}
+            - name: uds-c-native-broker
+              mountPath: {{ $sa.uds.mounts.cNativeBroker }}
+            - name: uds-b-broker-native
+              mountPath: {{ $sa.uds.mounts.bBrokerNative }}
+            {{- end }}
+            {{- if $sa.spiffe.enabled }}
+            - name: spire-agent-socket
+              mountPath: {{ $sa.spiffe.workloadApiSocketDir }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: native-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        {{- if $sa.extensions.enabled }}
+        - name: uds-c-native-broker
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $sa.uds.sizeLimit }}
+        - name: uds-b-broker-native
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $sa.uds.sizeLimit }}
+        - name: uds-a-class-s
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $sa.uds.sizeLimit }}
+        - name: uds-a-class-a
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $sa.uds.sizeLimit }}
+        - name: broker-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: wasm-host-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        {{- end }}
+        {{- if $sa.spiffe.enabled }}
+        - name: spire-agent-socket
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
+        {{- end }}
+      {{- with $sa.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sa.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sa.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and $sa.pdb.enabled (gt (int $sa.replicaCount) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  minAvailable: {{ $sa.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: svc-assistant
+{{- end }}
+{{- end }}

@@ -1,0 +1,34 @@
+schema_version: 2
+component: aa-app
+kind: app
+target: svc-assistant
+version: 0.1.0
+feature_flag: waddleai.app.aa
+wit_package: penguin:aa-app@1.0.0
+wit_world: aa-app
+
+artifact:
+  path: aa-app.wasm
+  sha256: "633c7de8a00454ce20dcd87b6257d421df6c8981ab3827942e4f749b6d63fbbf"
+
+# Strictly tool.call:aa:* permissions only — zero DB, zero network, zero host files, zero PII.
+permissions:
+  - id: tool.call:aa:*
+    justification: Invokes aa-service exported tools (aa:memory_*, aa:task_*, aa:handoff_*, aa:graph_*, aa:rule_list) via penguin:tool.
+
+workflow_hooks:
+  - name: hook.handle
+    export: penguin:aa-app/workflow#hook-handle
+    description: Routes harness lifecycle hooks (UserPromptSubmit, PostToolUse, Stop, SubagentCrash).
+  - name: sidecar.infer_task_status
+    export: penguin:aa-app/workflow#sidecar-infer-task-status
+    description: Infers Kanban status transitions from turn activity and applies updates via aa:task_*.
+  - name: distill.run
+    export: penguin:aa-app/workflow#distill-run
+    description: Clusters high-signal memories via token-Jaccard and synthesizes lessons via aa:memory_*.
+  - name: subagent.crash_recovery
+    export: penguin:aa-app/workflow#subagent-crash-recovery
+    description: Marks interrupted task blocked, creates handoff, and records recovery note via aa:*.
+  - name: doc_watch.evaluate
+    export: penguin:aa-app/workflow#doc-watch-evaluate
+    description: Evaluates changed workspace paths against active rules via aa:rule_list.

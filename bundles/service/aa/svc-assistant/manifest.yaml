@@ -1,0 +1,50 @@
+schema_version: 2
+component: aa-service
+kind: service
+target: svc-assistant
+version: 0.1.0
+feature_flag: waddleai.service.aa
+wit_package: penguin:aa-service@1.0.0
+wit_world: aa-service
+entrypoint: penguin:aa-service/tool-provider#invoke-tool
+
+artifact:
+  path: aa-service.wasm
+  sha256: "e6d271f8cc0335ebc766d5dfeea84d9f22fdcb8ec7c8694efd37c8dd65ee146e"
+
+permissions:
+  - id: db.table.read_write
+    tables:
+      - aa_memories
+      - aa_boards
+      - aa_tasks
+      - aa_handoffs
+      - aa_rules
+      - aa_lessons
+      - aa_graph_nodes
+      - aa_graph_edges
+    justification: Broker-mediated typed table access with mandatory tenant RLS (`SET LOCAL`) for EA, TPM, and DEV state.
+  - id: storage.kv
+    justification: Caches per-repository manifest SHA-256 digests for incremental DEV graph scans.
+  - id: llm.egress
+    via: svc-gateway
+    justification: Generates text embeddings and bounded completions strictly via declared `svc-gateway` egress.
+  - id: identity.caller
+    justification: Reads opaque caller UUIDs and OIDC scopes (zero PII).
+  - id: telemetry.otel
+    justification: Emits OpenTelemetry logs, counters, and latency histograms.
+
+exported_tools:
+  - { name: aa:memory_recall, required_scope: aa:read, returns_pii: false }
+  - { name: aa:memory_save, required_scope: aa:write, returns_pii: false }
+  - { name: aa:memory_forget, required_scope: aa:write, returns_pii: false }
+  - { name: aa:board_list, required_scope: aa:read, returns_pii: false }
+  - { name: aa:task_list, required_scope: aa:read, returns_pii: false }
+  - { name: aa:task_create, required_scope: aa:write, returns_pii: false }
+  - { name: aa:task_update, required_scope: aa:write, returns_pii: false }
+  - { name: aa:handoff_create, required_scope: aa:write, returns_pii: false }
+  - { name: aa:handoff_claim, required_scope: aa:write, returns_pii: false }
+  - { name: aa:graph_query, required_scope: aa:read, returns_pii: false }
+  - { name: aa:graph_scan, required_scope: aa:write, returns_pii: false }
+  - { name: aa:rule_list, required_scope: aa:read, returns_pii: false }
+  - { name: aa:status, required_scope: aa:read, returns_pii: false }

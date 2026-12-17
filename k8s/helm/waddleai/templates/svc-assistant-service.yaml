@@ -1,0 +1,61 @@
+{{/*
+ClusterIP + headless Services for svc-assistant.
+  - ClusterIP: standard in-cluster service address for :50055 (gRPC) and :9090 (metrics).
+  - Headless (clusterIP: None): DNS returns every Ready pod IP so tonic gRPC
+    client-side load balancers distribute HTTP/2 streams across replicas.
+NO NodePort, HostPort, or LoadBalancer.
+*/}}
+{{- if .Values.svcAssistant.enabled -}}
+{{- $sa := .Values.svcAssistant -}}
+{{- $fullname := printf "%s-svc-assistant" (include "waddleai.fullname" .) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: grpc
+      port: {{ $sa.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+    - name: metrics
+      port: {{ $sa.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "waddleai.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-headless
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  ports:
+    - name: grpc
+      port: {{ $sa.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+    - name: metrics
+      port: {{ $sa.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "waddleai.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+{{- end }}

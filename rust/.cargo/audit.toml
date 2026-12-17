@@ -5,4 +5,6 @@
 # sqlx 0.9.x only enables the `postgres` feature in this workspace (`sqlite` /
 # `sqlx-sqlite` is not enabled), so `libsqlite3-sys 0.37.0` is an uncompiled
 # optional dependency in Cargo.lock capped `<0.38.0` by `sqlx-sqlite 0.9.x`.
-ignore = ["RUSTSEC-2026-0459"]
+# curve25519-dalek 4.1.3 AVX-512 bug (RUSTSEC-2026-0620) requires nightly rustc
+# and is unreachable on pinned stable 1.98.0.
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2026-0620"]

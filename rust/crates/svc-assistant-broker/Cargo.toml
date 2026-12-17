@@ -1,0 +1,31 @@
+[package]
+name = "svc-assistant-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Penguin Foundation v0.8 Container 2 (broker): authz/grant cache, Ed25519/SHA-256 bundle verification, PostHog flag gate, tenant-scoped AA storage, UDS-C/A/B mediation"
+
+[[bin]]
+name = "svc-assistant-broker"
+path = "src/main.rs"
+
+[dependencies]
+aa-protocol = { path = "../aa-protocol", version = "=0.1.0" }
+async-trait = "=0.1.92"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "=4.6.6", features = ["derive", "env"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
+hex = "=0.4.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal", "fs"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "fmt", "env-filter", "std"] }
+uuid = { version = "=1.29.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+svc-assistant-wasm-host = { path = "../svc-assistant-wasm-host", version = "=0.1.0" }
+tempfile = "=3.27.0"

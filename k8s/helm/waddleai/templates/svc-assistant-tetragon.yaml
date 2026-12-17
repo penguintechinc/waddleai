@@ -1,0 +1,100 @@
+{{/*
+Tetragon TracingPolicyNamespaced for svc-assistant (enforced Sigkill; never
+observe-only, never cluster-scoped).
+  1. Pod-wide binary exec allowlist: permits ONLY the exact declared Rust
+     binaries for `native` (and `broker` + `wasm-host` when extensions.enabled).
+  2. Strictest `wasm-host` confinement (when extensions.enabled=true):
+     - Once `wasm-host` is running, any exec of any binary other than its own
+       single binary is immediately killed (Sigkill).
+     - Any non-AF_UNIX socket() call (domain != 1) from `wasm-host` is
+       immediately killed (Sigkill), enforcing zero network egress inside the
+       shared pod network namespace (Foundation §2).
+*/}}
+{{- if and .Values.svcAssistant.enabled .Values.svcAssistant.tetragon.enabled -}}
+{{- $sa := .Values.svcAssistant -}}
+{{- $fullname := printf "%s-svc-assistant" (include "waddleai.fullname" .) -}}
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: {{ $fullname }}-exec-allowlist
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: svc-assistant
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "NotIn"
+              values:
+                - {{ $sa.native.binaryPath | quote }}
+                {{- if $sa.extensions.enabled }}
+                - {{ $sa.broker.binaryPath | quote }}
+                - {{ $sa.wasmHost.binaryPath | quote }}
+                {{- end }}
+          matchActions:
+            - action: Sigkill
+{{- if $sa.extensions.enabled }}
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: {{ $fullname }}-wasm-host-confinement
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: svc-assistant
+    penguin.io/pod-type: {{ $sa.podType | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: svc-assistant
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - {{ $sa.wasmHost.binaryPath | quote }}
+          matchArgs:
+            - index: 0
+              operator: "NotIn"
+              values:
+                - {{ $sa.wasmHost.binaryPath | quote }}
+          matchActions:
+            - action: Sigkill
+    - call: "sys_socket"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - {{ $sa.wasmHost.binaryPath | quote }}
+          matchArgs:
+            - index: 0
+              operator: "NotEqual"
+              values:
+                - "1" # AF_UNIX only; kill any AF_INET / AF_INET6 / AF_NETLINK socket
+          matchActions:
+            - action: Sigkill
+{{- end }}
+{{- end }}

@@ -1,0 +1,397 @@
+schema_version: 2
+id: aa-service
+name: Agentic Assistant Service Bundle
+kind: service
+publisher: penguintechinc
+version: 0.1.0
+license: AGPL-3.0-only
+feature_flag: waddleai.service.aa
+target: svc-assistant
+language: rust
+execution_model: wasi-component
+wit_package: penguin:aa-service@1.0.0
+wit_world: aa-service
+
+artifact:
+  path: svc-assistant/aa-service.wasm
+  sha256: "e6d271f8cc0335ebc766d5dfeea84d9f22fdcb8ec7c8694efd37c8dd65ee146e"
+
+limits:
+  timeout_ms: 10000
+  memory_mb: 64
+  egress_rps: 20
+
+egress:
+  - target: svc-gateway
+    purpose: declared LLM embedding and bounded completion egress
+
+schema:
+  rls_tenant_column: tenant_public_id
+  tables:
+    # Executive Assistant (EA)
+    - name: aa_memories
+      domain: ea
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: team_public_id, type: uuid, nullable: true }
+        - { name: scope_code, type: smallint, not_null: true }
+        - { name: domain_code, type: smallint, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: key, type: text, not_null: true }
+        - { name: title, type: text, not_null: true }
+        - { name: content, type: text, not_null: true }
+        - { name: content_hash, type: text, not_null: true }
+        - { name: embedding, type: "vector(768)", nullable: true }
+        - { name: recall_count, type: integer, not_null: true }
+        - { name: session_count, type: integer, not_null: true }
+        - { name: superseded_by_public_id, type: uuid, nullable: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    # Technical Program Manager (TPM)
+    - name: aa_boards
+      domain: tpm
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: team_public_id, type: uuid, nullable: true }
+        - { name: title, type: text, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    - name: aa_tasks
+      domain: tpm
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: board_public_id, type: uuid, nullable: true }
+        - { name: title, type: text, not_null: true }
+        - { name: description, type: text, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: priority_code, type: smallint, not_null: true }
+        - { name: touched_paths, type: jsonb, not_null: true }
+        - { name: completed_at_ms, type: bigint, nullable: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    - name: aa_handoffs
+      domain: tpm
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: task_public_id, type: uuid, nullable: true }
+        - { name: created_by_public_id, type: uuid, not_null: true }
+        - { name: claimed_by_public_id, type: uuid, nullable: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: summary, type: text, not_null: true }
+        - { name: next_steps, type: jsonb, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    - name: aa_rules
+      domain: tpm
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: domain_code, type: smallint, not_null: true }
+        - { name: severity_code, type: smallint, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: title, type: text, not_null: true }
+        - { name: pattern, type: text, not_null: true }
+        - { name: watched_globs, type: jsonb, not_null: true }
+        - { name: doc_targets, type: jsonb, not_null: true }
+        - { name: blocking, type: boolean, not_null: true }
+
+    - name: aa_lessons
+      domain: tpm
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: domain_code, type: smallint, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: title, type: text, not_null: true }
+        - { name: content, type: text, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    # Developer (DEV)
+    - name: aa_graph_nodes
+      domain: dev
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: repository, type: text, not_null: true }
+        - { name: node_kind, type: smallint, not_null: true }
+        - { name: name, type: text, not_null: true }
+        - { name: manifest_sha256, type: text, nullable: true }
+        - { name: summary, type: text, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    - name: aa_graph_edges
+      domain: dev
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: repository, type: text, not_null: true }
+        - { name: from_public_id, type: uuid, not_null: true }
+        - { name: to_public_id, type: uuid, not_null: true }
+        - { name: edge_kind, type: smallint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+exported_tools:
+  - name: aa:memory_recall
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1 }
+        query_embedding: { type: array, items: { type: number } }
+        scope_code: { type: integer }
+        domain_code: { type: integer }
+        limit: { type: integer, minimum: 1, maximum: 50 }
+    output_schema:
+      type: object
+      required: [items, count]
+      properties:
+        items: { type: array, items: { type: object } }
+        count: { type: integer }
+
+  - name: aa:memory_save
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [key, title, content]
+      properties:
+        key: { type: string, minLength: 1 }
+        title: { type: string }
+        content: { type: string, minLength: 1 }
+        scope_code: { type: integer }
+        domain_code: { type: integer }
+        embedding: { type: array, items: { type: number } }
+    output_schema:
+      type: object
+      required: [public_id, status_code, deduplicated, superseded_public_ids, content_hash]
+      properties:
+        public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        deduplicated: { type: boolean }
+        superseded_public_ids: { type: array, items: { type: string, format: uuid } }
+        content_hash: { type: string }
+
+  - name: aa:memory_forget
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [public_id]
+      properties:
+        public_id: { type: string, format: uuid }
+    output_schema:
+      type: object
+      required: [public_id, forgotten]
+      properties:
+        public_id: { type: string, format: uuid }
+        forgotten: { type: boolean }
+        status_code: { type: integer }
+
+  - name: aa:board_list
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        limit: { type: integer, minimum: 1, maximum: 200 }
+    output_schema:
+      type: object
+      required: [boards, count]
+      properties:
+        boards: { type: array, items: { type: object } }
+        count: { type: integer }
+
+  - name: aa:task_list
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        board_public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        include_aged_done: { type: boolean }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+    output_schema:
+      type: object
+      required: [tasks, count, aged_off_done_count]
+      properties:
+        tasks: { type: array, items: { type: object } }
+        count: { type: integer }
+        aged_off_done_count: { type: integer }
+
+  - name: aa:task_create
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1 }
+        description: { type: string }
+        board_public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        priority_code: { type: integer }
+        touched_paths: { type: array, items: { type: string } }
+    output_schema:
+      type: object
+      required: [public_id, title, status_code, priority_code]
+      properties:
+        public_id: { type: string, format: uuid }
+        title: { type: string }
+        status_code: { type: integer }
+        priority_code: { type: integer }
+
+  - name: aa:task_update
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [public_id]
+      properties:
+        public_id: { type: string, format: uuid }
+        title: { type: string }
+        description: { type: string }
+        status_code: { type: integer }
+        priority_code: { type: integer }
+        touched_paths: { type: array, items: { type: string } }
+    output_schema:
+      type: object
+      required: [public_id, status_code, priority_code]
+      properties:
+        public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        priority_code: { type: integer }
+
+  - name: aa:handoff_create
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [summary]
+      properties:
+        task_public_id: { type: string, format: uuid }
+        summary: { type: string, minLength: 1 }
+        next_steps: { type: array, items: { type: string } }
+    output_schema:
+      type: object
+      required: [public_id, status_code, summary]
+      properties:
+        public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        summary: { type: string }
+
+  - name: aa:handoff_claim
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [public_id]
+      properties:
+        public_id: { type: string, format: uuid }
+    output_schema:
+      type: object
+      required: [public_id, status_code, claimed_by_public_id]
+      properties:
+        public_id: { type: string, format: uuid }
+        status_code: { type: integer }
+        claimed_by_public_id: { type: string, format: uuid }
+
+  - name: aa:graph_query
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        repository: { type: string }
+        node_kind: { type: integer }
+        query: { type: string }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+    output_schema:
+      type: object
+      required: [nodes, edges, node_count, edge_count]
+      properties:
+        nodes: { type: array, items: { type: object } }
+        edges: { type: array, items: { type: object } }
+        node_count: { type: integer }
+        edge_count: { type: integer }
+
+  - name: aa:graph_scan
+    required_scope: aa:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [repository, manifests]
+      properties:
+        repository: { type: string, minLength: 1 }
+        force: { type: boolean }
+        manifests:
+          type: array
+          items:
+            type: object
+            required: [path, content]
+            properties:
+              path: { type: string }
+              content: { type: string }
+    output_schema:
+      type: object
+      required: [repository, manifests_checked, manifests_changed, skipped_unchanged]
+      properties:
+        repository: { type: string }
+        manifests_checked: { type: integer }
+        manifests_changed: { type: integer }
+        nodes_upserted: { type: integer }
+        edges_upserted: { type: integer }
+        skipped_unchanged: { type: boolean }
+
+  - name: aa:rule_list
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        domain_code: { type: integer }
+        severity_code: { type: integer }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+    output_schema:
+      type: object
+      required: [rules, count]
+      properties:
+        rules: { type: array, items: { type: object } }
+        count: { type: integer }
+
+  - name: aa:status
+    required_scope: aa:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required: [bundle, version, kind, tenant_public_id, counts, returns_pii]
+      properties:
+        bundle: { type: string }
+        version: { type: string }
+        kind: { type: string }
+        tenant_public_id: { type: string, format: uuid }
+        counts: { type: object }
+        returns_pii: { type: boolean }

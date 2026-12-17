@@ -1,0 +1,39 @@
+[package]
+name = "svc-assistant-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Penguin Foundation v0.8 Container 1 (native): Tonic gRPC-only AssistantService host, tenant-first JWT/SPIFFE auth interceptor, UDS-C client, UDS-B capability server, OTel + Prometheus metrics"
+
+[[bin]]
+name = "svc-assistant-native"
+path = "src/main.rs"
+
+[dependencies]
+aa-protocol = { path = "../aa-protocol", version = "=0.1.0" }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "=4.6.6", features = ["derive", "env"] }
+jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
+opentelemetry = { version = "=0.33.1", features = ["metrics", "trace"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "trace", "metrics", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry_sdk = { version = "=0.33.1", features = ["trace", "metrics"] }
+prometheus = { version = "=0.14.0", default-features = false }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal", "fs"] }
+tokio-stream = { version = "=0.1.19", features = ["net", "sync"] }
+# Tonic gRPC-only (NO axum, NO REST routes).
+tonic = { version = "=0.14.6", default-features = false, features = ["codegen", "channel", "server", "transport", "router"] }
+tonic-health = "=0.14.6"
+tower = { version = "=0.5.3", default-features = false, features = ["timeout", "util"] }
+tracing = "=0.1.44"
+tracing-opentelemetry = { version = "=0.34.0", default-features = false }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "fmt", "env-filter", "std"] }
+uuid = { version = "=1.29.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+svc-assistant-broker = { path = "../svc-assistant-broker", version = "=0.1.0" }
+svc-assistant-wasm-host = { path = "../svc-assistant-wasm-host", version = "=0.1.0" }
+tempfile = "=3.27.0"

@@ -1,0 +1,50 @@
+schema_version: 2
+id: aa-app
+name: Agentic Assistant App Bundle
+kind: app
+publisher: penguintechinc
+version: 0.1.0
+license: AGPL-3.0-only
+feature_flag: waddleai.app.aa
+target: svc-assistant
+language: rust
+execution_model: wasi-component
+wit_package: penguin:aa-app@1.0.0
+wit_world: aa-app
+
+artifact:
+  path: svc-assistant/aa-app.wasm
+  sha256: "633c7de8a00454ce20dcd87b6257d421df6c8981ab3827942e4f749b6d63fbbf"
+
+limits:
+  timeout_ms: 5000
+  memory_mb: 32
+  egress_rps: 0
+
+egress: []
+
+# Foundation D55: app bundles declare zero schemas or DDL.
+schema:
+  tables: []
+
+# Foundation D21 / D41 / D46: strictly tool.call:aa:* only (zero DB, zero network, zero host files, zero PII).
+permissions:
+  - id: tool.call:aa:*
+    justification: Orchestrates EA/TPM/DEV workflows exclusively via granted aa:* service bundle tools.
+
+workflow_hooks:
+  - name: hook.handle
+    export: penguin:aa-app/workflow#hook-handle
+    returns_pii: false
+  - name: sidecar.infer_task_status
+    export: penguin:aa-app/workflow#sidecar-infer-task-status
+    returns_pii: false
+  - name: distill.run
+    export: penguin:aa-app/workflow#distill-run
+    returns_pii: false
+  - name: subagent.crash_recovery
+    export: penguin:aa-app/workflow#subagent-crash-recovery
+    returns_pii: false
+  - name: doc_watch.evaluate
+    export: penguin:aa-app/workflow#doc-watch-evaluate
+    returns_pii: false

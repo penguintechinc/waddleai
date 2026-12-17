@@ -1708,3 +1708,245 @@ monitoring:
     enabled: true
     sidecarLabelKey: grafana_dashboard
     sidecarLabelValue: "1"
+
+# ==============================================================================
+# svc-assistant — Penguin Foundation v0.8 3-Container Data-Plane Pod
+# ==============================================================================
+# Opt-in (default enabled: false) so existing deployments are unaffected until
+# explicitly enabled. Implements the Foundation v0.8 3-container topology
+# (D1, D11, D12, D43, D57):
+#   - native    (UID 10001): Rust gRPC data plane (main container)
+#   - broker    (UID 10002): native sidecar — authz, grants, bundle verify/compile,
+#                            in-pod egress proxy (D12), Postgres/Valkey roles
+#   - wasm-host (UID 10003): native sidecar — untrusted WASM executor (class S +
+#                            class A isolated by UID/socket dir per D57), zero
+#                            DB/secret env vars, zero SA token, zero network egress
+svcAssistant:
+  # Master toggle. Keep false until ready to roll out svc-assistant.
+  enabled: false
+  replicaCount: 1
+  podType: "svc-assistant"
+
+  # Foundation v0.8 3-container extension topology.
+  # true  -> renders native + Kubernetes native sidecars (broker, wasm-host)
+  #          with pair-scoped emptyDir UDS volumes.
+  # false -> renders native container only (no sidecars, no UDS volumes).
+  extensions:
+    enabled: true
+
+  # RollingUpdate strategy safe at replicaCount: 1 (never maxSurge=0 + maxUnavailable=0).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+  terminationGracePeriodSeconds: 30
+
+  # Foundation Privileged Split guard (§2 security C-2):
+  # The Deployment template refuses extensions.enabled=true via Helm `fail` if
+  # hostNetwork, privileged, addedCapabilities, or profile != "standard" is set.
+  podSecurity:
+    profile: "standard"
+    hostNetwork: false
+    privileged: false
+    addedCapabilities: []
+
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+
+  # PodDisruptionBudget — disabled by default so single-replica alpha/beta/gamma
+  # environments never deadlock `kubectl drain`. Even when enabled, the template
+  # only renders a PDB when replicaCount > 1.
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+  # ClusterIP + headless Service only — NodePort/HostPort/LoadBalancer forbidden.
+  service:
+    type: ClusterIP
+    grpcPort: 50055
+    metricsPort: 9090
+
+  # Foundation D43: Helm chart default for PENGUIN_EGRESS_UPSTREAM_PROXY is
+  # svc-gateway with narrowed pod egress. Unset ("") is a documented choice
+  # allowed only when no bundle on this pod declares external egress.
+  egress:
+    upstreamProxy: "http://svc-gateway.waddleai.svc.cluster.local:8080"
+
+  # Mandatory OpenTelemetry OTLP exporter configuration (never hardcoded in app).
+  otel:
+    serviceName: "waddleai-svc-assistant"
+    endpoint: "http://otel-collector.monitoring:4317"
+    protocol: "grpc"
+
+  # PostHog feature flags — all default OFF until validated (critical-rules.md, D15).
+  posthog:
+    host: "https://license.penguintech.io"
+    flags:
+      waddleai.svc_assistant.enabled: false
+      waddleai.service.assistant_bundles: false
+      waddleai.svc_assistant.wasm_extensions: false
+
+  # SPIFFE/SPIRE readiness (D11: native + broker ONLY; NEVER mounted on wasm-host).
+  spiffe:
+    enabled: false
+    trustDomain: "penguintech.io"
+    workloadApiSocketDir: "/run/spire/sockets"
+
+  # Separate emptyDir UDS socket volumes mounted ONLY to their exact container pairs:
+  #   uds-c-native-broker -> native <-> broker (Invoke API)
+  #   uds-b-broker-native -> broker <-> native (product capabilities)
+  #   uds-a-class-s       -> broker <-> wasm-host (class S service bundles, D57)
+  #   uds-a-class-a       -> broker <-> wasm-host (class A app bundles, D57)
+  uds:
+    sizeLimit: "16Mi"
+    mounts:
+      cNativeBroker: "/run/penguin/uds-c"
+      bBrokerNative: "/run/penguin/uds-b"
+      aClassS: "/run/penguin/uds-a-class-s"
+      aClassA: "/run/penguin/uds-a-class-a"
+
+  # Main container: Rust data plane (UID 10001)
+  native:
+    image:
+      repository: waddleai/svc-assistant-native
+      tag: "0.1.0"
+      digest: "" # required in prod (SHA256 pin)
+      pullPolicy: IfNotPresent
+    uid: 10001
+    gid: 10001
+    binaryPath: "/usr/local/bin/svc-assistant-native"
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "256Mi"
+      limits:
+        cpu: "1000m"
+        memory: "1Gi"
+    probes:
+      startup:
+        initialDelaySeconds: 2
+        periodSeconds: 5
+        timeoutSeconds: 3
+        failureThreshold: 12
+      readiness:
+        service: "svc.assistant.Native"
+        initialDelaySeconds: 3
+        periodSeconds: 10
+        timeoutSeconds: 3
+        failureThreshold: 3
+      liveness:
+        initialDelaySeconds: 10
+        periodSeconds: 15
+        timeoutSeconds: 3
+        failureThreshold: 3
+    env: {}
+
+  # Native sidecar: Foundation broker (UID 10002)
+  broker:
+    image:
+      repository: waddleai/svc-assistant-broker
+      tag: "0.1.0"
+      digest: "" # required in prod (SHA256 pin)
+      pullPolicy: IfNotPresent
+    uid: 10002
+    gid: 10002
+    binaryPath: "/usr/local/bin/penguin-broker"
+    healthPort: 50056
+    configCacheMaxStaleSeconds: 300
+    # Per-pod-type Postgres roles (D42: cfg_ro + data_rw) and Valkey ACL user (D31).
+    # Mounted ONLY in broker — never in native or wasm-host.
+    database:
+      cfgRoSecret:
+        secretName: "waddleai-secrets"
+        key: "svc-assistant-pg-cfg-ro-url"
+        optional: true
+      dataRwSecret:
+        secretName: "waddleai-secrets"
+        key: "svc-assistant-pg-data-rw-url"
+        optional: true
+    valkey:
+      urlSecret:
+        secretName: "waddleai-secrets"
+        key: "svc-assistant-valkey-url"
+        optional: true
+    resources:
+      requests:
+        cpu: "200m"
+        memory: "256Mi"
+      limits:
+        cpu: "1000m"
+        memory: "1Gi"
+    probes:
+      startup:
+        initialDelaySeconds: 1
+        periodSeconds: 3
+        timeoutSeconds: 2
+        failureThreshold: 15
+      readiness:
+        service: "penguin.broker.ProcessHealth"
+        initialDelaySeconds: 2
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
+      liveness:
+        initialDelaySeconds: 10
+        periodSeconds: 15
+        timeoutSeconds: 2
+        failureThreshold: 3
+    env: {}
+
+  # Native sidecar: untrusted WASM host (UID 10003; class S / class A UID separation D57)
+  # Holds ZERO DB/secret/token env vars, ZERO SA token, ZERO network egress.
+  wasmHost:
+    image:
+      repository: waddleai/svc-assistant-wasm-host
+      tag: "0.1.0"
+      digest: "" # required in prod (SHA256 pin)
+      pullPolicy: IfNotPresent
+    uid: 10003
+    gid: 10003
+    classSUid: 10003
+    classAUid: 10004
+    binaryPath: "/usr/local/bin/penguin-wasm-host"
+    wasmtime:
+      maxMemoryBytes: 134217728
+      fuelLimit: 10000000
+      epochTickMs: 10
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "512Mi"
+      limits:
+        cpu: "2000m"
+        memory: "2Gi"
+
+  # CiliumNetworkPolicy (never plain NetworkPolicy)
+  cilium:
+    enabled: true
+    monitoring:
+      namespace: monitoring
+      selector:
+        app.kubernetes.io/name: prometheus
+    egress:
+      otlp:
+        namespace: monitoring
+        selector:
+          app.kubernetes.io/name: otel-collector
+        ports: [4317, 4318]
+      svcGateway:
+        namespace: "" # empty = same namespace as this release (.Values.namespace)
+        selector:
+          app.kubernetes.io/component: svc-gateway
+        port: 8080
+
+  # Tetragon TracingPolicyNamespaced (enforced Sigkill binary exec allowlists)
+  tetragon:
+    enabled: true
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

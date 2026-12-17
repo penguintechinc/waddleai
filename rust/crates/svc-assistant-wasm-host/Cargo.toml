@@ -1,0 +1,29 @@
+[package]
+name = "svc-assistant-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Penguin Foundation v0.8 Container 3 (wasm-host): isolated wasmtime executor over UDS-A with zero network, zero secrets, zero DB, and zero WASI sockets/fs"
+
+[[bin]]
+name = "svc-assistant-wasm-host"
+path = "src/main.rs"
+
+[dependencies]
+aa-protocol = { path = "../aa-protocol", version = "=0.1.0" }
+clap = { version = "=4.6.6", features = ["derive", "env"] }
+hex = "=0.4.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal", "fs"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "fmt", "env-filter", "std"] }
+uuid = { version = "=1.29.0", features = ["v4"] }
+# Strict minimal wasmtime features: cranelift + runtime + wat (no WASI sockets, no filesystem preopens).
+wasmtime = { version = "=50.0.4", default-features = false, features = ["cranelift", "runtime", "wat", "std"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
