@@ -284,4 +284,200 @@ mod tests {
 
         server_task.abort();
     }
+
+    async fn wait_for_sock(path: &std::path::Path) {
+        for _ in 0..30 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+
+    fn make_invoke_start(class: BundleClass, digest: String) -> InvokeStart {
+        InvokeStart {
+            invocation_id: Uuid::new_v4(),
+            bundle_id: BundleId::new_v4(),
+            bundle_class: class,
+            hook_name: "hook".to_string(),
+            tenant_id: TenantId::new_v4(),
+            team_id: None,
+            api_version: "v1".to_string(),
+            traceparent: TraceParent::generate(),
+            module_digest_sha256: digest,
+            fuel_limit: 50_000,
+            max_memory_bytes: 1024 * 1024,
+            payload: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn server_run_serves_both_classes_and_handles_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_s = dir.path().join("class-s/host.sock");
+        let sock_a = dir.path().join("class-a/host.sock");
+        // Pre-create stale socket file to cover removal branch.
+        std::fs::create_dir_all(sock_s.parent().unwrap()).unwrap();
+        std::fs::write(&sock_s, b"stale").unwrap();
+
+        let engine = Arc::new(WasmHostEngine::new().unwrap());
+        let nonzero_wat = br#"(module (func (export "run") (result i32) i32.const 7))"#;
+        let nonzero_digest = engine.load_module(nonzero_wat, None).unwrap();
+
+        let host_call_wat = br#"(module
+            (import "penguin_host" "host_call" (func $hc (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "cap")
+            (data (i32.const 8) "op")
+            (func (export "run") (result i32)
+                (call $hc (i32.const 0) (i32.const 3) (i32.const 8) (i32.const 2) (i32.const 0) (i32.const 0))
+            )
+        )"#;
+        let hc_digest = engine.load_module(host_call_wat, None).unwrap();
+
+        let server = WasmHostServer::new(
+            WasmHostConfig {
+                class_s_socket: sock_s.clone(),
+                class_a_socket: sock_a.clone(),
+                allowed_broker_uids: vec![current_effective_uid()],
+            },
+            Arc::clone(&engine),
+        );
+        let srv_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        wait_for_sock(&sock_s).await;
+        wait_for_sock(&sock_a).await;
+
+        // 1. Class A socket: non-zero guest exit code returns InvokeEnd { ok: false, error_message: Some(...) }
+        let mut c1 = UnixStream::connect(&sock_a).await.unwrap();
+        let start_a = make_invoke_start(BundleClass::App, nonzero_digest.clone());
+        write_frame(&mut c1, &UdsFrame::InvokeStart(start_a))
+            .await
+            .unwrap();
+        match read_frame::<_, UdsFrame>(&mut c1).await.unwrap() {
+            UdsFrame::InvokeEnd(end) => {
+                assert!(!end.ok);
+                assert!(end
+                    .error_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("exited with code 7"));
+            }
+            other => panic!("expected InvokeEnd, got {other:?}"),
+        }
+
+        // 2. Class separation violation: sending BundleClass::App to Class S socket.
+        let mut c2 = UnixStream::connect(&sock_s).await.unwrap();
+        let wrong_class = make_invoke_start(BundleClass::App, nonzero_digest);
+        write_frame(&mut c2, &UdsFrame::InvokeStart(wrong_class))
+            .await
+            .unwrap();
+        match read_frame::<_, UdsFrame>(&mut c2).await.unwrap() {
+            UdsFrame::InvokeEnd(end) => {
+                assert!(!end.ok);
+                assert!(end
+                    .error_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("class separation violation"));
+            }
+            other => panic!("expected InvokeEnd, got {other:?}"),
+        }
+
+        // 3. Execution error (missing module digest) -> InvokeEnd { ok: false, error_message: Some(...) }
+        let mut c3 = UnixStream::connect(&sock_s).await.unwrap();
+        let missing = make_invoke_start(BundleClass::Service, "missing-digest".to_string());
+        write_frame(&mut c3, &UdsFrame::InvokeStart(missing))
+            .await
+            .unwrap();
+        match read_frame::<_, UdsFrame>(&mut c3).await.unwrap() {
+            UdsFrame::InvokeEnd(end) => {
+                assert!(!end.ok);
+                assert!(end
+                    .error_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("module digest not loaded"));
+            }
+            other => panic!("expected InvokeEnd, got {other:?}"),
+        }
+
+        // 4. Unexpected first frame (HostResponse instead of InvokeStart).
+        let mut c4 = UnixStream::connect(&sock_s).await.unwrap();
+        write_frame(
+            &mut c4,
+            &UdsFrame::HostResponse(HostResponse {
+                call_id: 1,
+                ok: true,
+                status_code: 0,
+                payload: serde_json::Value::Null,
+                error_message: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(read_frame::<_, UdsFrame>(&mut c4).await.is_err());
+
+        // 5. Malformed / truncated EOF on connect.
+        let c5 = UnixStream::connect(&sock_s).await.unwrap();
+        drop(c5);
+
+        // 6. Unexpected frame during HostCall round-trip (send InvokeEnd instead of HostResponse).
+        let mut c6 = UnixStream::connect(&sock_s).await.unwrap();
+        let start_hc = make_invoke_start(BundleClass::Service, hc_digest);
+        let inv_id = start_hc.invocation_id;
+        write_frame(&mut c6, &UdsFrame::InvokeStart(start_hc))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame::<_, UdsFrame>(&mut c6).await.unwrap(),
+            UdsFrame::HostCall(_)
+        ));
+        write_frame(
+            &mut c6,
+            &UdsFrame::InvokeEnd(InvokeEnd {
+                invocation_id: inv_id,
+                ok: false,
+                output: serde_json::Value::Null,
+                fuel_consumed: 0,
+                error_message: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(read_frame::<_, UdsFrame>(&mut c6).await.is_err());
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn uds_a_rejects_peer_uid_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("deny.sock");
+        let engine = Arc::new(WasmHostEngine::new().unwrap());
+        let sock_clone = sock.clone();
+        let task = tokio::spawn(async move {
+            let _ = WasmHostServer::serve_class_socket(
+                sock_clone,
+                BundleClass::Service,
+                vec![u32::MAX],
+                engine,
+            )
+            .await;
+        });
+        wait_for_sock(&sock).await;
+
+        let mut c = UnixStream::connect(&sock).await.unwrap();
+        let _ = write_frame(
+            &mut c,
+            &UdsFrame::InvokeStart(make_invoke_start(BundleClass::Service, "x".to_string())),
+        )
+        .await;
+        assert!(read_frame::<_, UdsFrame>(&mut c).await.is_err());
+
+        task.abort();
+    }
 }

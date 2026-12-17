@@ -53,3 +53,20 @@ pub use uds::{
     BrokerInvokeRequest, BrokerInvokeResponse, HostCall, HostResponse, InvokeEnd, InvokeStart,
     NativeCapabilityRequest, NativeCapabilityResponse, TraceParent, UdsCodecError, UdsFrame,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_api_version_v1_and_rejects_missing_or_unsupported() {
+        assert_eq!(validate_api_version(API_VERSION_V1), Ok(()));
+
+        let missing = validate_api_version("").unwrap_err();
+        assert!(missing.contains("missing required api_version"));
+
+        let unsupported = validate_api_version("v2").unwrap_err();
+        assert!(unsupported.contains("unsupported api_version"));
+        assert!(unsupported.contains("v2"));
+    }
+}

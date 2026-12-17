@@ -132,22 +132,39 @@ define_uuid_id! {
 mod tests {
     use super::*;
 
+    macro_rules! assert_uuid_id_round_trip {
+        ($ty:ty, $kind:literal) => {
+            let raw_uuid = Uuid::new_v4();
+            let id = <$ty>::from_uuid(raw_uuid);
+            assert_eq!(id.as_uuid(), raw_uuid);
+            assert_eq!(<$ty>::from(raw_uuid), id);
+            assert_eq!(Uuid::from(id), raw_uuid);
+
+            let generated = <$ty>::new_v4();
+            let rendered = generated.to_string();
+            assert_eq!(<$ty>::parse(&rendered).unwrap(), generated);
+            assert_eq!(format!("  {rendered}  ").parse::<$ty>().unwrap(), generated);
+
+            let missing = <$ty>::parse("   ").unwrap_err();
+            assert_eq!(missing, EntityIdError::Missing { kind: $kind });
+            assert!(missing.to_string().contains($kind));
+
+            let invalid = <$ty>::parse("not-a-uuid").unwrap_err();
+            assert!(matches!(
+                invalid,
+                EntityIdError::Invalid { kind: $kind, .. }
+            ));
+            assert!(invalid.to_string().contains("not-a-uuid"));
+        };
+    }
+
     #[test]
     fn parses_and_rejects_uuids() {
-        let tid = TenantId::new_v4();
-        let parsed = TenantId::parse(&tid.to_string()).unwrap();
-        assert_eq!(tid, parsed);
-
-        assert!(matches!(
-            TenantId::parse(""),
-            Err(EntityIdError::Missing { kind: "tenant_id" })
-        ));
-        assert!(matches!(
-            TenantId::parse("not-a-uuid"),
-            Err(EntityIdError::Invalid {
-                kind: "tenant_id",
-                ..
-            })
-        ));
+        assert_uuid_id_round_trip!(PublicId, "public_id");
+        assert_uuid_id_round_trip!(TenantId, "tenant_id");
+        assert_uuid_id_round_trip!(TeamId, "team_id");
+        assert_uuid_id_round_trip!(WorkspaceId, "workspace_id");
+        assert_uuid_id_round_trip!(UserId, "user_id");
+        assert_uuid_id_round_trip!(BundleId, "bundle_id");
     }
 }

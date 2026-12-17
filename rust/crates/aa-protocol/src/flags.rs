@@ -134,5 +134,42 @@ mod tests {
 
         eval.set_for_tenant(tenant, FLAG_DISABLE_WASM_EXTENSIONS, true);
         assert!(!eval.is_service_aa_enabled(tenant));
+        assert!(!eval.is_app_aa_enabled(tenant));
+    }
+
+    #[test]
+    fn flag_key_defaults_overrides_and_snapshot() {
+        let ks = FlagKey::new(FLAG_DISABLE_WASM_EXTENSIONS);
+        assert_eq!(ks.as_str(), FLAG_DISABLE_WASM_EXTENSIONS);
+        assert!(ks.is_opt_out_kill_switch());
+
+        let normal = FlagKey::new(FLAG_APP_AA);
+        assert_eq!(normal.as_str(), FLAG_APP_AA);
+        assert!(!normal.is_opt_out_kill_switch());
+
+        let mut snap = FlagSnapshot::default();
+        snap.flags.insert(FLAG_APP_AA.to_string(), true);
+        let json = serde_json::to_string(&snap).unwrap();
+        let decoded: FlagSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.flags.get(FLAG_APP_AA), Some(&true));
+
+        let eval = FlagEvaluator::new();
+        let tenant_a = TenantId::new_v4();
+        let tenant_b = TenantId::new_v4();
+
+        // Global default applies when tenant has no override.
+        eval.set_default(FLAG_APP_AA, true);
+        assert!(eval.is_app_aa_enabled(tenant_a));
+        assert!(eval.is_app_aa_enabled(tenant_b));
+
+        // Tenant override takes precedence over default (even when false).
+        eval.set_for_tenant(tenant_a, FLAG_APP_AA, false);
+        assert!(!eval.is_app_aa_enabled(tenant_a));
+        assert!(eval.is_app_aa_enabled(tenant_b));
+
+        // Tenant has a map entry for one key, falls back to default for another, and false for unseen.
+        eval.set_default(FLAG_SERVICE_AA, true);
+        assert!(eval.is_enabled(tenant_a, FLAG_SERVICE_AA));
+        assert!(!eval.is_enabled(tenant_a, "waddleai.unseen"));
     }
 }

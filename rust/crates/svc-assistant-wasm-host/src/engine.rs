@@ -460,4 +460,192 @@ mod tests {
         let err = engine.execute_sync(&start, tx).unwrap_err();
         assert!(matches!(err, WasmHostError::Trap(_)));
     }
+
+    fn make_start(digest: String, class: BundleClass, fuel: u64, mem: usize) -> InvokeStart {
+        InvokeStart {
+            invocation_id: Uuid::new_v4(),
+            bundle_id: BundleId::new_v4(),
+            bundle_class: class,
+            hook_name: "test_hook".to_string(),
+            tenant_id: TenantId::new_v4(),
+            team_id: None,
+            api_version: "v1".to_string(),
+            traceparent: TraceParent::generate(),
+            module_digest_sha256: digest,
+            fuel_limit: fuel,
+            max_memory_bytes: mem,
+            payload: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn load_precompile_cache_and_error_branches() {
+        let engine = WasmHostEngine::new().unwrap();
+        let wat = br#"(module (func (export "run") (result i32) i32.const 0))"#;
+        let expected = WasmHostEngine::sha256_hex(wat);
+
+        assert!(!engine.has_module(&expected));
+
+        // Digest mismatch rejected before compiling.
+        let mismatch = engine.load_module(wat, Some("0000deadbeef")).unwrap_err();
+        assert!(matches!(mismatch, WasmHostError::DigestMismatch { .. }));
+
+        // Case-insensitive expected digest succeeds and caches module.
+        let loaded = engine
+            .load_module(wat, Some(&expected.to_uppercase()))
+            .unwrap();
+        assert_eq!(loaded, expected);
+        assert!(engine.has_module(&loaded));
+
+        // Invalid WASM fails load_module and precompile_module.
+        assert!(matches!(
+            engine.load_module(b"not valid wasm", None).unwrap_err(),
+            WasmHostError::Wasmtime(_)
+        ));
+        assert!(matches!(
+            engine.precompile_module(b"not valid wasm").unwrap_err(),
+            WasmHostError::Wasmtime(_)
+        ));
+
+        // Valid precompile_module produces AOT bytes.
+        let aot = engine.precompile_module(wat).unwrap();
+        assert!(!aot.is_empty());
+
+        // ModuleNotFound when executing unknown digest.
+        let (tx, _rx) = mpsc::channel(2);
+        let err = engine
+            .execute_sync(
+                &make_start("missing-digest".to_string(), BundleClass::Service, 0, 0),
+                tx,
+            )
+            .unwrap_err();
+        assert!(matches!(err, WasmHostError::ModuleNotFound(_)));
+
+        // Default fuel (0) and default memory (0) on BundleClass::Service succeed.
+        let (tx2, _rx2) = mpsc::channel(2);
+        let res = engine
+            .execute_sync(&make_start(loaded, BundleClass::Service, 0, 0), tx2)
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.output["bundle_class"], "service");
+
+        // Module missing `run` export returns Trap.
+        let no_run = br#"(module (func (export "other") (result i32) i32.const 0))"#;
+        let no_run_digest = engine.load_module(no_run, None).unwrap();
+        let (tx3, _rx3) = mpsc::channel(2);
+        let err = engine
+            .execute_sync(
+                &make_start(no_run_digest, BundleClass::App, 10_000, 1024 * 1024),
+                tx3,
+            )
+            .unwrap_err();
+        assert!(matches!(err, WasmHostError::Trap(msg) if msg.contains("does not export")));
+    }
+
+    #[tokio::test]
+    async fn spawn_epoch_ticker_ticks_and_aborts_cleanly() {
+        let engine = Arc::new(WasmHostEngine::new().unwrap());
+        let handle = engine.spawn_epoch_ticker(Duration::from_millis(5));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.abort();
+    }
+
+    #[test]
+    fn host_call_and_set_output_cover_memory_validation_and_channel_errors() {
+        let engine = WasmHostEngine::new().unwrap();
+
+        // 1. Module without exported memory: both host_call and set_output return 3.
+        let no_mem_wat = br#"(module
+            (import "penguin_host" "host_call" (func $hc (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "penguin_host" "set_output" (func $so (param i32 i32) (result i32)))
+            (func (export "run") (result i32)
+                (i32.add
+                    (call $hc (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0))
+                    (call $so (i32.const 0) (i32.const 1))
+                )
+            )
+        )"#;
+        let no_mem_digest = engine.load_module(no_mem_wat, None).unwrap();
+        let (tx, _rx) = mpsc::channel(2);
+        let res = engine
+            .execute_sync(
+                &make_start(no_mem_digest, BundleClass::App, 50_000, 1024 * 1024),
+                tx,
+            )
+            .unwrap();
+        assert_eq!(res.exit_code, 6);
+
+        // 2. Module with memory testing invalid ptr/len, invalid JSON, valid set_output, and empty/bad payload host_call.
+        let mem_wat = br#"(module
+            (import "penguin_host" "host_call" (func $hc (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "penguin_host" "set_output" (func $so (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "cap")
+            (data (i32.const 8) "op")
+            (data (i32.const 16) "not-json")
+            (data (i32.const 32) "{\"ok\":true}")
+            (func (export "run") (result i32)
+                ;; bad cap ptr (< 0) -> 3
+                (drop (call $hc (i32.const -1) (i32.const 1) (i32.const 8) (i32.const 2) (i32.const 0) (i32.const 0)))
+                ;; bad op len (out of bounds) -> 3
+                (drop (call $hc (i32.const 0) (i32.const 3) (i32.const 8) (i32.const 999999) (i32.const 0) (i32.const 0)))
+                ;; bad payload ptr (out of bounds) -> 3
+                (drop (call $hc (i32.const 0) (i32.const 3) (i32.const 8) (i32.const 2) (i32.const 999999) (i32.const 4)))
+                ;; set_output negative ptr -> 3
+                (drop (call $so (i32.const -1) (i32.const 2)))
+                ;; set_output overflow -> 3
+                (drop (call $so (i32.const 2147483647) (i32.const 10)))
+                ;; set_output out of bounds -> 3
+                (drop (call $so (i32.const 70000) (i32.const 4)))
+                ;; set_output invalid JSON -> 3
+                (drop (call $so (i32.const 16) (i32.const 8)))
+                ;; set_output valid JSON -> 0
+                (drop (call $so (i32.const 32) (i32.const 11)))
+                ;; host_call with empty payload_len=0 and invalid JSON payload
+                (drop (call $hc (i32.const 0) (i32.const 3) (i32.const 8) (i32.const 2) (i32.const 0) (i32.const 0)))
+                (call $hc (i32.const 0) (i32.const 3) (i32.const 8) (i32.const 2) (i32.const 16) (i32.const 8))
+            )
+        )"#;
+        let mem_digest = engine.load_module(mem_wat, None).unwrap();
+
+        // 2a. Receiver dropped -> host_call returns 14 (UNAVAILABLE), custom output preserved.
+        let (tx_closed, rx_closed) = mpsc::channel(2);
+        drop(rx_closed);
+        let res_closed = engine
+            .execute_sync(
+                &make_start(mem_digest.clone(), BundleClass::App, 100_000, 1024 * 1024),
+                tx_closed,
+            )
+            .unwrap();
+        assert_eq!(res_closed.exit_code, 14);
+        assert_eq!(res_closed.output, serde_json::json!({"ok": true}));
+
+        // 2b. Responder replies with error response on 1st call and drops reply_tx on 2nd call.
+        let (tx_live, mut rx_live) = mpsc::channel::<PendingHostCall>(4);
+        let responder = std::thread::spawn(move || {
+            if let Some(first) = rx_live.blocking_recv() {
+                assert_eq!(first.call.payload, serde_json::Value::Null);
+                let _ = first.reply_tx.send(HostResponse {
+                    call_id: first.call.call_id,
+                    ok: false,
+                    status_code: 7,
+                    payload: serde_json::Value::Null,
+                    error_message: Some("denied".to_string()),
+                });
+            }
+            if let Some(second) = rx_live.blocking_recv() {
+                assert_eq!(second.call.payload, serde_json::Value::Null);
+                // Drop reply_tx without sending -> guest receives 14.
+                drop(second.reply_tx);
+            }
+        });
+        let res_live = engine
+            .execute_sync(
+                &make_start(mem_digest, BundleClass::App, 100_000, 1024 * 1024),
+                tx_live,
+            )
+            .unwrap();
+        responder.join().unwrap();
+        assert_eq!(res_live.exit_code, 14);
+    }
 }

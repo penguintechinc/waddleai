@@ -281,30 +281,61 @@ define_i16_enum! {
 mod tests {
     use super::*;
 
+    macro_rules! assert_enum_round_trip {
+        ($ty:ty) => {
+            for &variant in <$ty>::ALL {
+                let code_i16 = variant.as_i16();
+                let code_i32 = variant.as_i32();
+                assert_eq!(i16::from(variant), code_i16);
+                assert_eq!(i32::from(variant), code_i32);
+                assert_eq!(<$ty>::try_from(code_i16).unwrap(), variant);
+                assert_eq!(<$ty>::try_from(code_i32).unwrap(), variant);
+                assert_eq!(variant.to_string(), variant.as_str());
+                assert_eq!(variant.as_str().parse::<$ty>().unwrap(), variant);
+                assert_eq!(
+                    format!("  {}  ", variant.as_str().to_ascii_uppercase())
+                        .parse::<$ty>()
+                        .unwrap(),
+                    variant
+                );
+                let json = serde_json::to_string(&variant).unwrap();
+                let decoded: $ty = serde_json::from_str(&json).unwrap();
+                assert_eq!(decoded, variant);
+            }
+
+            let err_i16 = <$ty>::try_from(999_i16).unwrap_err();
+            assert!(matches!(
+                err_i16,
+                EnumParseError::UnknownCode { value: 999, .. }
+            ));
+            assert!(err_i16.to_string().contains("999"));
+
+            let err_i32_range = <$ty>::try_from(i32::MAX).unwrap_err();
+            assert!(matches!(err_i32_range, EnumParseError::UnknownCode { .. }));
+
+            let err_i32_unknown = <$ty>::try_from(999_i32).unwrap_err();
+            assert!(matches!(
+                err_i32_unknown,
+                EnumParseError::UnknownCode { value: 999, .. }
+            ));
+
+            let err_label = "not_a_valid_variant".parse::<$ty>().unwrap_err();
+            assert!(matches!(err_label, EnumParseError::UnknownLabel { .. }));
+            assert!(err_label.to_string().contains("not_a_valid_variant"));
+        };
+    }
+
     #[test]
     fn round_trip_all_core_enums() {
-        for &m in Mode::ALL {
-            assert_eq!(Mode::try_from(m.as_i16()).unwrap(), m);
-            assert_eq!(Mode::try_from(m.as_i32()).unwrap(), m);
-            assert_eq!(m.as_str().parse::<Mode>().unwrap(), m);
-        }
-        for &s in TaskStatus::ALL {
-            assert_eq!(TaskStatus::try_from(s.as_i16()).unwrap(), s);
-            assert_eq!(s.as_str().parse::<TaskStatus>().unwrap(), s);
-        }
-        for &k in MemoryKind::ALL {
-            assert_eq!(MemoryKind::try_from(k.as_i16()).unwrap(), k);
-            assert_eq!(k.as_str().parse::<MemoryKind>().unwrap(), k);
-        }
-        for &h in HandoffStatus::ALL {
-            assert_eq!(HandoffStatus::try_from(h.as_i16()).unwrap(), h);
-            assert_eq!(h.as_str().parse::<HandoffStatus>().unwrap(), h);
-        }
-        for &c in BundleClass::ALL {
-            assert_eq!(BundleClass::try_from(c.as_i16()).unwrap(), c);
-            assert_eq!(c.as_str().parse::<BundleClass>().unwrap(), c);
-        }
-        assert!(Mode::try_from(99_i16).is_err());
-        assert!("invalid".parse::<BundleClass>().is_err());
+        assert_enum_round_trip!(Mode);
+        assert_enum_round_trip!(TaskStatus);
+        assert_enum_round_trip!(MemoryKind);
+        assert_enum_round_trip!(HandoffStatus);
+        assert_enum_round_trip!(BundleClass);
+        assert_enum_round_trip!(ScopeCode);
+        assert_enum_round_trip!(SeverityCode);
+        assert_enum_round_trip!(PriorityCode);
+        assert_enum_round_trip!(HarnessKind);
+        assert_enum_round_trip!(OnExtensionFailure);
     }
 }

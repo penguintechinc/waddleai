@@ -574,3 +574,519 @@ impl AssistantService for AssistantGrpcService {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use aa_protocol::pb::waddleai::assistant::v1::MemoryImportItem;
+    use aa_protocol::uds::current_effective_uid;
+    use aa_protocol::TenantId;
+    use tokio::net::UnixListener;
+    use tonic::Code;
+
+    fn authed_request<T>(payload: T, tenant_id: TenantId, scopes: &[&str]) -> Request<T> {
+        let mut req = Request::new(payload);
+        req.extensions_mut().insert(AuthContext {
+            tenant_id,
+            subject: "test-subject".to_string(),
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            spiffe_id: Some("spiffe://penguintech.io/alpha/test".to_string()),
+        });
+        req
+    }
+
+    fn make_service(
+        broker_socket: PathBuf,
+        allowed_uids: Vec<u32>,
+        on_failure: OnExtensionFailure,
+    ) -> AssistantGrpcService {
+        AssistantGrpcService::new(
+            NativeServiceConfig {
+                broker_uds_c_socket: broker_socket,
+                allowed_broker_uids: allowed_uids,
+                service_bundle_id: BundleId::new_v4(),
+                on_extension_failure: on_failure,
+            },
+            Arc::new(NativeMetrics::new().unwrap()),
+        )
+    }
+
+    async fn spawn_mock_broker<F>(sock: PathBuf, handler: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(BrokerInvokeRequest) -> Option<BrokerInvokeResponse> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    if let Ok(req) = read_frame::<_, BrokerInvokeRequest>(&mut stream).await {
+                        if let Some(resp) = h(req) {
+                            let _ = write_frame(&mut stream, &resp).await;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn extract_auth_checks_version_context_tenant_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(
+            dir.path().join("missing.sock"),
+            vec![current_effective_uid()],
+            OnExtensionFailure::Closed,
+        );
+        let tenant = TenantId::new_v4();
+
+        // Unauthenticated (missing AuthContext extension).
+        let req_no_auth = Request::new(EvaluateDocumentRequest {
+            api_version: "v1".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            svc.evaluate_document(req_no_auth).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        // Invalid api_version.
+        let req_bad_ver = authed_request(
+            EvaluateDocumentRequest {
+                api_version: "v2".to_string(),
+                ..Default::default()
+            },
+            tenant,
+            &[SCOPE_ASSISTANT_READ],
+        );
+        assert_eq!(
+            svc.evaluate_document(req_bad_ver).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        // Tenant mismatch.
+        let req_bad_tenant = authed_request(
+            EvaluateDocumentRequest {
+                api_version: "v1".to_string(),
+                context: Some(RequestContext {
+                    tenant_id: TenantId::new_v4().to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            tenant,
+            &[SCOPE_ASSISTANT_READ],
+        );
+        assert_eq!(
+            svc.evaluate_document(req_bad_tenant)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Missing scope.
+        let req_no_scope = authed_request(
+            EvaluateDocumentRequest {
+                api_version: "v1".to_string(),
+                ..Default::default()
+            },
+            tenant,
+            &["other:read"],
+        );
+        assert_eq!(
+            svc.evaluate_document(req_no_scope)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn invoke_broker_error_status_codes_peer_uid_and_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-broker.sock");
+        let tenant = TenantId::new_v4();
+
+        let broker_task = spawn_mock_broker(sock.clone(), |req| match req.hook_name.as_str() {
+            "err_3" => Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: false,
+                status_code: 3,
+                payload: serde_json::Value::Null,
+                error_message: Some("bad arg".to_string()),
+            }),
+            "err_7" => Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: false,
+                status_code: 7,
+                payload: serde_json::Value::Null,
+                error_message: Some("denied".to_string()),
+            }),
+            "err_14" => Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: false,
+                status_code: 14,
+                payload: serde_json::Value::Null,
+                error_message: Some("unavailable".to_string()),
+            }),
+            "err_other" => Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: false,
+                status_code: 13,
+                payload: serde_json::Value::Null,
+                error_message: None,
+            }),
+            "drop_conn" => None,
+            _ => Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: true,
+                status_code: 0,
+                payload: serde_json::json!({"hook": req.hook_name}),
+                error_message: None,
+            }),
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let svc = make_service(
+            sock.clone(),
+            vec![current_effective_uid()],
+            OnExtensionFailure::Closed,
+        );
+        let auth = AuthContext {
+            tenant_id: tenant,
+            subject: "sub".to_string(),
+            scopes: HashSet::from([
+                SCOPE_ASSISTANT_READ.to_string(),
+                SCOPE_ASSISTANT_WRITE.to_string(),
+            ]),
+            spiffe_id: None,
+        };
+
+        assert_eq!(
+            svc.invoke_broker(&auth, "err_3", SCOPE_ASSISTANT_READ, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            svc.invoke_broker(&auth, "err_7", SCOPE_ASSISTANT_READ, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            svc.invoke_broker(&auth, "err_14", SCOPE_ASSISTANT_READ, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            svc.invoke_broker(
+                &auth,
+                "err_other",
+                SCOPE_ASSISTANT_READ,
+                serde_json::json!({})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            Code::Internal
+        );
+        assert_eq!(
+            svc.invoke_broker(
+                &auth,
+                "drop_conn",
+                SCOPE_ASSISTANT_READ,
+                serde_json::json!({})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            Code::Unavailable
+        );
+
+        // Peer UID mismatch -> PermissionDenied.
+        let svc_bad_uid = make_service(sock, vec![u32::MAX], OnExtensionFailure::Closed);
+        assert_eq!(
+            svc_bad_uid
+                .invoke_broker(&auth, "ok", SCOPE_ASSISTANT_READ, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // HandleHook closed failure when broker socket does not exist -> Unavailable.
+        let svc_closed = make_service(
+            dir.path().join("no-broker.sock"),
+            vec![current_effective_uid()],
+            OnExtensionFailure::Closed,
+        );
+        let req = authed_request(
+            HandleHookRequest {
+                api_version: "v1".to_string(),
+                hook_event: "pre_tool_use".to_string(),
+                ..Default::default()
+            },
+            tenant,
+            &[SCOPE_ASSISTANT_READ],
+        );
+        assert_eq!(
+            svc_closed.handle_hook(req).await.unwrap_err().code(),
+            Code::Unavailable
+        );
+
+        broker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn universal_action_and_mem0_compat_route_all_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("broker-routes.sock");
+        let tenant = TenantId::new_v4();
+
+        let broker_task = spawn_mock_broker(sock.clone(), |req| {
+            Some(BrokerInvokeResponse {
+                request_id: req.request_id,
+                ok: true,
+                status_code: 0,
+                payload: serde_json::json!({"hook": req.hook_name}),
+                error_message: None,
+            })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let svc = make_service(
+            sock,
+            vec![current_effective_uid()],
+            OnExtensionFailure::Closed,
+        );
+
+        let cases = [
+            ("memory", "create", "store:put_memory"),
+            ("memory", "put", "store:put_memory"),
+            ("memory", "search", "store:search_memories"),
+            ("memory", "list", "store:search_memories"),
+            ("task", "create", "store:create_task"),
+            ("task", "list", "store:list_tasks"),
+            ("note", "get", "universal_action"),
+            ("note", "delete", "universal_action"),
+        ];
+        for (resource, verb, expected_hook) in cases {
+            let req = authed_request(
+                UniversalActionRequest {
+                    api_version: "v1".to_string(),
+                    resource: resource.to_string(),
+                    verb: verb.to_string(),
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_READ, SCOPE_ASSISTANT_WRITE],
+            );
+            let resp = svc.universal_action(req).await.unwrap().into_inner();
+            assert!(resp.ok);
+            assert!(
+                resp.summary.contains(expected_hook),
+                "expected {expected_hook} in {}",
+                resp.summary
+            );
+        }
+
+        // mem0_compat: search (read) and add (write).
+        for (op, expected_hook) in [
+            ("search", "store:search_memories"),
+            ("add", "store:put_memory"),
+        ] {
+            let req = authed_request(
+                Mem0CompatRequest {
+                    api_version: "v1".to_string(),
+                    operation: op.to_string(),
+                    content: "hello".to_string(),
+                    query: "hello".to_string(),
+                    limit: 5,
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_READ, SCOPE_ASSISTANT_WRITE],
+            );
+            let resp = svc.mem0_compat(req).await.unwrap().into_inner();
+            assert!(resp.ok);
+            assert!(resp.message.contains(expected_hook));
+        }
+
+        broker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_rpcs_evaluate_snapshot_handoff_distillation_import_and_subscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(
+            dir.path().join("unused.sock"),
+            vec![current_effective_uid()],
+            OnExtensionFailure::Closed,
+        );
+        let tenant = TenantId::new_v4();
+
+        // 1. EvaluateDocument
+        let eval = svc
+            .evaluate_document(authed_request(
+                EvaluateDocumentRequest {
+                    api_version: "v1".to_string(),
+                    file_path: "src/main.rs".to_string(),
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_READ],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(eval.file_path, "src/main.rs");
+        assert!(!eval.has_blocking_diagnostics);
+
+        // 2. GetEdgeSnapshot
+        let snap = svc
+            .get_edge_snapshot(authed_request(
+                GetEdgeSnapshotRequest {
+                    api_version: "v1".to_string(),
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_READ],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(snap.generation, 1);
+
+        // 3. CreateHandoff (with context + PII summary + clamped TTL)
+        let handoff = svc
+            .create_handoff(authed_request(
+                CreateHandoffRequest {
+                    api_version: "v1".to_string(),
+                    context: Some(RequestContext {
+                        tenant_id: tenant.to_string(),
+                        team_id: "team-1".to_string(),
+                        workspace_id: "ws-1".to_string(),
+                        session_id: "sess-1".to_string(),
+                        pane_id: "pane-1".to_string(),
+                        harness_kind: 1,
+                        ..Default::default()
+                    }),
+                    title: "Handoff".to_string(),
+                    summary: "Contact alice@example.com for details".to_string(),
+                    ttl_seconds: 10,
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_WRITE],
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .handoff
+            .unwrap();
+        assert_eq!(handoff.tenant_id, tenant.to_string());
+        assert_eq!(handoff.team_id, "team-1");
+        assert!(!handoff.summary.contains("alice@example.com"));
+        assert_eq!(
+            handoff.expires_at_unix_ms - handoff.created_at_unix_ms,
+            60_000
+        );
+
+        // 4. RunDistillation
+        let dist = svc
+            .run_distillation(authed_request(
+                RunDistillationRequest {
+                    api_version: "v1".to_string(),
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_WRITE],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!dist.run_id.is_empty());
+
+        // 5. ImportMemories (real import and dry_run)
+        let item = MemoryImportItem {
+            title: "Rule".to_string(),
+            content: "Email bob@example.com".to_string(),
+            scope_code: 1,
+            domain_code: 1,
+            lesson_kind: 1,
+            tags: vec!["ops".to_string()],
+            file_refs: vec!["README.md".to_string()],
+            ..Default::default()
+        };
+        let imp = svc
+            .import_memories(authed_request(
+                ImportMemoriesRequest {
+                    api_version: "v1".to_string(),
+                    context: Some(RequestContext {
+                        tenant_id: tenant.to_string(),
+                        workspace_id: "ws-1".to_string(),
+                        ..Default::default()
+                    }),
+                    dry_run: false,
+                    items: vec![item.clone()],
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_WRITE],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(imp.examined_count, 1);
+        assert_eq!(imp.imported_count, 1);
+        assert_eq!(imp.imported_memories.len(), 1);
+        assert!(imp.imported_memories[0].sanitized);
+
+        let imp_dry = svc
+            .import_memories(authed_request(
+                ImportMemoriesRequest {
+                    api_version: "v1".to_string(),
+                    dry_run: true,
+                    items: vec![item],
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_WRITE],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(imp_dry.examined_count, 1);
+        assert_eq!(imp_dry.imported_count, 0);
+        assert!(imp_dry.imported_memories.is_empty());
+
+        // 6. SubscribeEvents
+        let sub = svc
+            .subscribe_events(authed_request(
+                SubscribeEventsRequest {
+                    api_version: "v1".to_string(),
+                    ..Default::default()
+                },
+                tenant,
+                &[SCOPE_ASSISTANT_READ],
+            ))
+            .await;
+        assert!(sub.is_ok());
+    }
+}

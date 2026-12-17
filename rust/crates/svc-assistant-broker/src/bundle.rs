@@ -203,5 +203,51 @@ mod tests {
         verifier
             .check_flag_gate(tenant, BundleClass::Service)
             .unwrap();
+
+        // App bundle class flag defaults OFF, then passes when enabled.
+        assert!(matches!(
+            verifier.check_flag_gate(tenant, BundleClass::App),
+            Err(BundleError::FlagDisabled {
+                bundle_class: BundleClass::App,
+                ..
+            })
+        ));
+        flags.set_for_tenant(tenant, aa_protocol::FLAG_APP_AA, true);
+        verifier.check_flag_gate(tenant, BundleClass::App).unwrap();
+
+        // Verify manifest without wasm_bytes check.
+        verifier.verify_manifest(&manifest, None).unwrap();
+
+        // Unknown signer_kid fails.
+        let mut unknown_kid = manifest.clone();
+        unknown_kid.signer_kid = "kid-unknown".to_string();
+        assert!(matches!(
+            verifier.verify_manifest(&unknown_kid, None),
+            Err(BundleError::UnknownSignerKid(ref k)) if k == "kid-unknown"
+        ));
+
+        // Malformed hex signature fails.
+        let mut bad_hex = manifest.clone();
+        bad_hex.signature_hex = "not-valid-hex!".to_string();
+        assert!(matches!(
+            verifier.verify_manifest(&bad_hex, None),
+            Err(BundleError::MalformedSignature(_))
+        ));
+
+        // Wrong length signature fails.
+        let mut short_sig = manifest.clone();
+        short_sig.signature_hex = hex::encode([0u8; 32]);
+        assert!(matches!(
+            verifier.verify_manifest(&short_sig, None),
+            Err(BundleError::MalformedSignature(_))
+        ));
+
+        // Valid 64-byte hex that does not verify fails with InvalidSignature.
+        let mut wrong_sig = manifest.clone();
+        wrong_sig.signature_hex = hex::encode([0u8; 64]);
+        assert!(matches!(
+            verifier.verify_manifest(&wrong_sig, None),
+            Err(BundleError::InvalidSignature(id)) if id == manifest.bundle_id
+        ));
     }
 }

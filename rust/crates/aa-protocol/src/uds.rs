@@ -360,4 +360,68 @@ mod tests {
         let decoded: UdsFrame = read_frame(&mut server).await.unwrap();
         assert_eq!(decoded, start);
     }
+
+    #[tokio::test]
+    async fn traceparent_validation_and_frame_error_paths() {
+        let default_tp = TraceParent::default();
+        assert_eq!(default_tp.to_string(), default_tp.as_str());
+
+        // Uppercase hex is normalized to lowercase.
+        let upper = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01";
+        let parsed = TraceParent::parse(upper).unwrap();
+        assert_eq!(parsed.as_str(), upper.to_ascii_lowercase());
+
+        // Invalid segment lengths.
+        assert!(TraceParent::parse("00-1234-5678-01")
+            .unwrap_err()
+            .contains("lengths"));
+        // Non-hex characters.
+        assert!(
+            TraceParent::parse("00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-00f067aa0ba902b7-01")
+                .unwrap_err()
+                .contains("hex")
+        );
+
+        // write_frame rejects oversized frames.
+        let huge = "a".repeat(MAX_UDS_FRAME_BYTES + 16);
+        let (mut w, _r) = tokio::io::duplex(64);
+        let err = write_frame(&mut w, &huge).await.unwrap_err();
+        assert!(matches!(err, UdsCodecError::FrameTooLarge { .. }));
+        assert!(err.to_string().contains("exceeds limit"));
+
+        // read_frame rejects oversized length header.
+        let (mut w2, mut r2) = tokio::io::duplex(64);
+        let oversized_len = (MAX_UDS_FRAME_BYTES as u32 + 1).to_be_bytes();
+        w2.write_all(&oversized_len).await.unwrap();
+        let err = read_frame::<_, UdsFrame>(&mut r2).await.unwrap_err();
+        assert!(matches!(err, UdsCodecError::FrameTooLarge { .. }));
+
+        // read_frame rejects invalid JSON payload.
+        let (mut w3, mut r3) = tokio::io::duplex(64);
+        let bad_json = b"{not-json";
+        w3.write_all(&(bad_json.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        w3.write_all(bad_json).await.unwrap();
+        let err = read_frame::<_, UdsFrame>(&mut r3).await.unwrap_err();
+        assert!(matches!(err, UdsCodecError::Serde(_)));
+
+        // read_frame surfaces Io error on EOF.
+        let (w4, mut r4) = tokio::io::duplex(64);
+        drop(w4);
+        let err = read_frame::<_, UdsFrame>(&mut r4).await.unwrap_err();
+        assert!(matches!(err, UdsCodecError::Io(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifies_peer_uid_on_unix_socket_pair() {
+        let (s1, _s2) = tokio::net::UnixStream::pair().unwrap();
+        let uid = current_effective_uid();
+        assert_eq!(verify_peer_uid(&s1, &[uid]).unwrap(), uid);
+
+        let err = verify_peer_uid(&s1, &[]).unwrap_err();
+        assert!(matches!(err, UdsCodecError::UnauthorizedPeer { actual_uid } if actual_uid == uid));
+        assert!(err.to_string().contains("SO_PEERCRED"));
+    }
 }

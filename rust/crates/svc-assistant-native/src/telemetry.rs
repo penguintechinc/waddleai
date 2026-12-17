@@ -89,9 +89,12 @@ impl NativeMetrics {
 /// Initializes `tracing` + optional OTLP exporter configured solely via standard `OTEL_*`
 /// environment variables. A dead or unconfigured OTLP exporter never prevents startup or fails requests.
 pub fn init_observability() -> Option<SdkTracerProvider> {
+    init_observability_with_endpoint(std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok())
+}
+
+fn init_observability_with_endpoint(endpoint: Option<String>) -> Option<SdkTracerProvider> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
     if let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
@@ -138,7 +141,13 @@ pub async fn serve_prometheus_metrics(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     tracing::info!(addr = %bind_addr, "serving Prometheus metrics on /metrics");
+    serve_prometheus_metrics_listener(listener, metrics).await
+}
 
+async fn serve_prometheus_metrics_listener(
+    listener: TcpListener,
+    metrics: Arc<NativeMetrics>,
+) -> std::io::Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let metrics_clone = Arc::clone(&metrics);
@@ -171,5 +180,117 @@ pub async fn serve_prometheus_metrics(
                 let _ = stream.shutdown().await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn native_metrics_render_includes_counters_and_histograms() {
+        let metrics = NativeMetrics::new().unwrap();
+        metrics
+            .rpc_requests_total
+            .with_label_values(&["HandleHook", "ok"])
+            .inc();
+        metrics
+            .rpc_duration_seconds
+            .with_label_values(&["HandleHook"])
+            .observe(0.012);
+        metrics
+            .broker_invoke_duration_seconds
+            .with_label_values(&["handle_hook", "ok"])
+            .observe(0.004);
+
+        let text = metrics.render_text();
+        assert!(text.contains("svc_assistant_rpc_requests_total"));
+        assert!(text.contains("svc_assistant_rpc_duration_seconds"));
+        assert!(text.contains("svc_assistant_broker_invoke_duration_seconds"));
+    }
+
+    #[test]
+    fn init_observability_handles_none_blank_and_configured_endpoint() {
+        if let Some(p) = init_observability() {
+            let _ = p.shutdown();
+        }
+        assert!(init_observability_with_endpoint(None).is_none());
+        assert!(init_observability_with_endpoint(Some("   ".to_string())).is_none());
+
+        let provider =
+            init_observability_with_endpoint(Some("http://127.0.0.1:4318/v1/traces".to_string()));
+        assert!(provider.is_some());
+        if let Some(p) = provider {
+            let _ = p.shutdown();
+        }
+
+        // Invalid OTLP endpoint URL falls back gracefully without panicking.
+        let invalid = init_observability_with_endpoint(Some("http://[::1".to_string()));
+        if let Some(p) = invalid {
+            let _ = p.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn prometheus_http_serves_metrics_404_and_empty_connections() {
+        let metrics = Arc::new(NativeMetrics::new().unwrap());
+        metrics
+            .rpc_requests_total
+            .with_label_values(&["EvaluateDocument", "ok"])
+            .inc();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let metrics_clone = Arc::clone(&metrics);
+        let task = tokio::spawn(async move {
+            let _ = serve_prometheus_metrics_listener(listener, metrics_clone).await;
+        });
+
+        // 1. GET /metrics -> 200 OK with Prometheus payload
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp1.contains("svc_assistant_rpc_requests_total"));
+
+        // 2. GET /unknown -> 404 Not Found
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(b"GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(resp2.ends_with("not found\n"));
+
+        // 3. Empty connection (EOF immediately)
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        s3.shutdown().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_prometheus_metrics_binds_and_reports_addr_in_use() {
+        let metrics = Arc::new(NativeMetrics::new().unwrap());
+        // Bind a port first to force bind failure.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let err = serve_prometheus_metrics(occupied_addr, Arc::clone(&metrics))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        // Binding to ephemeral port succeeds until aborted.
+        let ok_task = tokio::spawn(async move {
+            let _ = serve_prometheus_metrics("127.0.0.1:0".parse().unwrap(), metrics).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        ok_task.abort();
     }
 }

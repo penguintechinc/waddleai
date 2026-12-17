@@ -681,4 +681,677 @@ mod tests {
         broker_task.abort();
         wasm_task.abort();
     }
+
+    struct FailingAssistantStore;
+
+    #[allow(clippy::too_many_arguments)]
+    #[async_trait::async_trait]
+    impl AssistantStore for FailingAssistantStore {
+        async fn put_memory(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: MemoryKind,
+            _: ScopeCode,
+            _: String,
+            _: String,
+            _: Vec<String>,
+            _: Option<Vec<f32>>,
+        ) -> Result<crate::store::MemoryEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend(
+                "put_memory boom".to_string(),
+            ))
+        }
+
+        async fn search_memories(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<&[f32]>,
+            _: usize,
+        ) -> Result<Vec<crate::store::MemoryEntity>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend(
+                "search_memories boom".to_string(),
+            ))
+        }
+
+        async fn create_board(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: String,
+        ) -> Result<crate::store::BoardEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn create_task(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: Option<aa_protocol::PublicId>,
+            _: String,
+            _: String,
+            _: PriorityCode,
+            _: Vec<String>,
+        ) -> Result<crate::store::TaskEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend(
+                "create_task boom".to_string(),
+            ))
+        }
+
+        async fn update_task_status(
+            &self,
+            _: TenantId,
+            _: aa_protocol::PublicId,
+            _: aa_protocol::TaskStatus,
+            _: i64,
+        ) -> Result<crate::store::TaskEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn list_tasks(
+            &self,
+            _: TenantId,
+            _: i64,
+            _: bool,
+        ) -> Result<Vec<crate::store::TaskEntity>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend(
+                "list_tasks boom".to_string(),
+            ))
+        }
+
+        async fn create_handoff(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: String,
+            _: String,
+            _: Vec<String>,
+            _: i64,
+        ) -> Result<crate::store::HandoffEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn list_handoffs(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<crate::store::HandoffEntity>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn put_rule(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: String,
+            _: String,
+            _: String,
+            _: aa_protocol::SeverityCode,
+            _: bool,
+        ) -> Result<crate::store::RuleEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn list_rules(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<crate::store::RuleEntity>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn put_lesson(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: String,
+            _: String,
+        ) -> Result<crate::store::LessonEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn put_code_node(
+            &self,
+            _: TenantId,
+            _: WorkspaceId,
+            _: i16,
+            _: String,
+            _: String,
+        ) -> Result<crate::store::CodeGraphNodeEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn put_code_edge(
+            &self,
+            _: TenantId,
+            _: aa_protocol::PublicId,
+            _: aa_protocol::PublicId,
+            _: i16,
+        ) -> Result<crate::store::CodeGraphEdgeEntity, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+
+        async fn search_code_nodes(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<crate::store::CodeGraphNodeEntity>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Backend("boom".to_string()))
+        }
+    }
+
+    fn make_broker_fixture(
+        dir: &tempfile::TempDir,
+        bundle_class: BundleClass,
+        store: Arc<dyn AssistantStore>,
+        uds_b: Option<PathBuf>,
+        allowed_native_uids: Vec<u32>,
+        allowed_wasm_uids: Vec<u32>,
+    ) -> (Arc<BrokerServer>, TenantId, BundleId) {
+        let tenant = TenantId::new_v4();
+        let bundle = BundleId::new_v4();
+        let grants = Arc::new(GrantCache::new(Arc::new(EmptyGrantSource)));
+        grants.seed_grants(vec![GrantRecord {
+            tenant_id: tenant,
+            bundle_id: bundle,
+            bundle_class,
+            module_digest_sha256: "deadbeef".to_string(),
+            scopes: vec!["assistant:read".to_string(), "assistant:write".to_string()],
+            expires_at_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+            revoked: false,
+        }]);
+        let flags = Arc::new(FlagEvaluator::new());
+        flags.set_for_tenant(tenant, FLAG_SERVICE_AA, true);
+        flags.set_for_tenant(tenant, aa_protocol::FLAG_APP_AA, true);
+        let verifier = Arc::new(BundleVerifier::new(HashMap::new(), flags));
+
+        let broker = Arc::new(BrokerServer::new(
+            BrokerConfig {
+                uds_c_socket: dir.path().join("uds-c.sock"),
+                uds_a_class_s_socket: dir.path().join("uds-a-s.sock"),
+                uds_a_class_a_socket: dir.path().join("uds-a-a.sock"),
+                uds_b_native_socket: uds_b,
+                allowed_native_uids,
+                allowed_wasm_class_s_uids: allowed_wasm_uids.clone(),
+                allowed_wasm_class_a_uids: allowed_wasm_uids,
+                native_call_context_secret: "secret-ctx".to_string(),
+            },
+            grants,
+            verifier,
+            store,
+        ));
+        (broker, tenant, bundle)
+    }
+
+    fn make_req(
+        tenant: TenantId,
+        bundle: BundleId,
+        bundle_class: BundleClass,
+        hook_name: &str,
+        payload: serde_json::Value,
+    ) -> BrokerInvokeRequest {
+        BrokerInvokeRequest {
+            request_id: Uuid::new_v4(),
+            api_version: "v1".to_string(),
+            tenant_id: tenant,
+            team_id: None,
+            bundle_id: bundle,
+            bundle_class,
+            hook_name: hook_name.to_string(),
+            required_scope: "assistant:read".to_string(),
+            caller_scopes: vec!["assistant:read".to_string()],
+            traceparent: TraceParent::generate(),
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn process_invoke_covers_api_version_and_all_storage_operations_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_effective_uid();
+        let (broker, tenant, bundle) = make_broker_fixture(
+            &dir,
+            BundleClass::Service,
+            Arc::new(InMemoryAssistantStore::new()),
+            None,
+            vec![uid],
+            vec![uid],
+        );
+
+        // Invalid api_version fails with status_code 3.
+        let mut bad_ver = make_req(
+            tenant,
+            bundle,
+            BundleClass::Service,
+            "store:ping",
+            serde_json::json!({}),
+        );
+        bad_ver.api_version = "v99".to_string();
+        let resp = broker.process_invoke(bad_ver).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.status_code, 3);
+
+        // store:ping
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:ping",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.payload["pong"], true);
+
+        // store:put_memory + store:search_memories
+        let ws = WorkspaceId::new_v4();
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:put_memory",
+                serde_json::json!({
+                    "workspace_id": ws.to_string(),
+                    "title": "Architecture",
+                    "content": "Three container pod"
+                }),
+            ))
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.payload["title"], "Architecture");
+
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:search_memories",
+                serde_json::json!({ "query": "container", "limit": 5 }),
+            ))
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.payload["memories"].as_array().unwrap().len(), 1);
+
+        // store:create_task + store:list_tasks
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:create_task",
+                serde_json::json!({ "title": "Add tests", "description": "Coverage >= 93%" }),
+            ))
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.payload["title"], "Add tests");
+
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:list_tasks",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.payload["tasks"].as_array().unwrap().len(), 1);
+
+        // Unknown storage operation -> status_code 3.
+        let resp = broker
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::Service,
+                "store:drop_all",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.status_code, 3);
+
+        // Failing store returns status_code 13 for all mutating/query ops.
+        let (fail_broker, f_tenant, f_bundle) = make_broker_fixture(
+            &dir,
+            BundleClass::Service,
+            Arc::new(FailingAssistantStore),
+            None,
+            vec![uid],
+            vec![uid],
+        );
+        for op in [
+            "store:put_memory",
+            "store:search_memories",
+            "store:create_task",
+            "store:list_tasks",
+        ] {
+            let r = fail_broker
+                .process_invoke(make_req(
+                    f_tenant,
+                    f_bundle,
+                    BundleClass::Service,
+                    op,
+                    serde_json::json!({}),
+                ))
+                .await;
+            assert!(!r.ok, "expected failure for {op}");
+            assert_eq!(r.status_code, 13);
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_wasm_host_covers_class_a_and_error_and_host_call_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_effective_uid();
+
+        // 1. Dial failure when UDS-A Class A socket does not exist -> status_code 14.
+        let (broker_missing, tenant, bundle) = make_broker_fixture(
+            &dir,
+            BundleClass::App,
+            Arc::new(InMemoryAssistantStore::new()),
+            None,
+            vec![uid],
+            vec![uid],
+        );
+        let resp = broker_missing
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.status_code, 14);
+
+        // 2. UDS-A peer UID mismatch -> status_code 7.
+        let uds_a_a = dir.path().join("uds-a-a.sock");
+        let listener = UnixListener::bind(&uds_a_a).unwrap();
+        let accept_once = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let (broker_bad_uid, tenant2, bundle2) = make_broker_fixture(
+            &dir,
+            BundleClass::App,
+            Arc::new(InMemoryAssistantStore::new()),
+            None,
+            vec![uid],
+            vec![u32::MAX],
+        );
+        let resp = broker_bad_uid
+            .process_invoke(make_req(
+                tenant2,
+                bundle2,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.status_code, 7);
+        accept_once.abort();
+        let _ = std::fs::remove_file(&uds_a_a);
+
+        // 3. Mock UDS-A server testing: EOF, unexpected frame, InvokeEnd(ok=false), and HostCall(unsupported + native).
+        let listener2 = UnixListener::bind(&uds_a_a).unwrap();
+        let mock_server = tokio::spawn(async move {
+            // Connection 1: read InvokeStart, then close immediately (EOF -> status_code 14).
+            let (mut s1, _) = listener2.accept().await.unwrap();
+            let _: UdsFrame = read_frame(&mut s1).await.unwrap();
+            drop(s1);
+
+            // Connection 2: send unexpected frame HostResponse -> status_code 13.
+            let (mut s2, _) = listener2.accept().await.unwrap();
+            let _: UdsFrame = read_frame(&mut s2).await.unwrap();
+            write_frame(
+                &mut s2,
+                &UdsFrame::HostResponse(HostResponse {
+                    call_id: 1,
+                    ok: true,
+                    status_code: 0,
+                    payload: serde_json::Value::Null,
+                    error_message: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Connection 3: send InvokeEnd { ok: false } -> status_code 13.
+            let (mut s3, _) = listener2.accept().await.unwrap();
+            let start3: UdsFrame = read_frame(&mut s3).await.unwrap();
+            let inv_id = match start3 {
+                UdsFrame::InvokeStart(st) => st.invocation_id,
+                _ => panic!("expected InvokeStart"),
+            };
+            write_frame(
+                &mut s3,
+                &UdsFrame::InvokeEnd(aa_protocol::InvokeEnd {
+                    invocation_id: inv_id,
+                    ok: false,
+                    output: serde_json::Value::Null,
+                    fuel_consumed: 42,
+                    error_message: Some("guest trap".to_string()),
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Connection 4: send unsupported capability HostCall, then native capability HostCall (unconfigured), then InvokeEnd(ok=true).
+            let (mut s4, _) = listener2.accept().await.unwrap();
+            let start4: UdsFrame = read_frame(&mut s4).await.unwrap();
+            let inv_id4 = match start4 {
+                UdsFrame::InvokeStart(st) => st.invocation_id,
+                _ => panic!("expected InvokeStart"),
+            };
+            write_frame(
+                &mut s4,
+                &UdsFrame::HostCall(HostCall {
+                    call_id: 1,
+                    capability: "exec".to_string(),
+                    operation: "sh".to_string(),
+                    traceparent: TraceParent::generate(),
+                    payload: serde_json::json!({}),
+                }),
+            )
+            .await
+            .unwrap();
+            let hr1: UdsFrame = read_frame(&mut s4).await.unwrap();
+            assert!(matches!(hr1, UdsFrame::HostResponse(r) if !r.ok && r.status_code == 7));
+
+            write_frame(
+                &mut s4,
+                &UdsFrame::HostCall(HostCall {
+                    call_id: 2,
+                    capability: "native".to_string(),
+                    operation: "emit_event".to_string(),
+                    traceparent: TraceParent::generate(),
+                    payload: serde_json::json!({}),
+                }),
+            )
+            .await
+            .unwrap();
+            let hr2: UdsFrame = read_frame(&mut s4).await.unwrap();
+            assert!(matches!(hr2, UdsFrame::HostResponse(r) if !r.ok && r.status_code == 14));
+
+            write_frame(
+                &mut s4,
+                &UdsFrame::InvokeEnd(aa_protocol::InvokeEnd {
+                    invocation_id: inv_id4,
+                    ok: true,
+                    output: serde_json::json!({"done": true}),
+                    fuel_consumed: 100,
+                    error_message: None,
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let r1 = broker_missing
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!r1.ok);
+        assert_eq!(r1.status_code, 14);
+
+        let r2 = broker_missing
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!r2.ok);
+        assert_eq!(r2.status_code, 13);
+
+        let r3 = broker_missing
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!r3.ok);
+        assert_eq!(r3.status_code, 13);
+        assert_eq!(r3.error_message.as_deref(), Some("guest trap"));
+
+        let r4 = broker_missing
+            .process_invoke(make_req(
+                tenant,
+                bundle,
+                BundleClass::App,
+                "handle_hook",
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(r4.ok);
+        assert_eq!(r4.status_code, 0);
+        assert_eq!(r4.payload["done"], true);
+
+        mock_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_native_capability_and_uds_c_connection_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_effective_uid();
+        let uds_b = dir.path().join("uds-b.sock");
+
+        // 1. Dial UDS-B fails when socket missing -> status_code 14.
+        let (broker_b, tenant, _) = make_broker_fixture(
+            &dir,
+            BundleClass::Service,
+            Arc::new(InMemoryAssistantStore::new()),
+            Some(uds_b.clone()),
+            vec![uid],
+            vec![uid],
+        );
+        let call = HostCall {
+            call_id: 10,
+            capability: "native".to_string(),
+            operation: "notify".to_string(),
+            traceparent: TraceParent::generate(),
+            payload: serde_json::json!({"msg": "hi"}),
+        };
+        let r_missing = broker_b.handle_host_call(tenant, call.clone()).await;
+        assert!(!r_missing.ok);
+        assert_eq!(r_missing.status_code, 14);
+
+        // 2. UDS-B peer UID check fails -> status_code 7.
+        let listener_b = UnixListener::bind(&uds_b).unwrap();
+        let accept_b = tokio::spawn(async move {
+            // Conn 1: peer UID rejected by client.
+            let _ = listener_b.accept().await.unwrap();
+            // Conn 2: returns ok=true.
+            let (mut s2, _) = listener_b.accept().await.unwrap();
+            let req2: NativeCapabilityRequest = read_frame(&mut s2).await.unwrap();
+            write_frame(
+                &mut s2,
+                &NativeCapabilityResponse {
+                    call_id: req2.call_id,
+                    ok: true,
+                    payload: serde_json::json!({"ack": true}),
+                    error_message: None,
+                },
+            )
+            .await
+            .unwrap();
+            // Conn 3: returns ok=false.
+            let (mut s3, _) = listener_b.accept().await.unwrap();
+            let req3: NativeCapabilityRequest = read_frame(&mut s3).await.unwrap();
+            write_frame(
+                &mut s3,
+                &NativeCapabilityResponse {
+                    call_id: req3.call_id,
+                    ok: false,
+                    payload: serde_json::Value::Null,
+                    error_message: Some("denied".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+            // Conn 4: closes without responding (read error -> status_code 14).
+            let (mut s4, _) = listener_b.accept().await.unwrap();
+            let _: NativeCapabilityRequest = read_frame(&mut s4).await.unwrap();
+            drop(s4);
+        });
+
+        let (broker_bad_uid, _, _) = make_broker_fixture(
+            &dir,
+            BundleClass::Service,
+            Arc::new(InMemoryAssistantStore::new()),
+            Some(uds_b.clone()),
+            vec![u32::MAX],
+            vec![uid],
+        );
+        let r_uid = broker_bad_uid.handle_host_call(tenant, call.clone()).await;
+        assert!(!r_uid.ok);
+        assert_eq!(r_uid.status_code, 7);
+
+        let r_ok = broker_b.handle_host_call(tenant, call.clone()).await;
+        assert!(r_ok.ok);
+        assert_eq!(r_ok.status_code, 0);
+        assert_eq!(r_ok.payload["ack"], true);
+
+        let r_denied = broker_b.handle_host_call(tenant, call.clone()).await;
+        assert!(!r_denied.ok);
+        assert_eq!(r_denied.status_code, 7);
+
+        let r_eof = broker_b.handle_host_call(tenant, call).await;
+        assert!(!r_eof.ok);
+        assert_eq!(r_eof.status_code, 14);
+
+        accept_b.await.unwrap();
+
+        // 3. UDS-C run() removes pre-existing socket file, handles bad peer UID and EOF frames.
+        let uds_c_path = dir.path().join("uds-c.sock");
+        std::fs::write(&uds_c_path, b"stale").unwrap();
+        let broker_c = Arc::clone(&broker_bad_uid);
+        let run_task = tokio::spawn(async move {
+            let _ = broker_c.run().await;
+        });
+        for _ in 0..30 {
+            if UnixStream::connect(&uds_c_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // Connect and drop immediately -> triggers handle_uds_c_connection error path.
+        let s = UnixStream::connect(&uds_c_path).await.unwrap();
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        run_task.abort();
+    }
 }

@@ -212,3 +212,202 @@ impl Interceptor for AuthInterceptor {
         Ok(req)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{encode, EncodingKey, Header};
+    use tonic::metadata::MetadataValue;
+    use tonic::Code;
+
+    const SECRET: &[u8] = b"unit-test-hs256-secret";
+    const ISSUER: &str = "https://auth.penguintech.io";
+    const AUDIENCE: &str = "svc-assistant";
+
+    fn make_token(claims: &JwtClaims, secret: &[u8]) -> String {
+        encode(
+            &Header::default(),
+            claims,
+            &EncodingKey::from_secret(secret),
+        )
+        .unwrap()
+    }
+
+    fn valid_claims(tenant: &str, scope: &str) -> JwtClaims {
+        let now = chrono::Utc::now().timestamp() as usize;
+        JwtClaims {
+            sub: "user-123".to_string(),
+            iss: ISSUER.to_string(),
+            aud: AUDIENCE.to_string(),
+            iat: now,
+            exp: now + 3600,
+            scope: scope.to_string(),
+            tenant: tenant.to_string(),
+            teams: vec!["team-1".to_string()],
+            roles: vec!["viewer".to_string()],
+        }
+    }
+
+    #[test]
+    fn auth_context_require_scope_checks_exact_and_admin_wildcards() {
+        let tenant_id = TenantId::new_v4();
+        let ctx_read = AuthContext {
+            tenant_id,
+            subject: "sub".to_string(),
+            scopes: HashSet::from([SCOPE_ASSISTANT_READ.to_string()]),
+            spiffe_id: None,
+        };
+        assert!(ctx_read.require_scope(SCOPE_ASSISTANT_READ).is_ok());
+        assert_eq!(
+            ctx_read
+                .require_scope(SCOPE_ASSISTANT_WRITE)
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        let ctx_assistant_admin = AuthContext {
+            tenant_id,
+            subject: "sub".to_string(),
+            scopes: HashSet::from([SCOPE_ASSISTANT_ADMIN.to_string()]),
+            spiffe_id: None,
+        };
+        assert!(ctx_assistant_admin
+            .require_scope(SCOPE_ASSISTANT_WRITE)
+            .is_ok());
+
+        let ctx_star_admin = AuthContext {
+            tenant_id,
+            subject: "sub".to_string(),
+            scopes: HashSet::from(["*:admin".to_string()]),
+            spiffe_id: None,
+        };
+        assert!(ctx_star_admin.require_scope(SCOPE_ASSISTANT_WRITE).is_ok());
+    }
+
+    #[test]
+    fn auth_context_verify_payload_tenant_handles_empty_invalid_mismatch_and_match() {
+        let tenant_a = TenantId::new_v4();
+        let tenant_b = TenantId::new_v4();
+        let ctx = AuthContext {
+            tenant_id: tenant_a,
+            subject: "sub".to_string(),
+            scopes: HashSet::new(),
+            spiffe_id: None,
+        };
+
+        assert!(ctx.verify_payload_tenant("").is_ok());
+        assert!(ctx.verify_payload_tenant("   ").is_ok());
+        assert!(ctx.verify_payload_tenant(&tenant_a.to_string()).is_ok());
+        assert_eq!(
+            ctx.verify_payload_tenant("not-a-uuid").unwrap_err().code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            ctx.verify_payload_tenant(&tenant_b.to_string())
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn interceptor_spiffe_validation_branches() {
+        let tenant = TenantId::new_v4();
+        let jwt = make_token(&valid_claims(&tenant.to_string(), "assistant:read"), SECRET);
+
+        // Missing x-spiffe-id when required -> Unauthenticated.
+        let mut strict = AuthInterceptor::new(AuthConfig::from_hs256_secret(
+            SECRET, ISSUER, AUDIENCE, true,
+        ));
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {jwt}")).unwrap(),
+        );
+        assert_eq!(strict.call(req).unwrap_err().code(), Code::Unauthenticated);
+
+        // Untrusted x-spiffe-id domain -> PermissionDenied.
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "x-spiffe-id",
+            MetadataValue::from_static("spiffe://untrusted.example/svc"),
+        );
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {jwt}")).unwrap(),
+        );
+        assert_eq!(strict.call(req).unwrap_err().code(), Code::PermissionDenied);
+
+        // Valid x-spiffe-id + lowercase bearer prefix -> Ok.
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "x-spiffe-id",
+            MetadataValue::from_static("spiffe://penguintech.io/alpha/hub-api"),
+        );
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("bearer {jwt}")).unwrap(),
+        );
+        let ok_req = strict.call(req).unwrap();
+        let ctx = ok_req.extensions().get::<AuthContext>().unwrap();
+        assert_eq!(ctx.tenant_id, tenant);
+        assert_eq!(
+            ctx.spiffe_id.as_deref(),
+            Some("spiffe://penguintech.io/alpha/hub-api")
+        );
+    }
+
+    #[test]
+    fn interceptor_authorization_and_jwt_error_branches() {
+        let mut interceptor = AuthInterceptor::new(AuthConfig::from_hs256_secret(
+            SECRET, ISSUER, AUDIENCE, false,
+        ));
+
+        // Missing authorization header -> Unauthenticated.
+        assert_eq!(
+            interceptor.call(Request::new(())).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        // Non-Bearer scheme -> Unauthenticated.
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::from_static("Basic dXNlcjpwdw=="),
+        );
+        assert_eq!(
+            interceptor.call(req).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        // Bad signature -> Unauthenticated.
+        let tenant = TenantId::new_v4();
+        let bad_sig = make_token(
+            &valid_claims(&tenant.to_string(), "assistant:read"),
+            b"wrong-secret",
+        );
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {bad_sig}")).unwrap(),
+        );
+        assert_eq!(
+            interceptor.call(req).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        // Invalid tenant UUID in valid JWT -> PermissionDenied.
+        let bad_tenant_jwt =
+            make_token(&valid_claims("not-a-tenant-uuid", "assistant:read"), SECRET);
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {bad_tenant_jwt}")).unwrap(),
+        );
+        assert_eq!(
+            interceptor.call(req).unwrap_err().code(),
+            Code::PermissionDenied
+        );
+    }
+}

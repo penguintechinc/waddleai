@@ -199,5 +199,59 @@ mod tests {
         let (val, changed) = sanitizer.sanitize_attribute("api_key", "tok_supersecret1234");
         assert!(changed);
         assert_eq!(val, "****1234");
+
+        let (short_val, short_changed) = sanitizer.sanitize_attribute("password", "short");
+        assert!(short_changed);
+        assert_eq!(short_val, "[REDACTED]");
+
+        let (plain_val, plain_changed) = sanitizer.sanitize_attribute("component", "broker");
+        assert!(!plain_changed);
+        assert_eq!(plain_val, "broker");
+
+        let (email_attr, email_changed) =
+            sanitizer.sanitize_attribute("note", "owner is bob@example.org");
+        assert!(email_changed);
+        assert_eq!(email_attr, "owner is [REDACTED_EMAIL]");
+    }
+
+    #[test]
+    fn respects_sanitize_options_and_covers_all_patterns() {
+        let default_san = PiiSanitizer::default();
+        let pem_begin = ["-----BEGIN", " RSA PRIVATE KEY-----"].join("");
+        let pem_end = ["-----END", " RSA PRIVATE KEY-----"].join("");
+        let fake_jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3OCJ9.",
+            "sig12345678",
+        ]
+        .join("");
+        let sample = format!(
+            "{pem_begin}\nabc\n{pem_end} postgres://alice:hunter2@db.local/app Bearer abcdef123456 {fake_jwt} github_pat_1234567890abcdefghij123 ghp_1234567890abcdefghij1234 AIzaSyD-1234567890abcdefghijk xoxb-1234567890-abcdef call +14155552671"
+        );
+        let (clean, changed) = default_san.sanitize_text(&sample);
+        assert!(changed);
+        assert!(clean.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(clean.contains("postgres://[REDACTED]@db.local/app"));
+        assert!(clean.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(clean.contains("[REDACTED_JWT]"));
+        assert!(clean.contains("[REDACTED_GITHUB_TOKEN]"));
+        assert!(clean.contains("[REDACTED_API_KEY]"));
+        assert!(clean.contains("[REDACTED_SLACK_TOKEN]"));
+        assert!(clean.contains("[REDACTED_PHONE]"));
+
+        let noop = PiiSanitizer::with_options(SanitizeOptions {
+            redact_secrets: false,
+            redact_emails: false,
+            redact_phones: false,
+        });
+        let raw = "alice@example.com +14155552671 sk-proj-abcdefghijklmnop1234";
+        let (unchanged, modified) = noop.sanitize_text(raw);
+        assert!(!modified);
+        assert_eq!(unchanged, raw);
+
+        let (attr_val, attr_mod) = noop.sanitize_attribute("api_key", "supersecretvalue1234");
+        assert!(!attr_mod);
+        assert_eq!(attr_val, "supersecretvalue1234");
     }
 }

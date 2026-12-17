@@ -856,5 +856,190 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_5m.len(), 1);
+
+        // Moving task back out of Done clears done_at_unix_ms and keeps it active.
+        let reopened = store
+            .update_task_status(
+                tenant_a,
+                task.public_id,
+                TaskStatus::InProgress,
+                t0 + DONE_TASK_AGE_OFF_MS,
+            )
+            .await
+            .unwrap();
+        assert!(reopened.done_at_unix_ms.is_none());
+        let active_reopened = store
+            .list_tasks(tenant_a, t0 + 2 * DONE_TASK_AGE_OFF_MS, false)
+            .await
+            .unwrap();
+        assert_eq!(active_reopened.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn covers_boards_handoffs_rules_lessons_code_graph_and_search_edge_cases() {
+        assert_eq!(cosine_similarity(&[], &[]), 0.0);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), 0.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+
+        let store = InMemoryAssistantStore::new();
+        let tenant_a = TenantId::new_v4();
+        let tenant_b = TenantId::new_v4();
+        let ws = WorkspaceId::new_v4();
+
+        // Memory search with empty query, non-matching tokens, and multiple scored results.
+        store
+            .put_memory(
+                tenant_a,
+                ws,
+                MemoryKind::Fact,
+                ScopeCode::Workspace,
+                "Rust broker".to_string(),
+                "Handles UDS frames".to_string(),
+                vec!["rust".to_string()],
+                Some(vec![1.0, 0.0]),
+            )
+            .await
+            .unwrap();
+        store
+            .put_memory(
+                tenant_a,
+                ws,
+                MemoryKind::Lesson,
+                ScopeCode::Tenant,
+                "WASM sandbox".to_string(),
+                "Fuel limited".to_string(),
+                vec!["wasm".to_string()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let all_mems = store.search_memories(tenant_a, "", None, 10).await.unwrap();
+        assert_eq!(all_mems.len(), 2);
+
+        let no_match = store
+            .search_memories(tenant_a, "nonexistent_xyz", None, 10)
+            .await
+            .unwrap();
+        assert!(no_match.is_empty());
+
+        let sem_ranked = store
+            .search_memories(tenant_a, "broker", Some(&[1.0, 0.0]), 1)
+            .await
+            .unwrap();
+        assert_eq!(sem_ranked.len(), 1);
+        assert_eq!(sem_ranked[0].title, "Rust broker");
+
+        // Board CRUD.
+        let board = store
+            .create_board(tenant_a, ws, "Main Board".to_string())
+            .await
+            .unwrap();
+        assert_eq!(board.name, "Main Board");
+        assert_eq!(board.tenant_id, tenant_a);
+
+        // Handoffs with TTL clamp (< 60s clamped to 60s) and tenant isolation.
+        let handoff = store
+            .create_handoff(
+                tenant_a,
+                ws,
+                "Shift Handoff".to_string(),
+                "Summary".to_string(),
+                vec!["Verify coverage".to_string()],
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(handoff.expires_at_unix_ms - handoff.created_at_unix_ms >= 60_000);
+        assert_eq!(store.list_handoffs(tenant_a).await.unwrap().len(), 1);
+        assert!(store.list_handoffs(tenant_b).await.unwrap().is_empty());
+
+        // Rules and tenant isolation.
+        let rule = store
+            .put_rule(
+                tenant_a,
+                ws,
+                "NO-UNSAFE".to_string(),
+                "Forbid unsafe".to_string(),
+                "All crates forbid unsafe code".to_string(),
+                SeverityCode::Critical,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rule.code, "NO-UNSAFE");
+        assert_eq!(store.list_rules(tenant_a).await.unwrap().len(), 1);
+        assert!(store.list_rules(tenant_b).await.unwrap().is_empty());
+
+        // Lessons.
+        let lesson = store
+            .put_lesson(
+                tenant_a,
+                ws,
+                "Use generation counters".to_string(),
+                "Prevents TOCTOU on lazy cache loads".to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lesson.title, "Use generation counters");
+
+        // Code graph nodes, edges, and search.
+        let n1 = store
+            .put_code_node(
+                tenant_a,
+                ws,
+                3,
+                "crates/svc-assistant-broker/src/server.rs".to_string(),
+                "BrokerServer".to_string(),
+            )
+            .await
+            .unwrap();
+        let n2 = store
+            .put_code_node(
+                tenant_a,
+                ws,
+                4,
+                "crates/svc-assistant-broker/src/grants.rs".to_string(),
+                "authorize".to_string(),
+            )
+            .await
+            .unwrap();
+        let edge = store
+            .put_code_edge(tenant_a, n1.public_id, n2.public_id, 2)
+            .await
+            .unwrap();
+        assert_eq!(edge.from_node_id, n1.public_id);
+        assert_eq!(edge.to_node_id, n2.public_id);
+
+        assert_eq!(
+            store
+                .search_code_nodes(tenant_a, "", 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .search_code_nodes(tenant_a, "brokerserver", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_code_nodes(tenant_a, "grants.rs", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .search_code_nodes(tenant_b, "BrokerServer", 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

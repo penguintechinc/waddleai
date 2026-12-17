@@ -345,4 +345,142 @@ mod tests {
         // Stale load was discarded because generation counter advanced during `.await`.
         assert!(res.is_none());
     }
+
+    struct StaticGrantSource {
+        response: Result<Option<GrantRecord>, GrantError>,
+    }
+
+    #[async_trait]
+    impl GrantSource for StaticGrantSource {
+        async fn load_grant(&self, _key: GrantKey) -> Result<Option<GrantRecord>, GrantError> {
+            self.response.clone()
+        }
+    }
+
+    fn make_grant(tenant_id: TenantId, bundle_id: BundleId) -> GrantRecord {
+        GrantRecord {
+            tenant_id,
+            bundle_id,
+            bundle_class: BundleClass::Service,
+            module_digest_sha256: "AbCdEf0123456789".to_string(),
+            scopes: vec!["assistant:read".to_string()],
+            expires_at_unix_ms: Utc::now().timestamp_millis() + 60_000,
+            revoked: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_load_hit_miss_source_error_and_authorize_deny_paths() {
+        let tenant = TenantId::new_v4();
+        let bundle = BundleId::new_v4();
+        let key = GrantKey {
+            tenant_id: tenant,
+            bundle_id: bundle,
+        };
+
+        // EmptyGrantSource returns Ok(None) and caches the miss.
+        let empty_cache = GrantCache::new(Arc::new(EmptyGrantSource));
+        assert!(empty_cache.get_or_load(key).await.unwrap().is_none());
+        assert!(empty_cache.get_or_load(key).await.unwrap().is_none());
+        assert!(matches!(
+            empty_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+                .await,
+            Err(GrantError::NotFound { .. })
+        ));
+
+        // SourceError propagates on miss.
+        let err_cache = GrantCache::new(Arc::new(StaticGrantSource {
+            response: Err(GrantError::SourceError("db offline".to_string())),
+        }));
+        assert!(matches!(
+            err_cache.get_or_load(key).await,
+            Err(GrantError::SourceError(ref msg)) if msg == "db offline"
+        ));
+
+        // Lazy load Ok(Some(grant)) caches and hits on subsequent calls.
+        let record = make_grant(tenant, bundle);
+        let lazy_cache = GrantCache::new(Arc::new(StaticGrantSource {
+            response: Ok(Some(record.clone())),
+        }));
+        let loaded = lazy_cache.get_or_load(key).await.unwrap().unwrap();
+        assert_eq!(loaded, record);
+        let cached = lazy_cache.get_or_load(key).await.unwrap().unwrap();
+        assert_eq!(cached, record);
+
+        // Authorized with exact scope.
+        lazy_cache
+            .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+            .await
+            .unwrap();
+
+        // Missing scope fails closed.
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:write")
+                .await,
+            Err(GrantError::MissingScope { ref required_scope }) if required_scope == "assistant:write"
+        ));
+
+        // Class mismatch fails closed.
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::App, "assistant:read")
+                .await,
+            Err(GrantError::ClassMismatch {
+                grant_class: BundleClass::Service,
+                requested_class: BundleClass::App,
+            })
+        ));
+
+        // Admin wildcard scope grants any scope.
+        let mut admin_grant = record.clone();
+        admin_grant.scopes = vec!["assistant:admin".to_string()];
+        lazy_cache.seed_grants(vec![admin_grant]);
+        lazy_cache
+            .authorize(tenant, bundle, BundleClass::Service, "assistant:delete")
+            .await
+            .unwrap();
+
+        // Expired grant fails closed.
+        let mut expired = record.clone();
+        expired.expires_at_unix_ms = Utc::now().timestamp_millis() - 1_000;
+        lazy_cache.seed_grants(vec![expired]);
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+                .await,
+            Err(GrantError::Expired { .. })
+        ));
+
+        // Revoked grant fails closed.
+        let mut revoked = record.clone();
+        revoked.revoked = true;
+        lazy_cache.seed_grants(vec![revoked]);
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+                .await,
+            Err(GrantError::Revoked { .. })
+        ));
+
+        // Denied digest (case-insensitive) fails closed.
+        lazy_cache.seed_grants(vec![record.clone()]);
+        lazy_cache.deny_digest("abcdef0123456789");
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+                .await,
+            Err(GrantError::Revoked { ref reason }) if reason.contains("digest")
+        ));
+
+        // Denied bundle fails closed before grant lookup.
+        lazy_cache.deny_bundle(bundle);
+        assert!(matches!(
+            lazy_cache
+                .authorize(tenant, bundle, BundleClass::Service, "assistant:read")
+                .await,
+            Err(GrantError::Revoked { ref reason }) if reason.contains("bundle")
+        ));
+    }
 }
