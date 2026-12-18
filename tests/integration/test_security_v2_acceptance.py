@@ -129,9 +129,10 @@ class SqlAlchemyPolicyStore:
 class StubConnector:
     """No-network LLMConnector stand-in; records call count for short-circuit assertions."""
 
-    def __init__(self, response_text: str = "ok") -> None:
+    def __init__(self, response_text: str = "ok", provider_type: str = "openai") -> None:
         """Configure the fixed response and zero the call counter."""
         self.response_text = response_text
+        self.provider_type = provider_type
         self.call_count = 0
 
     async def chat_completion(self, messages: list, model: str, **kwargs: Any) -> tuple:

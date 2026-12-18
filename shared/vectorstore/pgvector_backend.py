@@ -29,10 +29,9 @@ unchanged.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from typing import Any
-
-import orjson
 
 from shared.vectorstore.base import (
     CollectionSpec,
@@ -157,8 +156,8 @@ class PgvectorVectorStore(VectorStoreBackend):
                 .first()
             )
             values = {
-                "vector_json": orjson.dumps(point.vector).decode(),
-                "payload_json": orjson.dumps(point.payload).decode(),
+                "vector_json": json.dumps(point.vector, separators=(",", ":")),
+                "payload_json": json.dumps(point.payload, separators=(",", ":")),
             }
             if existing is None:
                 points_table.insert(
@@ -204,10 +203,10 @@ class PgvectorVectorStore(VectorStoreBackend):
 
         scored: list[VectorSearchResult] = []
         for row in rows:
-            payload = orjson.loads(row.payload_json)
+            payload = json.loads(row.payload_json)
             if filters and not all(payload.get(k) == v for k, v in filters.items()):
                 continue
-            vector = orjson.loads(row.vector_json)
+            vector = json.loads(row.vector_json)
             score = cosine_similarity(query_vector, vector)
             if score < min_score:
                 continue

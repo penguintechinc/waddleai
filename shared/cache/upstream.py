@@ -27,11 +27,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
 import tiktoken
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def _prefix_text_parts(body: dict, prefix_messages: list[dict]) -> list[str]:
                 parts.append(block.get("text", "") or "")
     tools = body.get("tools")
     if tools:
-        parts.append(orjson.dumps(tools).decode())
+        parts.append(json.dumps(tools, separators=(",", ":")))
     for message in prefix_messages:
         content = message.get("content")
         if isinstance(content, str):
@@ -104,7 +104,7 @@ def _prefix_hash(body: dict, prefix_messages: list[dict]) -> str:
         "tools": body.get("tools"),
         "messages": prefix_messages,
     }
-    canonical = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 

@@ -230,19 +230,7 @@ class TestExactCachePutGet:
 
 
 class TestExactCacheErrorPaths:
-    """Error/edge paths not reachable via the happy-path put/get flows above.
-
-    The corrupt-payload branch (``except orjson.JSONDecodeError`` in
-    ``ExactCache._get``) is intentionally not exercised here: in this
-    sandbox, triggering a real ``orjson.JSONDecodeError`` under
-    ``--cov-branch`` reproducibly crashes with ``SystemError:
-    _PyErr_SetObject: exception <class
-    'pydantic_core.core_schema.DataclassArgsSchema'> is not a BaseException
-    subclass`` -- a pre-existing orjson/pydantic_core/coverage.py
-    interaction in this environment (reproduces even in a 4-line throwaway
-    script with no WaddleAI code involved), not a regression from this
-    change. Documented here rather than worked around with a skip/xfail.
-    """
+    """Error/edge paths not reachable via the happy-path put/get flows above."""
 
     async def test_eviction_loop_breaks_when_index_is_empty_but_bytes_counter_is_stale(
         self, fake_valkey

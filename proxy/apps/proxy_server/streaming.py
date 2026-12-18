@@ -34,12 +34,11 @@ closes the response -- never a dangling connection.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
-
-import orjson
 
 from .pipeline import DispatchStage, PipelineContext, ProxyPipeline
 
@@ -102,12 +101,18 @@ def _sse_error_openai(block_reason: str, status_code: int | None) -> bytes:
             "type": _error_type_for_status(status_code),
         }
     }
-    return b"data: " + orjson.dumps(payload) + b"\n\n"
+    return b"data: " + json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n\n"
 
 
 def _sse_event_anthropic(event: str, data: dict[str, Any]) -> bytes:
     r"""Build one Anthropic-framed ``event: ...\ndata: ...\n\n`` SSE frame."""
-    return b"event: " + event.encode() + b"\ndata: " + orjson.dumps(data) + b"\n\n"
+    return (
+        b"event: "
+        + event.encode()
+        + b"\ndata: "
+        + json.dumps(data, separators=(",", ":")).encode("utf-8")
+        + b"\n\n"
+    )
 
 
 def _sse_error_anthropic(block_reason: str, status_code: int | None) -> bytes:
@@ -153,7 +158,7 @@ async def stream_openai_chat_completion(
         }
         if usage is not None:
             frame["usage"] = usage
-        return b"data: " + orjson.dumps(frame) + b"\n\n"
+        return b"data: " + json.dumps(frame, separators=(",", ":")).encode("utf-8") + b"\n\n"
 
     if ctx.cache_hit and ctx.stream_iter is not None:
         cached_stream_iter = ctx.stream_iter
@@ -216,9 +221,11 @@ async def stream_openai_chat_completion(
         )
         if failure_reason:
             # regression: gh -- budget-exhausted empty completion: explicit reason.
-            parsed = orjson.loads(final_frame[len(b"data: ") :])
+            parsed = json.loads(final_frame[len(b"data: ") :])
             parsed["failure_reason"] = failure_reason
-            final_frame = b"data: " + orjson.dumps(parsed) + b"\n\n"
+            final_frame = (
+                b"data: " + json.dumps(parsed, separators=(",", ":")).encode("utf-8") + b"\n\n"
+            )
         yield final_frame
         yield b"data: [DONE]\n\n"
 

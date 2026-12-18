@@ -23,12 +23,11 @@ billing (billing uses token_usage via MeteringBuffer, not this counter).
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass
 from typing import Any
-
-import orjson
 
 from shared.cache.singleflight import InProcessSingleFlight, jittered_ttl
 from shared.utils.metrics import get_proxy_metrics
@@ -93,8 +92,8 @@ class ExactCache:
         await self.valkey.zadd(_idx_key(org_id), {key: time.time()})
 
         try:
-            payload = orjson.loads(raw)
-        except orjson.JSONDecodeError:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
             logger.error(
                 "ExactCache: corrupt payload for org=%s key=%s; treating as miss", org_id, key
             )
@@ -123,9 +122,10 @@ class ExactCache:
         don't all expire in lockstep and re-trigger a synchronized miss
         later (ops O11).
         """
-        payload = orjson.dumps(
-            {"response": value.response, "usage": value.usage, "stored_at": value.stored_at}
-        )
+        payload = json.dumps(
+            {"response": value.response, "usage": value.usage, "stored_at": value.stored_at},
+            separators=(",", ":"),
+        ).encode("utf-8")
         size_bytes = len(payload)
         if size_bytes > max_entry_kb * 1024:
             logger.debug(

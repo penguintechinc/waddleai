@@ -37,14 +37,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
-
-import orjson
 
 from shared.cache.exact import CachedResponse
 from shared.cache.singleflight import (
@@ -345,9 +344,9 @@ class SemanticCache:
                 continue
             response_value = row.response
             if not isinstance(response_value, dict):
-                response_value = orjson.loads(response_value)
+                response_value = json.loads(response_value)
             candidates.append(
-                {"id": row.id, "embedding": orjson.loads(raw_embedding), "response": response_value}
+                {"id": row.id, "embedding": json.loads(raw_embedding), "response": response_value}
             )
         return candidates
 
@@ -363,7 +362,7 @@ class SemanticCache:
         self.db.response_cache_entries.insert(
             org_id=org_id,
             model_class=model_class,
-            prompt_embedding_json=orjson.dumps(embedding).decode(),
+            prompt_embedding_json=json.dumps(embedding, separators=(",", ":")),
             context_hash=context_hash,
             response=response,
             hit_count=0,

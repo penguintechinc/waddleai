@@ -19,11 +19,10 @@ sequence, including ``input_json_delta`` framing for cached tool_use blocks).
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
-
-import orjson
 
 from shared.cache.exact import CachedResponse
 
@@ -66,7 +65,7 @@ async def replay_openai_sse(cached: CachedResponse) -> AsyncIterator[bytes]:
         }
         if include_usage and usage is not None:
             chunk["usage"] = usage
-        return b"data: " + orjson.dumps(chunk) + b"\n\n"
+        return b"data: " + json.dumps(chunk, separators=(",", ":")).encode("utf-8") + b"\n\n"
 
     yield _frame({"role": "assistant"})
 
@@ -79,7 +78,13 @@ async def replay_openai_sse(cached: CachedResponse) -> AsyncIterator[bytes]:
 
 
 def _event_frame(event: str, data: dict[str, Any]) -> bytes:
-    return b"event: " + event.encode() + b"\ndata: " + orjson.dumps(data) + b"\n\n"
+    return (
+        b"event: "
+        + event.encode()
+        + b"\ndata: "
+        + json.dumps(data, separators=(",", ":")).encode("utf-8")
+        + b"\n\n"
+    )
 
 
 async def replay_anthropic_sse(cached: CachedResponse) -> AsyncIterator[bytes]:
@@ -131,7 +136,7 @@ async def replay_anthropic_sse(cached: CachedResponse) -> AsyncIterator[bytes]:
                     },
                 },
             )
-            partial_json = orjson.dumps(block.get("input") or {}).decode()
+            partial_json = json.dumps(block.get("input") or {}, separators=(",", ":"))
             for piece in _chunk_text(partial_json):
                 yield _event_frame(
                     "content_block_delta",

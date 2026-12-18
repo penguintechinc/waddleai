@@ -2200,6 +2200,7 @@ async def chat_completions():
                     generation_ms=usage.get("generation_ms"),
                     timing_source=usage.get("timing_source"),
                     timed_tokens=usage.get("timed_tokens"),
+                    provider_type=final_ctx.provider_type,
                 )
             except BaseException:
                 # Usage processing failed or the client disconnected before reconcile:
@@ -2635,6 +2636,7 @@ async def claude_messages():
                     generation_ms=usage_info.get("generation_ms"),
                     timing_source=usage_info.get("timing_source"),
                     timed_tokens=usage_info.get("timed_tokens"),
+                    provider_type=final_ctx.provider_type,
                 )
             except BaseException:
                 # Usage processing failed or the client disconnected before reconcile:

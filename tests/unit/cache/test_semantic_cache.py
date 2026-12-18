@@ -6,8 +6,6 @@ import math
 import os
 from typing import Any
 
-import orjson as _orjson
-
 from shared.cache.exact import CachedResponse
 from shared.cache.semantic import CtxFlags, SemanticCache, is_semantic_eligible
 
@@ -381,7 +379,7 @@ class TestEmbedBypassAndCandidateEdgeCases:
             model_class="gpt-4o",
             context_hash="ctx1",
             prompt_embedding_json="[1.0, 0.0]",
-            response=_orjson.dumps({"usage": {}}).decode(),
+            response=json.dumps({"usage": {}}, separators=(",", ":")),
             hit_count=0,
             expires_at=_dt.datetime.utcnow() + _dt.timedelta(hours=1),
         )
