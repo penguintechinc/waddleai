@@ -32,11 +32,12 @@ WaddleAI owns the AI-native gateway, prompt/model selection, MCP tool bridging, 
 - Optional per-tenant/team external Git repository sync with folder-per-workload layout (`<workload-slug>/manifest.yaml` + `scripts/`), encrypted credential references, optimistic SHA concurrency (`409` on drift), and secret hygiene checks.
 - Ephemeral per-run Kubernetes `Job` execution (`KubernetesWorkloadRunnerDriver`) enforced by PSA `restricted`, read-only rootfs, `CiliumNetworkPolicy` (default-deny + proxy/MCP-only egress), and enforced Tetragon `TracingPolicyNamespaced` (`Sigkill` exec allowlist).
 - Lossless export to Elder `StreamPlaybook` JSON/YAML payload.
+- Expose `/api/v1/sessions/*` (temporary chat + SSE streaming) and `/api/v1/workflows/*` (AI generation, validation, Git sync, Elder export, sandboxed runs) as a stable, OpenAPI-contracted inter-service integration surface so **Elder** can directly consume or embed these capabilities when Elder incorporates ephemeral AI sessions and agent workflows.
 
 ### Non-Goals (Explicitly Deferred to Elder)
 | Capability | WaddleAI (`release/v0.5.X`) | Elder (`release/v4.0.X+`) |
 |---|---|---|
-| Ephemeral interactive AI chat (`chat` mode) | **Yes** (TTL Valkey + AIProxy SSE) | No |
+| Ephemeral interactive AI chat (`chat` mode) | **Yes** (TTL Valkey + AIProxy SSE) | Future consumer via WaddleAI `/api/v1/sessions` API |
 | Visual DAG designer (`@xyflow/react` `12.3.5`) | **Yes** (5 lightweight AI node types) | **Yes** (full playbook studio) |
 | YAML manifest import/export (`v1alpha1`) | **Yes** (canonical `AgentWorkflow`) | Target import format (follow-up issue) |
 | Folder-per-workload Git repo sync + script stages | **Yes** (`<slug>/manifest.yaml` + `scripts/`) | Optional future sync |
@@ -66,7 +67,15 @@ WaddleAI owns the AI-native gateway, prompt/model selection, MCP tool bridging, 
 | `spec.edges[].{source, target, sourceHandle, targetHandle}` | `StreamEdge.{source_node_id, target_node_id, source_handle, target_handle}` | Direct mapping |
 | `spec.edges[].condition` | `StreamEdge.condition`, `label` | Structured `{field, op, value}` JSON object |
 
-A dedicated follow-up issue in `penguintechinc/elder` will track native import of `waddleai.penguintech.io/v1alpha1` `AgentWorkflow` bundles and mapping of `action_ai_prompt` / `action_mcp_call` inside `apps/runworker`.
+A dedicated follow-up issue in `penguintechinc/elder` will track both native import of `waddleai.penguintech.io/v1alpha1` `AgentWorkflow` bundles (including `action_ai_prompt` / `action_mcp_call` in `apps/runworker`) and direct consumption of WaddleAI's `/api/v1/sessions/*` and `/api/v1/workflows/*` APIs.
+
+### Elder API Integration Surface (Future Native Incorporation)
+Beyond one-way `AgentWorkflow` → `StreamPlaybook` export, WaddleAI's `/api/v1/sessions/*` and `/api/v1/workflows/*` endpoints are designed as a clean inter-service integration surface for **Elder** (`elderrms.app`) so Elder can incorporate ephemeral AI sessions and lightweight agent workflows without duplicating AIProxy, model access policy, quota metering, MCP Gateway, or the sandboxed K8s runner:
+
+- **Embedded Ephemeral Chat:** Elder can create/stream/purge temporary AI sessions via `/api/v1/sessions`, `/api/v1/sessions/<public_id>/messages` (SSE), and `/api/v1/sessions/<public_id>/promote`, letting Elder users run ephemeral chats while WaddleAI handles Valkey TTL buffering, model routing, and MCP tool invocation.
+- **AI Workflow Authoring & Playbook Sync:** Elder can call `/api/v1/workflows/generate`, `/api/v1/workflows/validate`, and `/api/v1/workflows/<public_id>/export?format=elder` (or share the tenant's `<workload-slug>/manifest.yaml` + `scripts/` Git repository) to draft and import AI workflows directly into Elder's `StreamPlaybook` studio.
+- **Delegated Sandboxed AI Execution:** Elder (`apps/runworker` or playbook AI steps) can trigger and poll sandboxed runs via `/api/v1/workflows/<public_id>/runs` while Elder continues to own schedules, inbound webhooks, human approval gates, forms, and cross-entity knowledge graphs.
+- **Inter-Service Auth & Isolation (`security.md`):** Elder authenticates over SPIFFE/SPIRE mTLS (`spiffe://penguintech.io/<env>/elder` → `waddleai`) paired with a short-lived signed OIDC machine JWT (or delegated user JWT) carrying `tenant`, acting `team`, and explicit `session:*` / `workflow:*` scopes. All references cross the boundary as `public_id` UUIDs only (zero raw PII).
 
 ---
 
@@ -344,6 +353,13 @@ All endpoints enforce `@require_auth`, tenant/team isolation, `@require_scope(..
 | `GET /api/v1/workflows/<public_id>/runs` | `workflow:read` | `workflow_runner` / Pro+ | List workflow runs |
 | `GET /api/v1/workflows/<public_id>/runs/<run_id>` | `workflow:read` | `workflow_runner` / Pro+ | Poll run status, per-step trace, and output payload |
 | `POST /api/v1/workflows/<public_id>/runs/<run_id>/cancel` | `workflow:run` | `workflow_runner` / Pro+ | Cancel active K8s `Job` and mark run `cancelled` |
+
+### Inter-Service Consumption by Elder
+To support future native integration from **Elder** without breaking changes:
+- **UUID Addressing:** Every resource uses its immutable `public_id` UUID in URLs and DTOs (never internal numeric PKs).
+- **OpenAPI DTO Contracts:** All non-streaming endpoints emit `quart-schema`-validated DTOs published in `openapi/` so Elder's Python/TypeScript clients can generate typed bindings directly.
+- **Tenant & Team Passthrough:** Calls from Elder authenticate with OIDC machine/delegated JWTs (plus SPIFFE mTLS where deployed) and preserve `organization_id`, acting `team_id`, and `session:*` / `workflow:*` scope enforcement.
+- **Proxy-Safe SSE Framing:** `POST /api/v1/sessions/<public_id>/messages` emits standard `text/event-stream` events (`delta`, `tool_call`, `tool_result`, `done`, `error`) suitable for direct backend/UI proxying inside Elder.
 
 ---
 

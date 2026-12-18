@@ -10,7 +10,7 @@
 
 ## Goal
 
-Deliver ephemeral OpenWebUI-style chat sessions (`chat` mode), AI-assisted + `@xyflow/react` workflow design with `AgentWorkflow` YAML import/export, folder-per-workload Git repo sync with custom stage scripts, Cilium/Tetragon-hardened K8s `Job` execution (`workload` mode), and lossless export to Elder (`StreamPlaybook`), while keeping WaddleAI lightweight and compliant with all PenguinTech standing gates.
+Deliver ephemeral OpenWebUI-style chat sessions (`chat` mode), AI-assisted + `@xyflow/react` workflow design with `AgentWorkflow` YAML import/export, folder-per-workload Git repo sync with custom stage scripts, Cilium/Tetragon-hardened K8s `Job` execution (`workload` mode), lossless export to Elder (`StreamPlaybook`), and a stable `/api/v1/sessions/*` + `/api/v1/workflows/*` inter-service API surface for future Elder incorporation, while keeping WaddleAI lightweight and compliant with all PenguinTech standing gates.
 
 ## Swarm Execution Topology (Post-Approval)
 
@@ -189,10 +189,10 @@ npm --prefix services/webui run build
 **Files to create / modify:**
 - `clients/waddleai-cli/` — Add `waddleai session` and `waddleai workflow` subcommands (`validate`, `export --format elder`, `run`).
 - `shared/mcp/tools.py` — Expose flag-gated read/run MCP helpers (`list_workflows`, `run_workflow`) respecting tenant/team authz.
-- `docs/docs-site/` & `docs/RELEASE_NOTES.md` & `docs/api/management-api.md` — Document Ephemeral Chat, `AgentWorkflow` YAML schema, Git folder layout, and sandboxed runner setup.
+- `docs/docs-site/` & `docs/RELEASE_NOTES.md` & `docs/api/management-api.md` — Document Ephemeral Chat, `AgentWorkflow` YAML schema, Git folder layout, sandboxed runner setup, and the **Elder integration contract** (OIDC machine JWT / SPIFFE mTLS auth, required `session:*` / `workflow:*` scopes, SSE proxying, and OpenAPI schema for `/api/v1/sessions/*` and `/api/v1/workflows/*`).
 - `tests/e2e/test_ephemeral_sessions_workflows.spec.ts` — Playwright E2E covering chat session + workflow designer + YAML import/export (`outputDir=/tmp/playwright-waddleai`, cleaned after run).
 - `docs/screenshots/` — Freshly captured and visually reviewed screenshots for `/sessions` and `/workflows`.
-- Follow-up GitHub issue in `penguintechinc/elder` for native `waddleai.penguintech.io/v1alpha1` `AgentWorkflow` import; comment/update `penguintechinc/waddleai#419`.
+- Follow-up GitHub issue in `penguintechinc/elder` for native `waddleai.penguintech.io/v1alpha1` `AgentWorkflow` import and direct consumption of WaddleAI's `/api/v1/sessions/*` and `/api/v1/workflows/*` APIs; comment/update `penguintechinc/waddleai#419`.
 
 **Verification (Final Standing Gate):**
 ```bash
@@ -211,7 +211,7 @@ Must pass with:
 1. **Git sync egress in restricted clusters:** Tenant Git servers may be internal (`git.internal.corp`); `values.yaml` provides an explicit operator-configured `workloadRunner.allowedGitHosts` / `allowPrivateGitCidrs` opt-in while keeping SSRF blocking on by default. Confirm whether default-deny private IPs with explicit operator allowlist is the desired UX.
 2. **Ephemeral Chat model defaults:** Confirm whether `/sessions` should restrict models strictly by existing `ModelAccessPolicy` rules (recommended — already enforced by AIProxy + Management lookup).
 3. **Runner image registry/digest:** Phase 4 builds `images/workload-runner/Dockerfile`; `values.yaml` will ship with a placeholder digest until the first `release/v0.5.X` alpha build publishes to `ghcr.io/penguintechinc/waddleai/workload-runner`.
-4. **Elder follow-up timing:** Confirm filing the `penguintechinc/elder` import issue in Phase 6 (non-blocking for WaddleAI `release/v0.5.X` merge).
+4. **Elder follow-up timing:** Confirm filing the `penguintechinc/elder` issue (covering both `AgentWorkflow` manifest import and direct consumption of WaddleAI's `/api/v1/sessions/*` + `/api/v1/workflows/*` APIs) in Phase 6 (non-blocking for WaddleAI `release/v0.5.X` merge).
 
 ---
 
