@@ -159,3 +159,12 @@ class Permission(Enum):
     # manage its shared buffer + per-user reservations (admin+). Team-LAYER scopes.
     TEAM_QUOTA_READ = "team:quota_read"
     TEAM_QUOTA_ADMIN = "team:quota_admin"
+
+    # Ephemeral AI sessions & lightweight workflows (spec D4)
+    SESSION_USE = "session:use"
+    SESSION_ADMIN = "session:admin"
+    WORKFLOW_READ = "workflow:read"
+    WORKFLOW_WRITE = "workflow:write"
+    WORKFLOW_RUN = "workflow:run"
+    WORKFLOW_GIT_ADMIN = "workflow:git_admin"
+    WORKFLOW_ADMIN = "workflow:admin"

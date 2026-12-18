@@ -122,6 +122,14 @@ ROLE_PERMISSIONS = {
         Permission.TEAM_TRANSFER_OWNER,
         Permission.TEAM_QUOTA_READ,
         Permission.TEAM_QUOTA_ADMIN,
+        # Ephemeral AI sessions & lightweight workflows (spec D4)
+        Permission.SESSION_USE,
+        Permission.SESSION_ADMIN,
+        Permission.WORKFLOW_READ,
+        Permission.WORKFLOW_WRITE,
+        Permission.WORKFLOW_RUN,
+        Permission.WORKFLOW_GIT_ADMIN,
+        Permission.WORKFLOW_ADMIN,
     },
     Role.RESOURCE_MANAGER: {
         Permission.SYSTEM_HEALTH,
@@ -153,6 +161,11 @@ ROLE_PERMISSIONS = {
         Permission.USAGE_READ_BY_USER,
         Permission.USER_MANAGE,
         Permission.MODEL_ACCESS_POLICY_WRITE,
+        # Ephemeral AI sessions & lightweight workflows (spec D4)
+        Permission.SESSION_USE,
+        Permission.WORKFLOW_READ,
+        Permission.WORKFLOW_WRITE,
+        Permission.WORKFLOW_RUN,
     },
     Role.REPORTER: {
         Permission.SYSTEM_HEALTH,
@@ -161,6 +174,8 @@ ROLE_PERMISSIONS = {
         Permission.ANALYTICS_READ,
         Permission.ANALYTICS_SECURITY,
         Permission.PROXY_USE,
+        Permission.SESSION_USE,
+        Permission.WORKFLOW_READ,
     },
     Role.USER: {
         Permission.SYSTEM_HEALTH,
@@ -170,6 +185,8 @@ ROLE_PERMISSIONS = {
         Permission.QUOTA_READ,  # Own quota only
         Permission.ANALYTICS_READ,  # Own usage only
         Permission.PROXY_USE,
+        Permission.SESSION_USE,
+        Permission.WORKFLOW_READ,
     },
 }
 

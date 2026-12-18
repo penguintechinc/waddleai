@@ -23,6 +23,9 @@ _SECRET_PATTERN = re.compile(
 # Exact normalised schema fields that match the pattern but are not secrets
 # (none exist in v1alpha1; add here with justification rather than weakening it).
 _SAFE_KEYS: frozenset[str] = frozenset()
+# Integer-only schema fields (AgentWorkflow maxTokens / max_tokens) that must
+# never hold string secrets; rejected if non-int.
+_SAFE_INT_KEYS: frozenset[str] = frozenset({"maxtokens"})
 _REDACTED = "***REDACTED***"
 MAX_RAW_BYTES = 1024 * 1024
 MAX_NODES = 50_000
@@ -89,6 +92,9 @@ def _reject_secrets(value: Any, path: str = "") -> None:
         if _is_secret_pair(value):
             raise DacError(f"inline secret field rejected: {path}{value['name']}")
         for key, nested in value.items():
+            norm = str(key).lower().replace("-", "").replace("_", "")
+            if norm in _SAFE_INT_KEYS and isinstance(nested, int) and not isinstance(nested, bool):
+                continue
             if _is_secret_key(key):
                 raise DacError(f"inline secret field rejected: {path}{key}")
             _reject_secrets(nested, f"{path}{key}.")
@@ -279,3 +285,18 @@ class DacPlanStore:
                 executor(item)
         self._plans.pop(plan_id, None)
         return plan.items
+
+
+def parse_any_manifest(
+    raw: str | bytes | dict[str, Any], *, organization_id: str
+) -> dict[str, Any]:
+    """Parse either a ``WaddleAIConfiguration`` or an ``AgentWorkflow`` v1alpha1 manifest."""
+    document = _load_document(raw)
+    if not isinstance(document, dict):
+        raise DacError("manifest must be a YAML mapping")
+    kind = document.get("kind")
+    if kind == "AgentWorkflow":
+        from .workflow_manifest import parse_workflow_manifest
+
+        return parse_workflow_manifest(document, organization_id=organization_id)
+    return parse_manifest(document, organization_id=organization_id)

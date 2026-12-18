@@ -166,4 +166,31 @@ def data_holding_manifest() -> list[dict[str, Any]]:
             "contains_pii": False,
             "reference": "content_filter_audit_log.user_id -> users.id",
         },
+        {
+            "table": "ephemeral_sessions",
+            "description": (
+                "Metadata for temporary AI chat sessions attributed to the user "
+                "(no raw chat messages persisted)."
+            ),
+            "contains_pii": False,
+            "reference": "ephemeral_sessions.user_id -> users.id",
+        },
+        {
+            "table": "workflow_definitions",
+            "description": "Lightweight AI workflow definitions created by the user (ids only).",
+            "contains_pii": False,
+            "reference": "workflow_definitions.created_by -> users.id",
+        },
+        {
+            "table": "workflow_revisions",
+            "description": "Immutable AgentWorkflow YAML revisions authored by the user.",
+            "contains_pii": False,
+            "reference": "workflow_revisions.created_by -> users.id",
+        },
+        {
+            "table": "workflow_runs",
+            "description": "Sandboxed workflow execution records triggered by the user.",
+            "contains_pii": False,
+            "reference": "workflow_runs.triggered_by -> users.id",
+        },
     ]

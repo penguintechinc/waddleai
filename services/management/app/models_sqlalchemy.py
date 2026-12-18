@@ -7,6 +7,7 @@ runtime database operations.
 import logging
 import uuid
 from datetime import datetime
+from enum import IntEnum
 
 from sqlalchemy import (
     JSON,
@@ -1795,6 +1796,202 @@ class AuditLog(Base):
         Index("idx_audit_log_created_at", "created_at"),
         Index("idx_audit_log_user", "user_id", "created_at"),
         Index("idx_audit_log_org", "organization_id", "created_at"),
+    )
+
+
+class SessionStatus(IntEnum):
+    """Lifecycle status codes for ``ephemeral_sessions``."""
+
+    ACTIVE = 1
+    EXPIRED = 2
+    PURGED = 3
+
+
+class WorkflowMode(IntEnum):
+    """Execution mode codes for ``workflow_definitions``."""
+
+    CHAT = 1
+    WORKLOAD = 2
+
+
+class GitSyncStatus(IntEnum):
+    """Sync state codes for ``workflow_git_repos``."""
+
+    NEVER = 1
+    OK = 2
+    CONFLICT = 3
+    ERROR = 4
+
+
+class WorkflowRunStatus(IntEnum):
+    """Execution status codes for ``workflow_runs``."""
+
+    QUEUED = 1
+    RUNNING = 2
+    SUCCEEDED = 3
+    FAILED = 4
+    CANCELLED = 5
+    TIMED_OUT = 6
+
+
+_BIGINT_PK = BigInteger().with_variant(Integer, "sqlite")
+
+
+class EphemeralSession(Base):
+    """Metadata row for a TTL-bounded Valkey-backed ephemeral chat session."""
+
+    __tablename__ = "ephemeral_sessions"
+
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True)
+    public_id = Column(
+        String(36), unique=True, nullable=False, default=lambda: str(uuid.uuid4()), index=True
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    model = Column(String(255), nullable=False)
+    mcp_endpoint_ids = Column(JSON, nullable=True)
+    ttl_seconds = Column(Integer, nullable=False, default=3600)
+    status = Column(SmallInteger, nullable=False, default=int(SessionStatus.ACTIVE))
+    turn_count = Column(Integer, nullable=False, default=0)
+    token_count = Column(BigInteger, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False)
+    purged_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_ephemeral_sessions_org_user", "organization_id", "user_id"),
+        Index("idx_ephemeral_sessions_expires_status", "expires_at", "status"),
+    )
+
+
+class WorkflowGitRepo(Base):
+    """External Git repository configuration for folder-per-workload manifests."""
+
+    __tablename__ = "workflow_git_repos"
+
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True)
+    public_id = Column(
+        String(36), unique=True, nullable=False, default=lambda: str(uuid.uuid4()), index=True
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
+    name = Column(String(255), nullable=False)
+    repo_url = Column(String(1024), nullable=False)
+    default_branch = Column(String(128), nullable=False, default="main")
+    auth_type = Column(SmallInteger, nullable=False, default=1)
+    # Fernet-encrypted with enc: prefix via shared.security.credential_encryption
+    encrypted_credential = Column(String(2048), nullable=True)
+    last_sync_status = Column(SmallInteger, nullable=False, default=int(GitSyncStatus.NEVER))
+    last_commit_sha = Column(String(64), nullable=True)
+    last_synced_at = Column(DateTime, nullable=True)
+    last_error = Column(String(512), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "name", name="uq_workflow_git_repos_org_name"),
+    )
+
+
+class WorkflowDefinition(Base):
+    """Lightweight AgentWorkflow definition scoped to an organization and optional team."""
+
+    __tablename__ = "workflow_definitions"
+
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True)
+    public_id = Column(
+        String(36), unique=True, nullable=False, default=lambda: str(uuid.uuid4()), index=True
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
+    git_repo_id = Column(
+        _BIGINT_PK, ForeignKey("workflow_git_repos.id", ondelete="SET NULL"), nullable=True
+    )
+    slug = Column(String(63), nullable=False)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    mode = Column(SmallInteger, nullable=False, default=int(WorkflowMode.WORKLOAD))
+    current_revision_id = Column(_BIGINT_PK, nullable=True)
+    git_commit_sha = Column(String(64), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "slug", name="uq_workflow_definitions_org_slug"),
+    )
+
+
+class WorkflowRevision(Base):
+    """Immutable secret-validated revision of an AgentWorkflow manifest and scripts."""
+
+    __tablename__ = "workflow_revisions"
+
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True)
+    public_id = Column(
+        String(36), unique=True, nullable=False, default=lambda: str(uuid.uuid4()), index=True
+    )
+    workflow_id = Column(
+        _BIGINT_PK, ForeignKey("workflow_definitions.id", ondelete="CASCADE"), nullable=False
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    version = Column(Integer, nullable=False)
+    manifest_digest = Column(String(64), nullable=False)
+    manifest_yaml = Column(Text, nullable=False)
+    scripts_bundle = Column(JSON, nullable=True)
+    source_prompt = Column(Text, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("workflow_id", "version", name="uq_workflow_revisions_wf_version"),
+    )
+
+
+class WorkflowRun(Base):
+    """Single sandboxed Kubernetes Job execution record for an AgentWorkflow revision."""
+
+    __tablename__ = "workflow_runs"
+
+    id = Column(_BIGINT_PK, primary_key=True, autoincrement=True)
+    public_id = Column(
+        String(36), unique=True, nullable=False, default=lambda: str(uuid.uuid4()), index=True
+    )
+    workflow_id = Column(
+        _BIGINT_PK, ForeignKey("workflow_definitions.id", ondelete="CASCADE"), nullable=False
+    )
+    revision_id = Column(
+        _BIGINT_PK, ForeignKey("workflow_revisions.id", ondelete="RESTRICT"), nullable=False
+    )
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
+    triggered_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    status = Column(SmallInteger, nullable=False, default=int(WorkflowRunStatus.QUEUED))
+    k8s_namespace = Column(String(255), nullable=True)
+    k8s_job_name = Column(String(63), nullable=True)
+    input_payload = Column(JSON, nullable=True)
+    output_payload = Column(JSON, nullable=True)
+    step_trace = Column(JSON, nullable=True)
+    error_message = Column(String(1024), nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_workflow_runs_org_wf_created", "organization_id", "workflow_id", "created_at"),
+        Index("idx_workflow_runs_status", "status"),
     )
 
 
