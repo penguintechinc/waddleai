@@ -291,6 +291,8 @@ class LLMConnector(ABC):
         self.model_list = config.get("model_list", [])
         # connection_links.owner_org_id (AM3): None = shared; set = visible to that org only.
         self.owner_org_id: int | None = config.get("owner_org_id")
+        # Connector type (openai/anthropic/...); ``name`` is the link name. Set by the loader.
+        self.provider_type: str | None = config.get("provider_type")
 
     @abstractmethod
     async def chat_completion(
@@ -3136,6 +3138,7 @@ class LLMConnectionManager:
                     logger.warning(f"Unknown provider: {link.provider}")
                     continue
 
+                connector.provider_type = link.provider
                 self.connectors[link.name] = connector
                 logger.info(f"Loaded connector: {link.name} ({link.provider})")
 
