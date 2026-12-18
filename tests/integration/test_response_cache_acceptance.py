@@ -12,6 +12,7 @@ response_cache_entries) -- no live Postgres/Valkey required, matching the
 rest of this branch's test conventions (see tests/unit/cache/conftest.py).
 """
 
+import json
 import math
 from types import SimpleNamespace
 from typing import cast
@@ -447,9 +448,7 @@ class TestStreamingReplayE2E:
 
         chunks = [c async for c in hit_ctx.stream_iter]
         assembled = "".join(
-            __import__("orjson")
-            .loads(c[len(b"data: ") :])["choices"][0]["delta"]
-            .get("content", "")
+            json.loads(c[len(b"data: ") :])["choices"][0]["delta"].get("content", "")
             for c in chunks[:-1]
         )
         assert assembled == "stub stream" == miss_ctx.response_text

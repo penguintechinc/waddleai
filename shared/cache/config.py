@@ -20,11 +20,10 @@ penguin-dal only (see backend-database.md) -- no runtime SQLAlchemy queries.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
-
-import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +97,7 @@ class CacheConfigResolver:
             if cached is None:
                 missing.append((scope_type, scope_ref))
             else:
-                rows_by_scope[(scope_type, scope_ref)] = orjson.loads(cached)
+                rows_by_scope[(scope_type, scope_ref)] = json.loads(cached)
 
         if missing:
             fetched_rows = await asyncio.to_thread(self._fetch_rows, org_id, vkey_id)
@@ -108,7 +107,7 @@ class CacheConfigResolver:
                 rows_by_scope[(scope_type, scope_ref)] = row
                 await self.valkey.set(
                     scope_cache_key(scope_type, scope_ref),
-                    orjson.dumps(row),
+                    json.dumps(row, separators=(",", ":")).encode("utf-8"),
                     ex=self.scope_ttl_seconds,
                 )
 

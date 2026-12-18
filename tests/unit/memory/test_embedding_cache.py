@@ -1,6 +1,7 @@
 """CachedEmbedder tests: re-embed avoidance, Postgres fallback, isolation by model."""
 
-import orjson
+import json
+
 import pytest
 
 from shared.memory.embedding_cache import CachedEmbedder
@@ -121,7 +122,7 @@ class TestCachedEmbedderHitAvoidsReembed:
         await embedder.embed("nomic-embed-text", "this text must never appear in the cache row")
 
         for stored in db.rows.values():
-            decoded = orjson.loads(stored)
+            decoded = json.loads(stored)
             assert isinstance(decoded, list)
             assert all(isinstance(x, (int, float)) for x in decoded)
             assert "this text must never appear" not in stored

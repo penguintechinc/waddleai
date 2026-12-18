@@ -6,10 +6,10 @@ message_stop termination, TTFB + chunk + error metrics), a mid-stream failure
 streaming cache hit (replay of ctx.stream_iter, post-filter block before replay).
 """
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
-import orjson
 import pytest
 
 from proxy.apps.proxy_server import streaming
@@ -105,7 +105,7 @@ class TestStreamOpenAIChatCompletionMiss:
             )
         ]
 
-        decoded = [orjson.loads(f.split(b"data: ", 1)[1]) for f in frames[:-1]]
+        decoded = [json.loads(f.split(b"data: ", 1)[1]) for f in frames[:-1]]
         assert decoded[0]["choices"][0]["delta"] == {"role": "assistant", "content": "Hello "}
         assert decoded[1]["choices"][0]["delta"] == {"content": "world"}
         assert decoded[-1]["choices"][0]["finish_reason"] == "stop"
@@ -142,7 +142,7 @@ class TestStreamOpenAIChatCompletionMiss:
         ]
 
         assert b"[DONE]" not in b"".join(frames)
-        error_payload = orjson.loads(frames[-1].split(b"data: ", 1)[1])
+        error_payload = json.loads(frames[-1].split(b"data: ", 1)[1])
         assert error_payload["error"]["type"] == "overloaded_error"
         finalize.assert_not_awaited()
         metrics.record_stream_error.assert_called_once_with(
@@ -311,7 +311,7 @@ class TestStreamOpenAIChatCompletionEdgeCases:
             )
         ]
 
-        role_only = orjson.loads(frames[0].split(b"data: ", 1)[1])
+        role_only = json.loads(frames[0].split(b"data: ", 1)[1])
         assert role_only["choices"][0]["delta"] == {"role": "assistant"}
         assert frames[-1] == b"data: [DONE]\n\n"
         metrics.record_stream_chunk.assert_not_called()
@@ -350,9 +350,9 @@ class TestStreamAnthropicMessagesMiss:
             "message_delta",
             "message_stop",
         ]
-        delta_payload = orjson.loads(frames[2].split(b"data: ", 1)[1])
+        delta_payload = json.loads(frames[2].split(b"data: ", 1)[1])
         assert delta_payload["delta"] == {"type": "text_delta", "text": "Hi"}
-        message_delta_payload = orjson.loads(frames[4].split(b"data: ", 1)[1])
+        message_delta_payload = json.loads(frames[4].split(b"data: ", 1)[1])
         assert message_delta_payload["usage"] == {"input_tokens": 3, "output_tokens": 4}
         finalize.assert_awaited_once_with(ctx)
 

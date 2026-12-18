@@ -11,10 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from typing import Any
-
-import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -55,16 +54,24 @@ class CachedEmbedder:
 
         cached = await self.valkey.get(vkey)
         if cached is not None:
-            return orjson.loads(cached)
+            return json.loads(cached)
 
         row_vector = await asyncio.to_thread(self._select_row, model, content_hash)
         if row_vector is not None:
-            await self.valkey.set(vkey, orjson.dumps(row_vector), ex=DEFAULT_TTL_SECONDS)
+            await self.valkey.set(
+                vkey,
+                json.dumps(row_vector, separators=(",", ":")).encode("utf-8"),
+                ex=DEFAULT_TTL_SECONDS,
+            )
             return row_vector
 
         vector = await asyncio.to_thread(self.manager.embed, text)
         await asyncio.to_thread(self._upsert_row, model, content_hash, vector)
-        await self.valkey.set(vkey, orjson.dumps(vector), ex=DEFAULT_TTL_SECONDS)
+        await self.valkey.set(
+            vkey,
+            json.dumps(vector, separators=(",", ":")).encode("utf-8"),
+            ex=DEFAULT_TTL_SECONDS,
+        )
         return vector
 
     # ------------------------------------------------------------------
@@ -78,12 +85,12 @@ class CachedEmbedder:
         )
         if not rows or rows[0][0] is None:
             return None
-        return orjson.loads(rows[0][0])
+        return json.loads(rows[0][0])
 
     def _upsert_row(self, model: str, content_hash: str, vector: list[float]) -> None:
         self.db.executesql(
             "INSERT INTO embedding_cache (model, content_hash, embedding_json, created_at) "
             "VALUES (%s, %s, %s, now()) "
             "ON CONFLICT (model, content_hash) DO NOTHING",
-            (model, content_hash, orjson.dumps(vector).decode("utf-8")),
+            (model, content_hash, json.dumps(vector, separators=(",", ":"))),
         )

@@ -1,6 +1,6 @@
 """Synthetic-SSE replay byte-equivalence tests (spec §6.1/§6.5)."""
 
-import orjson
+import json
 
 from shared.cache.exact import CachedResponse
 from shared.cache.replay import replay_anthropic_sse, replay_openai_sse
@@ -15,7 +15,7 @@ def _parse_openai_sse(lines: list) -> list:
         payload = text[len("data: ") : -2]
         if payload == "[DONE]":
             continue
-        parsed.append(orjson.loads(payload))
+        parsed.append(json.loads(payload))
     return parsed
 
 
@@ -101,7 +101,7 @@ def _parse_anthropic_sse(lines: list) -> list:
         _, rest = text.split("\n", 1)
         assert rest.startswith("data: ")
         payload = rest[len("data: ") : -2]
-        events.append(orjson.loads(payload))
+        events.append(json.loads(payload))
     return events
 
 
@@ -188,7 +188,7 @@ class TestAnthropicReplay:
         deltas = [e for e in events if e["type"] == "content_block_delta"]
         assert all(d["delta"]["type"] == "input_json_delta" for d in deltas)
         assembled_json = "".join(d["delta"]["partial_json"] for d in deltas)
-        assert orjson.loads(assembled_json) == {"city": "Dallas"}
+        assert json.loads(assembled_json) == {"city": "Dallas"}
 
     async def test_ids_consistent_across_frames(self):
         """Ids consistent across frames."""

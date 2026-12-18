@@ -16,11 +16,10 @@ entries simply age out via TTL.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
-
-import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +67,7 @@ class RetrievalResultCache:
         """Return cached results for (org_id, store, query, top_k), computing on miss.
 
         `compute` is only invoked on a miss. Results are cached as JSON;
-        callers pass a `compute` whose return value is orjson-serializable
+        callers pass a `compute` whose return value is JSON-serializable
         (e.g. a list of plain dicts, not ORM objects).
         """
         if not self.enabled:
@@ -79,8 +78,12 @@ class RetrievalResultCache:
 
         cached = await self.valkey.get(key)
         if cached is not None:
-            return orjson.loads(cached)
+            return json.loads(cached)
 
         result = await compute()
-        await self.valkey.set(key, orjson.dumps(result, default=str), ex=self.ttl_seconds)
+        await self.valkey.set(
+            key,
+            json.dumps(result, separators=(",", ":"), default=str).encode("utf-8"),
+            ex=self.ttl_seconds,
+        )
         return result

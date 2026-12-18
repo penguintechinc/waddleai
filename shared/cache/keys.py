@@ -16,10 +16,9 @@ When routing (§7) lands, its resolved route can be threaded through the same
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
-
-import orjson
 
 # Roles/blocks that indicate a tool call has already been *executed* and its
 # result is part of the conversation -- not just that a `tools` schema was
@@ -102,10 +101,12 @@ def _canonical_payload(parts: ExactKeyParts) -> dict[str, Any]:
 def derive_exact_key(parts: ExactKeyParts) -> str:
     """SHA-256 hex digest over the canonical request shape (spec §6.1).
 
-    Canonicalized via ``orjson`` with ``OPT_SORT_KEYS`` so dict key order
-    (and whitespace, which orjson never emits) never affects the digest;
+    Canonicalized via ``json.dumps`` with ``sort_keys=True`` and compact
+    separators so dict key order (and whitespace) never affects the digest;
     list/array order (message order) is preserved as semantically
     meaningful and is *not* sorted.
     """
-    canonical_bytes = orjson.dumps(_canonical_payload(parts), option=orjson.OPT_SORT_KEYS)
+    canonical_bytes = json.dumps(
+        _canonical_payload(parts), separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
     return hashlib.sha256(canonical_bytes).hexdigest()

@@ -102,7 +102,6 @@ mypy>=1.8.0
 mcp>=1.30.0,<2.0
 # Performance
 ujson>=5.13.0
-orjson>=3.9.10
 # Build backend for packages compiled from sdist (no wheel for this
 # platform/Python combo). uv pulls this in automatically today but does
 # not attribute it to any package ("# via" is blank in requirements.txt),

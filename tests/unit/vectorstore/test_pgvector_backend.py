@@ -13,7 +13,8 @@ rather than a second hand-rolled fake.
 
 from __future__ import annotations
 
-import orjson
+import json
+
 import pytest
 
 from shared.vectorstore.base import (
@@ -192,15 +193,15 @@ async def test_upsert_wrong_dimension_point_raises_before_writing_any(
 
 
 async def test_upsert_serializes_vector_and_payload_as_json(backend: PgvectorVectorStore) -> None:
-    """Inserted points store the vector/payload as orjson-round-trippable text columns."""
+    """Inserted points store the vector/payload as JSON-round-trippable text columns."""
     await backend.ensure_collection(_SPEC)
     await backend.upsert(
         _SPEC.name, [VectorPoint(id="p1", vector=[1.0, 2.0, 3.0], payload={"k": "v"})]
     )
 
     row = backend.db._tables["local_vector_points"][0]
-    assert orjson.loads(row.vector_json) == [1.0, 2.0, 3.0]
-    assert orjson.loads(row.payload_json) == {"k": "v"}
+    assert json.loads(row.vector_json) == [1.0, 2.0, 3.0]
+    assert json.loads(row.payload_json) == {"k": "v"}
     assert row.external_id == "p1"
 
 
@@ -214,7 +215,7 @@ async def test_upsert_updates_existing_point_without_duplicating(
 
     rows = backend.db._tables["local_vector_points"]
     assert len(rows) == 1
-    assert orjson.loads(rows[0].vector_json) == [0.0, 1.0, 0.0]
+    assert json.loads(rows[0].vector_json) == [0.0, 1.0, 0.0]
 
 
 # --- search ------------------------------------------------------------------
