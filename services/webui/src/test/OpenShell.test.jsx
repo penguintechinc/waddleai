@@ -196,7 +196,7 @@ describe('OpenShell page', () => {
     expect(screen.getByDisplayValue('penguintech-agent-default')).toBeInTheDocument();
     expect(screen.getByDisplayValue('8192')).toBeInTheDocument();
     expect(screen.getByDisplayValue('http://127.0.0.1:18888')).toBeInTheDocument();
-    expect(screen.getByText(/Ubuntu 26\.04 LTS/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Ubuntu 26\.04 LTS/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/version = 2/)).toBeInTheDocument();
 
     await waitFor(() => {
@@ -215,7 +215,7 @@ describe('OpenShell page', () => {
     expect(writeText).toHaveBeenCalledWith('penguind waddleai sandbox --claude');
 
     fireEvent.click(screen.getByRole('button', { name: 'agent-policy.yaml' }));
-    expect(screen.getByText(/best_effort/)).toBeInTheDocument();
+    expect(screen.getByText(/compatibility: best_effort/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'penguind Profile' }));
     await waitFor(() => {

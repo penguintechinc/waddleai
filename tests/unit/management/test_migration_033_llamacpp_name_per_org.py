@@ -52,7 +52,7 @@ def test_chain_033_follows_032() -> None:
     """033 revises 032 (034 now sits above it)."""
     script = ScriptDirectory.from_config(_cfg("sqlite://"))
     assert script.get_revision(REV).down_revision == PREV
-    assert script.get_heads() == ["034_llamacpp_rotation_lease"]
+    assert script.get_heads() == ["035_openshell_configs"]
 
 
 def test_global_unique_replaced_by_per_org_unique(tmp_path, monkeypatch) -> None:

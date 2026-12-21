@@ -20,11 +20,9 @@ its replacement fail-fast contract.
 """
 
 import json
-import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 

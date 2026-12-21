@@ -68,8 +68,31 @@ jobs:
       - name: Install cargo-llvm-cov and wasm-tools
         run: |
           set -euo pipefail
-          cargo install cargo-llvm-cov --locked --version 0.9.1
-          cargo install wasm-tools --locked --version 1.262.0
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$HOME/.local/bin"
+
+          cov_url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "$cov_url" -o "$tmp/cargo-llvm-cov.tar.gz"
+          echo "b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a  $tmp/cargo-llvm-cov.tar.gz" | sha256sum -c -
+          mkdir -p "$tmp/cov"
+          tar -xzf "$tmp/cargo-llvm-cov.tar.gz" -C "$tmp/cov"
+          cov_bin="$(find "$tmp/cov" -type f -name cargo-llvm-cov | head -n 1)"
+          test -n "$cov_bin"
+          install -m 0755 "$cov_bin" "$HOME/.local/bin/cargo-llvm-cov"
+
+          wt_url="https://github.com/bytecodealliance/wasm-tools/releases/download/v1.262.0/wasm-tools-1.262.0-x86_64-linux.tar.gz"
+          curl -fsSL "$wt_url" -o "$tmp/wasm-tools.tar.gz"
+          echo "655b8df67d54c3ef9b52fc237c4e94bbfbb5f5f43825245cb0940a7002a9ed65  $tmp/wasm-tools.tar.gz" | sha256sum -c -
+          mkdir -p "$tmp/wt"
+          tar -xzf "$tmp/wasm-tools.tar.gz" -C "$tmp/wt"
+          wt_bin="$(find "$tmp/wt" -type f -name wasm-tools | head -n 1)"
+          test -n "$wt_bin"
+          install -m 0755 "$wt_bin" "$HOME/.local/bin/wasm-tools"
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cargo-llvm-cov" --version
+          "$HOME/.local/bin/wasm-tools" --version
 
       - name: Check, test, and enforce 90% coverage on openshell-client
         working-directory: clients/openshell-client
@@ -154,7 +177,6 @@ jobs:
       - name: Lint Helm chart
         run: |
           set -euo pipefail
-          helm dependency build k8s/helm/waddleai
           helm lint k8s/helm/waddleai
 
       - name: Run OpenShell Helm render tests

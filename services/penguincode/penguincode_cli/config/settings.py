@@ -917,7 +917,7 @@ class Settings:
             pgvector=PGVectorStoreConfig(**stores_data.get("pgvector", {})),
         )
         return MemoryConfig(
-            enabled=data.get("enabled", True),
+            enabled=data.get("enabled", False),
             vector_store=data.get("vector_store", "pgvector"),
             embedding_model=data.get("embedding_model", "nomic-embed-text"),
             stores=stores,

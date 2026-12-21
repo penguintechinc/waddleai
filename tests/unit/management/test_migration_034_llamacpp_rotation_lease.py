@@ -29,10 +29,10 @@ def _cols(engine) -> set[str]:
 
 
 def test_chain_034_follows_033_and_is_head() -> None:
-    """034 revises 033 and is the single head."""
+    """034 revises 033 (035 now sits above it)."""
     script = ScriptDirectory.from_config(_cfg("sqlite://"))
     assert script.get_revision(REV).down_revision == PREV
-    assert script.get_heads() == [REV]
+    assert script.get_heads() == ["035_openshell_configs"]
 
 
 def test_upgrade_downgrade_and_guards(tmp_path, monkeypatch) -> None:
