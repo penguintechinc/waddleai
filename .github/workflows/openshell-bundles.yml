@@ -98,37 +98,102 @@ jobs:
         working-directory: clients/openshell-client
         run: |
           set -euo pipefail
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo llvm-cov --fail-under-lines 90
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            set +e
+            "$@" >"$log" 2>&1
+            local rc=$?
+            set -e
+            cat "$log"
+            if [ "$rc" -ne 0 ]; then
+              local tail_msg
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              printf '::error title=%s::%s\n' "$label" "$tail_msg"
+              rm -f "$log"
+              exit "$rc"
+            fi
+            rm -f "$log"
+          }
+          run_checked "openshell-client cargo fmt" cargo fmt --check
+          run_checked "openshell-client cargo clippy" cargo clippy --all-targets -- -D warnings
+          run_checked "openshell-client cargo test" cargo test
+          run_checked "openshell-client cargo llvm-cov" cargo llvm-cov --fail-under-lines 90
 
       - name: Check, test, cover, build, and validate openshell-service bundle
         working-directory: bundles/service/openshell
         run: |
           set -euo pipefail
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo llvm-cov --fail-under-lines 90
-          cargo build --target wasm32-wasip2 --release
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            set +e
+            "$@" >"$log" 2>&1
+            local rc=$?
+            set -e
+            cat "$log"
+            if [ "$rc" -ne 0 ]; then
+              local tail_msg
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              printf '::error title=%s::%s\n' "$label" "$tail_msg"
+              rm -f "$log"
+              exit "$rc"
+            fi
+            rm -f "$log"
+          }
+          run_checked "openshell-service cargo fmt" cargo fmt --check
+          run_checked "openshell-service cargo clippy" cargo clippy --all-targets -- -D warnings
+          run_checked "openshell-service cargo test" cargo test
+          run_checked "openshell-service cargo llvm-cov" cargo llvm-cov --fail-under-lines 90
+          run_checked "openshell-service cargo build wasm" cargo build --target wasm32-wasip2 --release
           mapfile -t wasms < <(find target/wasm32-wasip2/release -maxdepth 1 -name '*.wasm' | sort)
-          test "${#wasms[@]}" -eq 1
-          wasm-tools validate --features all "${wasms[0]}"
+          if [ "${#wasms[@]}" -ne 1 ]; then
+            printf '::error title=%s::expected 1 wasm artifact, found %s: %s\n' \
+              "openshell-service wasm artifact count" "${#wasms[@]}" "${wasms[*]}"
+            exit 1
+          fi
+          run_checked "openshell-service wasm-tools validate" wasm-tools validate --features all "${wasms[0]}"
           echo "Validated WASM bundle: ${wasms[0]}"
 
       - name: Check, test, cover, build, and validate openshell-app bundle
         working-directory: bundles/app/openshell
         run: |
           set -euo pipefail
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo llvm-cov --fail-under-lines 90
-          cargo build --target wasm32-wasip2 --release
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            set +e
+            "$@" >"$log" 2>&1
+            local rc=$?
+            set -e
+            cat "$log"
+            if [ "$rc" -ne 0 ]; then
+              local tail_msg
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              printf '::error title=%s::%s\n' "$label" "$tail_msg"
+              rm -f "$log"
+              exit "$rc"
+            fi
+            rm -f "$log"
+          }
+          run_checked "openshell-app cargo fmt" cargo fmt --check
+          run_checked "openshell-app cargo clippy" cargo clippy --all-targets -- -D warnings
+          run_checked "openshell-app cargo test" cargo test
+          run_checked "openshell-app cargo llvm-cov" cargo llvm-cov --fail-under-lines 90
+          run_checked "openshell-app cargo build wasm" cargo build --target wasm32-wasip2 --release
           mapfile -t wasms < <(find target/wasm32-wasip2/release -maxdepth 1 -name '*.wasm' | sort)
-          test "${#wasms[@]}" -eq 1
-          wasm-tools validate --features all "${wasms[0]}"
+          if [ "${#wasms[@]}" -ne 1 ]; then
+            printf '::error title=%s::expected 1 wasm artifact, found %s: %s\n' \
+              "openshell-app wasm artifact count" "${#wasms[@]}" "${wasms[*]}"
+            exit 1
+          fi
+          run_checked "openshell-app wasm-tools validate" wasm-tools validate --features all "${wasms[0]}"
           echo "Validated WASM bundle: ${wasms[0]}"
 
   openshell-helm-and-shell:
@@ -182,7 +247,26 @@ jobs:
       - name: Run OpenShell Helm render tests
         run: |
           set -euo pipefail
-          PYTHONPATH=. pytest -o addopts="" --noconftest tests/helm/test_openshell_render.py -v
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            set +e
+            "$@" >"$log" 2>&1
+            local rc=$?
+            set -e
+            cat "$log"
+            if [ "$rc" -ne 0 ]; then
+              local tail_msg
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              printf '::error title=%s::%s\n' "$label" "$tail_msg"
+              rm -f "$log"
+              exit "$rc"
+            fi
+            rm -f "$log"
+          }
+          run_checked "OpenShell Helm render tests" env PYTHONPATH=. pytest -o addopts="" --noconftest tests/helm/test_openshell_render.py -v --tb=short
 
       - name: ShellCheck bundle build script
         run: |

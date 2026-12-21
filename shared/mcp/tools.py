@@ -256,20 +256,6 @@ class AdminConfigService(Protocol):
         """Update a provider's configuration."""
         ...
 
-    async def get_openshell_config(self, *, org_id: int) -> dict[str, Any]:
-        """Return the organization's OpenShell server and policy configuration."""
-        ...
-
-    async def update_openshell_config(
-        self, *, org_id: int, config: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Partially or fully update the organization's OpenShell configuration."""
-        ...
-
-    async def reset_openshell_config(self, *, org_id: int) -> dict[str, Any]:
-        """Reset the organization's OpenShell configuration to PenguinTech base defaults."""
-        ...
-
 
 @runtime_checkable
 class HubUserService(Protocol):

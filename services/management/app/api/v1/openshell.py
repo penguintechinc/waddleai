@@ -239,10 +239,17 @@ def _build_config_response(
     )
 
 
+def _db() -> Any:
+    """Return the initialized penguin-dal handle or fail loud."""
+    if extensions.db is None:
+        raise RuntimeError("database not initialized")
+    return extensions.db
+
+
 def _persist_org_config(org_id: int, cfg: dict[str, Any]) -> Any:
     """Upsert an organization's OpenShell config row in penguin-dal."""
     now = datetime.utcnow()
-    dal = extensions.db
+    dal = _db()
     existing = dal(dal.openshell_configs.organization_id == org_id).select().first()
     row_fields = {
         "enabled": bool(cfg["enabled"]),
@@ -302,7 +309,7 @@ async def get_openshell_config():
     try:
 
         def _fetch():
-            dal = extensions.db
+            dal = _db()
             return dal(dal.openshell_configs.organization_id == org_id).select().first()
 
         row = await asyncio.to_thread(_fetch)
@@ -333,7 +340,7 @@ async def update_openshell_config():
     try:
 
         def _load_and_save():
-            dal = extensions.db
+            dal = _db()
             existing = dal(dal.openshell_configs.organization_id == org_id).select().first()
             _, current, _, _ = _resolve_row_config(existing, bundled=bundled)
             merged = merge_openshell_config(current, body)
@@ -403,7 +410,7 @@ async def get_openshell_client_profile():
     try:
 
         def _fetch():
-            dal = extensions.db
+            dal = _db()
             return dal(dal.openshell_configs.organization_id == org_id).select().first()
 
         row = await asyncio.to_thread(_fetch)
@@ -468,7 +475,7 @@ async def lint_openshell_policy():
         else:
 
             def _fetch():
-                dal = extensions.db
+                dal = _db()
                 return dal(dal.openshell_configs.organization_id == org_id).select().first()
 
             row = await asyncio.to_thread(_fetch)

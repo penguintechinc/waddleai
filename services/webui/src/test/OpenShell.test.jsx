@@ -2,7 +2,11 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import OpenShell from '../pages/OpenShell';
-import { useOpenShellEnabled } from '../hooks/useOpenShell';
+import {
+  useOpenShellEnabled,
+  useOpenShellClientProfile,
+  useOpenShellBundles,
+} from '../hooks/useOpenShell';
 
 vi.mock('../pages/OpenShell.css', () => ({}));
 vi.mock('axios');
@@ -475,6 +479,153 @@ describe('OpenShell page', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Request failed');
     });
+  });
+
+  it('populates base defaults for a sparse config without clipboard or bundles', async () => {
+    Object.defineProperty(global.navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+    axios.get.mockImplementation((path) => {
+      if (path === '/api/v1/openshell/config') return Promise.resolve({ data: {} });
+      if (path === '/api/v1/openshell/bundles') return Promise.resolve({ data: {} });
+      return Promise.reject(new Error(`unexpected path ${path}`));
+    });
+
+    renderWithQuery(<OpenShell />);
+    await waitFor(() => {
+      expect(
+        screen.getByText('No OpenShell Foundation bundles reported by the server.'),
+      ).toBeInTheDocument();
+    });
+
+    expect(screen.getByLabelText('Gateway URL')).toHaveDisplayValue('');
+    expect(screen.getByLabelText('Gateway URL')).toHaveAttribute(
+      'placeholder',
+      'http://waddleai-openshell:17670',
+    );
+    expect(screen.getByLabelText('vCPUs')).toHaveDisplayValue('4');
+    expect(screen.getByLabelText('Memory (MiB)')).toHaveDisplayValue('8192');
+    expect(screen.getByLabelText('SearXNG URL')).toHaveDisplayValue('http://127.0.0.1:18888');
+    expect(axios.get).not.toHaveBeenCalledWith('/api/v1/openshell/client-profile');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy claude' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Copied claude' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'agent-policy.yaml' }));
+    fireEvent.click(screen.getByRole('button', { name: 'penguind Profile' }));
+    expect(screen.queryByText(/SPIFFE ID:/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'gateway.toml' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save OpenShell Configuration' }));
+    await waitFor(() => {
+      expect(axios.put).toHaveBeenCalledWith(
+        '/api/v1/openshell/config',
+        expect.objectContaining({
+          gateway_url: '',
+          compute: expect.objectContaining({ vcpus: 4, memory_mib: 8192 }),
+          credentials: expect.objectContaining({ keys: [] }),
+          safe_fetch: expect.objectContaining({ searxng_url: 'http://127.0.0.1:18888' }),
+        }),
+      );
+    });
+  });
+
+  it('uses bundled_gateway_url fallback and handles non-array lint errors and empty rejections', async () => {
+    axios.get.mockImplementation((path) => {
+      if (path === '/api/v1/openshell/config') {
+        return Promise.resolve({
+          data: {
+            bundled_gateway_url: 'http://bundled:17670',
+            credentials: { keys: [{}, { name: 'ONLY_NAME' }] },
+          },
+        });
+      }
+      if (path === '/api/v1/openshell/bundles') return Promise.resolve({ data: { bundles: [] } });
+      return Promise.reject(new Error(`unexpected path ${path}`));
+    });
+
+    renderWithQuery(<OpenShell />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Gateway URL')).toHaveDisplayValue('http://bundled:17670');
+    });
+
+    axios.post.mockResolvedValueOnce({ data: { valid: false } });
+    fireEvent.click(screen.getByRole('button', { name: 'Lint Policy YAML' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Policy Lint Failed:/)).toBeInTheDocument();
+    });
+
+    axios.post.mockRejectedValueOnce({});
+    fireEvent.click(screen.getByRole('button', { name: 'Lint Policy YAML' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Policy Lint Error:/)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Request failed/)).toBeInTheDocument();
+
+    axios.put.mockRejectedValueOnce({});
+    fireEvent.click(screen.getByRole('button', { name: 'Save OpenShell Configuration' }));
+    await waitFor(() => {
+      expect(axios.put).toHaveBeenCalledWith(
+        '/api/v1/openshell/config',
+        expect.objectContaining({
+          gateway_url: 'http://bundled:17670',
+          credentials: expect.objectContaining({ keys: [] }),
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText(/Request failed/).length).toBeGreaterThanOrEqual(2);
+    });
+
+    axios.post.mockRejectedValueOnce({});
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to Base Defaults' }));
+    await waitFor(() => {
+      expect(axios.post).toHaveBeenCalledWith('/api/v1/openshell/config/reset');
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/^Error:/).parentElement).toHaveTextContent('Request failed');
+    });
+  });
+});
+
+function DefaultHooksProbe() {
+  const { data: profile } = useOpenShellClientProfile();
+  const { data: bundles } = useOpenShellBundles();
+  return (
+    <div>
+      <span data-testid="profile-spiffe">{profile?.spiffe_id || 'none'}</span>
+      <span data-testid="bundles-count">{bundles?.bundles?.length ?? 'none'}</span>
+    </div>
+  );
+}
+
+describe('useOpenShell hook defaults', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('enables client profile and bundles queries by default when called with no args', async () => {
+    axios.get.mockImplementation((path) => {
+      if (path === '/api/v1/openshell/client-profile') {
+        return Promise.resolve({ data: { spiffe_id: 'spiffe://penguintech.io/test' } });
+      }
+      if (path === '/api/v1/openshell/bundles') {
+        return Promise.resolve({ data: { bundles: [{ id: 'openshell-service' }] } });
+      }
+      return Promise.reject(new Error(`unexpected path ${path}`));
+    });
+    renderWithQuery(<DefaultHooksProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId('profile-spiffe')).toHaveTextContent(
+        'spiffe://penguintech.io/test',
+      );
+      expect(screen.getByTestId('bundles-count')).toHaveTextContent('1');
+    });
+    expect(axios.get).toHaveBeenCalledWith('/api/v1/openshell/client-profile');
+    expect(axios.get).toHaveBeenCalledWith('/api/v1/openshell/bundles');
   });
 });
 
