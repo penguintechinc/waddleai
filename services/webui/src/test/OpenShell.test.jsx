@@ -2,6 +2,7 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import OpenShell from '../pages/OpenShell';
+import { useOpenShellEnabled } from '../hooks/useOpenShell';
 
 vi.mock('../pages/OpenShell.css', () => ({}));
 vi.mock('axios');
@@ -376,5 +377,139 @@ describe('OpenShell page', () => {
       expect(axios.post).toHaveBeenCalledWith('/api/v1/openshell/config/reset');
     });
     expect(screen.getByText(/reset to PenguinTech base defaults/i)).toBeInTheDocument();
+  });
+
+  it('covers root/section form bindings, empty lint, empty bundles, and clipboard failure', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(global.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    axios.get.mockImplementation((path) => {
+      if (path === '/api/v1/openshell/config') return Promise.resolve({ data: mockConfig });
+      if (path === '/api/v1/openshell/client-profile') return Promise.resolve({ data: mockProfile });
+      if (path === '/api/v1/openshell/bundles') {
+        return Promise.resolve({ data: { openshell_flag_enabled: true, bundles: [] } });
+      }
+      return Promise.reject(new Error(`unexpected path ${path}`));
+    });
+
+    renderWithQuery(<OpenShell />);
+    await waitFor(() => {
+      expect(
+        screen.getByText('No OpenShell Foundation bundles reported by the server.'),
+      ).toBeInTheDocument();
+    });
+
+    // Empty custom policy YAML sends {} to /policy/lint.
+    fireEvent.click(screen.getByRole('button', { name: 'Lint Policy YAML' }));
+    await waitFor(() => {
+      expect(axios.post).toHaveBeenCalledWith('/api/v1/openshell/policy/lint', {});
+    });
+
+    // Exercise bindRoot (checked, value, number), bindSection, bindCredential, and parseLocalProxies.
+    fireEvent.click(screen.getByLabelText('Enable OpenShell Server for this organization'));
+    fireEvent.change(screen.getByLabelText('Gateway URL'), {
+      target: { value: 'https://gw.example.internal:17670' },
+    });
+    fireEvent.change(screen.getByLabelText('Max Sandboxes per Tenant'), {
+      target: { value: '32' },
+    });
+    fireEvent.change(screen.getByLabelText('Local Proxies (name=host:port)'), {
+      target: { value: 'ollama=127.0.0.1:11434\nmalformed-line-without-equals' },
+    });
+    fireEvent.change(screen.getByLabelText('Header 1'), {
+      target: { value: 'Authorization' },
+    });
+    fireEvent.change(screen.getByLabelText('Prefix 1'), {
+      target: { value: 'Bearer ' },
+    });
+    // Re-add an agent CLI to cover the add branch of toggleEnabledAgent.
+    fireEvent.click(screen.getByLabelText('opencode'));
+    fireEvent.click(screen.getByLabelText('opencode'));
+
+    // Clipboard rejection is handled gracefully.
+    fireEvent.click(screen.getByRole('button', { name: 'Copy codex' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Copied codex' })).toBeInTheDocument();
+    });
+
+    // Switch preview tabs and back to gateway.toml.
+    fireEvent.click(screen.getByRole('button', { name: 'agent-policy.yaml' }));
+    expect(screen.getByText(/compatibility: best_effort/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'gateway.toml' }));
+    expect(screen.getByText(/version = 2/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save OpenShell Configuration' }));
+    await waitFor(() => {
+      expect(axios.put).toHaveBeenCalledWith(
+        '/api/v1/openshell/config',
+        expect.objectContaining({
+          enabled: false,
+          gateway_url: 'https://gw.example.internal:17670',
+          max_sandboxes_per_tenant: 32,
+          network: expect.objectContaining({
+            allow_local_proxies: [{ name: 'ollama', target: '127.0.0.1:11434' }],
+          }),
+          credentials: expect.objectContaining({
+            keys: [
+              {
+                name: 'ANTHROPIC_API_KEY',
+                target_domain: 'api.anthropic.com',
+                header: 'Authorization',
+                prefix: 'Bearer ',
+              },
+            ],
+          }),
+        }),
+      );
+    });
+  });
+
+  it('shows fallback Request failed error when axios rejects without response payload', async () => {
+    axios.get.mockImplementation((path) => {
+      if (path === '/api/v1/openshell/config') return Promise.reject(new Error('network down'));
+      return Promise.resolve({ data: {} });
+    });
+    renderWithQuery(<OpenShell />);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Request failed');
+    });
+  });
+});
+
+function FlagProbe() {
+  const enabled = useOpenShellEnabled();
+  return <div data-testid="flag-state">{enabled ? 'on' : 'off'}</div>;
+}
+
+describe('useOpenShellEnabled', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('returns true when /api/v1/openshell/flags reports openshell=true', async () => {
+    axios.get.mockResolvedValue({ data: { openshell: true } });
+    renderWithQuery(<FlagProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId('flag-state')).toHaveTextContent('on');
+    });
+    expect(axios.get).toHaveBeenCalledWith('/api/v1/openshell/flags');
+  });
+
+  it('returns false when /api/v1/openshell/flags reports openshell=false', async () => {
+    axios.get.mockResolvedValue({ data: { openshell: false } });
+    renderWithQuery(<FlagProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId('flag-state')).toHaveTextContent('off');
+    });
+  });
+
+  it('fails closed when /api/v1/openshell/flags rejects', async () => {
+    axios.get.mockRejectedValue(new Error('offline'));
+    renderWithQuery(<FlagProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId('flag-state')).toHaveTextContent('off');
+    });
   });
 });

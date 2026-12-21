@@ -99,6 +99,10 @@ const DEFAULT_FORM = {
   custom_policy_yaml: '',
 };
 
+const fromValue = (e) => e.target.value;
+const fromChecked = (e) => e.target.checked;
+const fromNumber = (e) => Number(e.target.value);
+
 function splitLines(text) {
   return text
     .split('\n')
@@ -249,6 +253,24 @@ function OpenShell() {
   const updateSection = (section, patch) => {
     setForm((prev) => ({ ...prev, [section]: { ...prev[section], ...patch } }));
   };
+
+  const bindRoot =
+    (key, extract = fromValue) =>
+    (e) => {
+      setForm((prev) => ({ ...prev, [key]: extract(e) }));
+    };
+
+  const bindSection =
+    (section, key, extract = fromValue) =>
+    (e) => {
+      updateSection(section, { [key]: extract(e) });
+    };
+
+  const bindCredential = (index, field) => (e) => {
+    updateCredentialKey(index, field, e.target.value);
+  };
+
+  const selectPreviewTab = (tab) => () => setPreviewTab(tab);
 
   const toggleEnabledAgent = (agent) => {
     setForm((prev) => {
@@ -471,7 +493,7 @@ function OpenShell() {
                 id="openshell-enabled"
                 type="checkbox"
                 checked={form.enabled}
-                onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                onChange={bindRoot('enabled', fromChecked)}
               />
               Enable OpenShell Server for this organization
             </label>
@@ -480,9 +502,7 @@ function OpenShell() {
                 id="openshell-allow-unauth"
                 type="checkbox"
                 checked={form.allow_unauthenticated_users}
-                onChange={(e) =>
-                  setForm({ ...form, allow_unauthenticated_users: e.target.checked })
-                }
+                onChange={bindRoot('allow_unauthenticated_users', fromChecked)}
               />
               Allow unauthenticated users (local loopback dev ONLY)
             </label>
@@ -491,7 +511,7 @@ function OpenShell() {
                 id="openshell-policy-prover"
                 type="checkbox"
                 checked={form.policy_prover_enabled}
-                onChange={(e) => setForm({ ...form, policy_prover_enabled: e.target.checked })}
+                onChange={bindRoot('policy_prover_enabled', fromChecked)}
               />
               Enable OpenShell Policy Prover
             </label>
@@ -500,7 +520,7 @@ function OpenShell() {
                 id="openshell-enforce-proxy"
                 type="checkbox"
                 checked={form.enforce_waddleai_proxy}
-                onChange={(e) => setForm({ ...form, enforce_waddleai_proxy: e.target.checked })}
+                onChange={bindRoot('enforce_waddleai_proxy', fromChecked)}
               />
               Route all sandbox inference through WaddleAI Proxy
             </label>
@@ -509,7 +529,7 @@ function OpenShell() {
                 id="openshell-client-bootstrap"
                 type="checkbox"
                 checked={form.client_bootstrap_enabled}
-                onChange={(e) => setForm({ ...form, client_bootstrap_enabled: e.target.checked })}
+                onChange={bindRoot('client_bootstrap_enabled', fromChecked)}
               />
               Allow penguind / CLI client bootstrap
             </label>
@@ -522,7 +542,7 @@ function OpenShell() {
                 id="openshell-gateway-url"
                 type="text"
                 value={form.gateway_url}
-                onChange={(e) => setForm({ ...form, gateway_url: e.target.value })}
+                onChange={bindRoot('gateway_url')}
                 placeholder={config?.bundled_gateway_url || 'http://waddleai-openshell:17670'}
               />
             </div>
@@ -532,7 +552,7 @@ function OpenShell() {
                 id="openshell-policy-name"
                 type="text"
                 value={form.policy_name}
-                onChange={(e) => setForm({ ...form, policy_name: e.target.value })}
+                onChange={bindRoot('policy_name')}
               />
             </div>
             <div className="form-group">
@@ -540,7 +560,7 @@ function OpenShell() {
               <select
                 id="openshell-compute-driver"
                 value={form.compute_driver}
-                onChange={(e) => setForm({ ...form, compute_driver: e.target.value })}
+                onChange={bindRoot('compute_driver')}
               >
                 <option value="vm">MicroVM (vm)</option>
                 <option value="kata-clh">Kata Cloud Hypervisor (kata-clh)</option>
@@ -559,9 +579,7 @@ function OpenShell() {
                 min="1"
                 max="1024"
                 value={form.max_sandboxes_per_tenant}
-                onChange={(e) =>
-                  setForm({ ...form, max_sandboxes_per_tenant: Number(e.target.value) })
-                }
+                onChange={bindRoot('max_sandboxes_per_tenant', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -572,9 +590,7 @@ function OpenShell() {
                 min="60"
                 max="86400"
                 value={form.sandbox_idle_timeout_seconds}
-                onChange={(e) =>
-                  setForm({ ...form, sandbox_idle_timeout_seconds: Number(e.target.value) })
-                }
+                onChange={bindRoot('sandbox_idle_timeout_seconds', fromNumber)}
               />
             </div>
           </div>
@@ -588,7 +604,7 @@ function OpenShell() {
                 id="openshell-rootfs-immutable"
                 type="checkbox"
                 checked={form.compute.rootfs_immutable}
-                onChange={(e) => updateSection('compute', { rootfs_immutable: e.target.checked })}
+                onChange={bindSection('compute', 'rootfs_immutable', fromChecked)}
               />
               Immutable rootfs
             </label>
@@ -597,9 +613,7 @@ function OpenShell() {
                 id="openshell-rootfs-ephemeral"
                 type="checkbox"
                 checked={form.compute.rootfs_ephemeral_overlay}
-                onChange={(e) =>
-                  updateSection('compute', { rootfs_ephemeral_overlay: e.target.checked })
-                }
+                onChange={bindSection('compute', 'rootfs_ephemeral_overlay', fromChecked)}
               />
               Ephemeral overlay disk
             </label>
@@ -608,7 +622,7 @@ function OpenShell() {
                 id="openshell-enable-bind-mounts"
                 type="checkbox"
                 checked={form.compute.enable_bind_mounts}
-                onChange={(e) => updateSection('compute', { enable_bind_mounts: e.target.checked })}
+                onChange={bindSection('compute', 'enable_bind_mounts', fromChecked)}
               />
               Enable bind mounts
             </label>
@@ -617,9 +631,7 @@ function OpenShell() {
                 id="openshell-allow-driver-config"
                 type="checkbox"
                 checked={form.compute.allow_driver_config}
-                onChange={(e) =>
-                  updateSection('compute', { allow_driver_config: e.target.checked })
-                }
+                onChange={bindSection('compute', 'allow_driver_config', fromChecked)}
               />
               Allow driver config overrides
             </label>
@@ -628,9 +640,7 @@ function OpenShell() {
                 id="openshell-resource-admission"
                 type="checkbox"
                 checked={form.compute.resource_admission_enabled}
-                onChange={(e) =>
-                  updateSection('compute', { resource_admission_enabled: e.target.checked })
-                }
+                onChange={bindSection('compute', 'resource_admission_enabled', fromChecked)}
               />
               Enable VM resource admission controller
             </label>
@@ -641,7 +651,7 @@ function OpenShell() {
               <select
                 id="openshell-policy-driver"
                 value={form.compute.driver}
-                onChange={(e) => updateSection('compute', { driver: e.target.value })}
+                onChange={bindSection('compute', 'driver')}
               >
                 <option value="openshell-driver-vm">openshell-driver-vm</option>
                 <option value="kata-clh">kata-clh</option>
@@ -657,7 +667,7 @@ function OpenShell() {
                 min="1"
                 max="128"
                 value={form.compute.vcpus}
-                onChange={(e) => updateSection('compute', { vcpus: Number(e.target.value) })}
+                onChange={bindSection('compute', 'vcpus', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -668,7 +678,7 @@ function OpenShell() {
                 min="512"
                 max="524288"
                 value={form.compute.memory_mib}
-                onChange={(e) => updateSection('compute', { memory_mib: Number(e.target.value) })}
+                onChange={bindSection('compute', 'memory_mib', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -679,9 +689,7 @@ function OpenShell() {
                 min="1"
                 max="2048"
                 value={form.compute.overlay_disk_gib}
-                onChange={(e) =>
-                  updateSection('compute', { overlay_disk_gib: Number(e.target.value) })
-                }
+                onChange={bindSection('compute', 'overlay_disk_gib', fromNumber)}
               />
             </div>
           </div>
@@ -694,7 +702,7 @@ function OpenShell() {
                 min="1"
                 max="65535"
                 value={form.compute.sandbox_uid}
-                onChange={(e) => updateSection('compute', { sandbox_uid: Number(e.target.value) })}
+                onChange={bindSection('compute', 'sandbox_uid', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -705,7 +713,7 @@ function OpenShell() {
                 min="1"
                 max="65535"
                 value={form.compute.sandbox_gid}
-                onChange={(e) => updateSection('compute', { sandbox_gid: Number(e.target.value) })}
+                onChange={bindSection('compute', 'sandbox_gid', fromNumber)}
               />
             </div>
           </div>
@@ -719,7 +727,7 @@ function OpenShell() {
               <select
                 id="openshell-default-egress"
                 value={form.network.default_egress}
-                onChange={(e) => updateSection('network', { default_egress: e.target.value })}
+                onChange={bindSection('network', 'default_egress')}
               >
                 <option value="deny">Deny (Strict Default-Deny)</option>
                 <option value="allow">Allow</option>
@@ -735,7 +743,7 @@ function OpenShell() {
                   id="openshell-audit-blocked"
                   type="checkbox"
                   checked={form.network.audit_blocked}
-                  onChange={(e) => updateSection('network', { audit_blocked: e.target.checked })}
+                  onChange={bindSection('network', 'audit_blocked', fromChecked)}
                 />
                 Audit blocked egress attempts
               </label>
@@ -749,7 +757,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.network.deny_cidrs_text}
-                onChange={(e) => updateSection('network', { deny_cidrs_text: e.target.value })}
+                onChange={bindSection('network', 'deny_cidrs_text')}
               />
             </div>
             <div className="form-group">
@@ -759,7 +767,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={6}
                 value={form.network.allow_domains_text}
-                onChange={(e) => updateSection('network', { allow_domains_text: e.target.value })}
+                onChange={bindSection('network', 'allow_domains_text')}
               />
             </div>
             <div className="form-group">
@@ -769,9 +777,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.network.allow_local_proxies_text}
-                onChange={(e) =>
-                  updateSection('network', { allow_local_proxies_text: e.target.value })
-                }
+                onChange={bindSection('network', 'allow_local_proxies_text')}
                 placeholder="ollama=127.0.0.1:11434"
               />
             </div>
@@ -786,7 +792,7 @@ function OpenShell() {
                 id="openshell-safe-fetch-enabled"
                 type="checkbox"
                 checked={form.safe_fetch.enabled}
-                onChange={(e) => updateSection('safe_fetch', { enabled: e.target.checked })}
+                onChange={bindSection('safe_fetch', 'enabled', fromChecked)}
               />
               Enable Safe Fetch proxy
             </label>
@@ -795,7 +801,7 @@ function OpenShell() {
                 id="openshell-safe-fetch-dnsbl"
                 type="checkbox"
                 checked={form.safe_fetch.dnsbl_enabled}
-                onChange={(e) => updateSection('safe_fetch', { dnsbl_enabled: e.target.checked })}
+                onChange={bindSection('safe_fetch', 'dnsbl_enabled', fromChecked)}
               />
               Enable DNSBL filtering
             </label>
@@ -804,9 +810,7 @@ function OpenShell() {
                 id="openshell-safe-fetch-cf-malware"
                 type="checkbox"
                 checked={form.safe_fetch.cloudflare_malware_dns}
-                onChange={(e) =>
-                  updateSection('safe_fetch', { cloudflare_malware_dns: e.target.checked })
-                }
+                onChange={bindSection('safe_fetch', 'cloudflare_malware_dns', fromChecked)}
               />
               Use Cloudflare Malware DNS
             </label>
@@ -815,7 +819,7 @@ function OpenShell() {
                 id="openshell-safe-fetch-urlhaus"
                 type="checkbox"
                 checked={form.safe_fetch.urlhaus_enabled}
-                onChange={(e) => updateSection('safe_fetch', { urlhaus_enabled: e.target.checked })}
+                onChange={bindSection('safe_fetch', 'urlhaus_enabled', fromChecked)}
               />
               Enable URLhaus blocklist
             </label>
@@ -824,9 +828,7 @@ function OpenShell() {
                 id="openshell-safe-fetch-sanitize"
                 type="checkbox"
                 checked={form.safe_fetch.sanitize_prompt_injections}
-                onChange={(e) =>
-                  updateSection('safe_fetch', { sanitize_prompt_injections: e.target.checked })
-                }
+                onChange={bindSection('safe_fetch', 'sanitize_prompt_injections', fromChecked)}
               />
               Sanitize prompt injections in fetched content
             </label>
@@ -838,7 +840,7 @@ function OpenShell() {
                 id="openshell-searxng-url"
                 type="text"
                 value={form.safe_fetch.searxng_url}
-                onChange={(e) => updateSection('safe_fetch', { searxng_url: e.target.value })}
+                onChange={bindSection('safe_fetch', 'searxng_url')}
                 placeholder="http://127.0.0.1:18888"
               />
             </div>
@@ -850,9 +852,7 @@ function OpenShell() {
                 min="1024"
                 max="52428800"
                 value={form.safe_fetch.max_bytes}
-                onChange={(e) =>
-                  updateSection('safe_fetch', { max_bytes: Number(e.target.value) })
-                }
+                onChange={bindSection('safe_fetch', 'max_bytes', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -863,9 +863,7 @@ function OpenShell() {
                 min="1"
                 max="120"
                 value={form.safe_fetch.timeout_seconds}
-                onChange={(e) =>
-                  updateSection('safe_fetch', { timeout_seconds: Number(e.target.value) })
-                }
+                onChange={bindSection('safe_fetch', 'timeout_seconds', fromNumber)}
               />
             </div>
           </div>
@@ -878,7 +876,7 @@ function OpenShell() {
               className="code-textarea"
               rows={3}
               value={form.safe_fetch.deny_domains_text}
-              onChange={(e) => updateSection('safe_fetch', { deny_domains_text: e.target.value })}
+              onChange={bindSection('safe_fetch', 'deny_domains_text')}
               placeholder="localhost"
             />
           </div>
@@ -892,9 +890,7 @@ function OpenShell() {
                 id="openshell-ephemeral-no-keep"
                 type="checkbox"
                 checked={form.sandbox_runtime.ephemeral_no_keep}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { ephemeral_no_keep: e.target.checked })
-                }
+                onChange={bindSection('sandbox_runtime', 'ephemeral_no_keep', fromChecked)}
               />
               Ephemeral sandboxes (no-keep)
             </label>
@@ -903,9 +899,7 @@ function OpenShell() {
                 id="openshell-vm-local-keyring"
                 type="checkbox"
                 checked={form.sandbox_runtime.vm_local_keyring}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { vm_local_keyring: e.target.checked })
-                }
+                onChange={bindSection('sandbox_runtime', 'vm_local_keyring', fromChecked)}
               />
               Enable VM-local keyring
             </label>
@@ -914,11 +908,11 @@ function OpenShell() {
                 id="openshell-agy-disable-terminal-sandbox"
                 type="checkbox"
                 checked={form.sandbox_runtime.agy_disable_terminal_sandbox}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', {
-                    agy_disable_terminal_sandbox: e.target.checked,
-                  })
-                }
+                onChange={bindSection(
+                  'sandbox_runtime',
+                  'agy_disable_terminal_sandbox',
+                  fromChecked,
+                )}
               />
               Disable agy terminal sandbox (workaround #6522)
             </label>
@@ -930,9 +924,7 @@ function OpenShell() {
                 id="openshell-version"
                 type="text"
                 value={form.sandbox_runtime.openshell_version}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { openshell_version: e.target.value })
-                }
+                onChange={bindSection('sandbox_runtime', 'openshell_version')}
                 placeholder="0.1.0"
               />
             </div>
@@ -942,9 +934,7 @@ function OpenShell() {
                 id="openshell-default-rootfs"
                 type="text"
                 value={form.sandbox_runtime.default_rootfs_path}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { default_rootfs_path: e.target.value })
-                }
+                onChange={bindSection('sandbox_runtime', 'default_rootfs_path')}
                 placeholder="/var/lib/openshell/rootfs"
               />
             </div>
@@ -956,9 +946,7 @@ function OpenShell() {
                 min="0"
                 max="128"
                 value={form.sandbox_runtime.max_bind_mounts}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { max_bind_mounts: Number(e.target.value) })
-                }
+                onChange={bindSection('sandbox_runtime', 'max_bind_mounts', fromNumber)}
               />
             </div>
             <div className="form-group">
@@ -967,9 +955,7 @@ function OpenShell() {
                 id="openshell-agy-color-scheme"
                 type="text"
                 value={form.sandbox_runtime.agy_color_scheme}
-                onChange={(e) =>
-                  updateSection('sandbox_runtime', { agy_color_scheme: e.target.value })
-                }
+                onChange={bindSection('sandbox_runtime', 'agy_color_scheme')}
               />
             </div>
           </div>
@@ -1003,7 +989,7 @@ function OpenShell() {
               <select
                 id="openshell-cred-mode"
                 value={form.credentials.mode}
-                onChange={(e) => updateSection('credentials', { mode: e.target.value })}
+                onChange={bindSection('credentials', 'mode')}
               >
                 <option value="proxy-inject">proxy-inject</option>
                 <option value="disabled">disabled</option>
@@ -1014,7 +1000,7 @@ function OpenShell() {
               <select
                 id="openshell-cred-source"
                 value={form.credentials.source}
-                onChange={(e) => updateSection('credentials', { source: e.target.value })}
+                onChange={bindSection('credentials', 'source')}
               >
                 <option value="system-keychain">system-keychain</option>
                 <option value="waddleai-proxy">waddleai-proxy</option>
@@ -1027,9 +1013,7 @@ function OpenShell() {
                 id="openshell-keychain-service"
                 type="text"
                 value={form.credentials.keychain_service}
-                onChange={(e) =>
-                  updateSection('credentials', { keychain_service: e.target.value })
-                }
+                onChange={bindSection('credentials', 'keychain_service')}
               />
             </div>
           </div>
@@ -1039,9 +1023,7 @@ function OpenShell() {
                 id="openshell-allow-env-secrets"
                 type="checkbox"
                 checked={form.credentials.allow_sandbox_env_secrets}
-                onChange={(e) =>
-                  updateSection('credentials', { allow_sandbox_env_secrets: e.target.checked })
-                }
+                onChange={bindSection('credentials', 'allow_sandbox_env_secrets', fromChecked)}
               />
               Allow raw secrets in sandbox environment variables (NOT recommended)
             </label>
@@ -1054,25 +1036,25 @@ function OpenShell() {
                   aria-label={`Credential name ${idx + 1}`}
                   placeholder="ENV_VAR_NAME"
                   value={row.name}
-                  onChange={(e) => updateCredentialKey(idx, 'name', e.target.value)}
+                  onChange={bindCredential(idx, 'name')}
                 />
                 <input
                   aria-label={`Target domain ${idx + 1}`}
                   placeholder="api.example.com"
                   value={row.target_domain}
-                  onChange={(e) => updateCredentialKey(idx, 'target_domain', e.target.value)}
+                  onChange={bindCredential(idx, 'target_domain')}
                 />
                 <input
                   aria-label={`Header ${idx + 1}`}
                   placeholder="Authorization"
                   value={row.header}
-                  onChange={(e) => updateCredentialKey(idx, 'header', e.target.value)}
+                  onChange={bindCredential(idx, 'header')}
                 />
                 <input
                   aria-label={`Prefix ${idx + 1}`}
                   placeholder="Bearer "
                   value={row.prefix}
-                  onChange={(e) => updateCredentialKey(idx, 'prefix', e.target.value)}
+                  onChange={bindCredential(idx, 'prefix')}
                 />
                 <button
                   type="button"
@@ -1097,7 +1079,7 @@ function OpenShell() {
                 id="openshell-workspace-rw"
                 type="checkbox"
                 checked={form.filesystem.workspace_rw}
-                onChange={(e) => updateSection('filesystem', { workspace_rw: e.target.checked })}
+                onChange={bindSection('filesystem', 'workspace_rw', fromChecked)}
               />
               Mount project workspace read-write (workspace_rw)
             </label>
@@ -1106,7 +1088,7 @@ function OpenShell() {
                 id="openshell-include-workdir"
                 type="checkbox"
                 checked={form.filesystem.include_workdir}
-                onChange={(e) => updateSection('filesystem', { include_workdir: e.target.checked })}
+                onChange={bindSection('filesystem', 'include_workdir', fromChecked)}
               />
               Include workdir in read_write (include_workdir)
             </label>
@@ -1117,7 +1099,7 @@ function OpenShell() {
               <select
                 id="openshell-landlock-compat"
                 value={form.landlock.compatibility}
-                onChange={(e) => updateSection('landlock', { compatibility: e.target.value })}
+                onChange={bindSection('landlock', 'compatibility')}
               >
                 <option value="best_effort">best_effort</option>
                 <option value="hard_requirement">hard_requirement</option>
@@ -1133,7 +1115,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.filesystem.read_only_text}
-                onChange={(e) => updateSection('filesystem', { read_only_text: e.target.value })}
+                onChange={bindSection('filesystem', 'read_only_text')}
               />
             </div>
             <div className="form-group">
@@ -1143,7 +1125,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.filesystem.read_write_text}
-                onChange={(e) => updateSection('filesystem', { read_write_text: e.target.value })}
+                onChange={bindSection('filesystem', 'read_write_text')}
               />
             </div>
           </div>
@@ -1155,9 +1137,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.filesystem.deny_host_paths_text}
-                onChange={(e) =>
-                  updateSection('filesystem', { deny_host_paths_text: e.target.value })
-                }
+                onChange={bindSection('filesystem', 'deny_host_paths_text')}
               />
             </div>
             <div className="form-group">
@@ -1169,7 +1149,7 @@ function OpenShell() {
                 className="code-textarea"
                 rows={4}
                 value={form.allowed_binaries_text}
-                onChange={(e) => setForm({ ...form, allowed_binaries_text: e.target.value })}
+                onChange={bindRoot('allowed_binaries_text')}
                 placeholder={'/usr/bin/git\n/usr/bin/python3'}
               />
             </div>
@@ -1193,7 +1173,7 @@ function OpenShell() {
               className="code-textarea"
               rows={5}
               value={form.custom_policy_yaml}
-              onChange={(e) => setForm({ ...form, custom_policy_yaml: e.target.value })}
+              onChange={bindRoot('custom_policy_yaml')}
             />
           </div>
           {lintError && (
@@ -1231,7 +1211,7 @@ function OpenShell() {
                 id="openshell-display-enabled"
                 type="checkbox"
                 checked={form.display.enabled}
-                onChange={(e) => updateSection('display', { enabled: e.target.checked })}
+                onChange={bindSection('display', 'enabled', fromChecked)}
               />
               Forward host display into sandbox
             </label>
@@ -1240,11 +1220,11 @@ function OpenShell() {
                 id="openshell-disable-dbus-keyring"
                 type="checkbox"
                 checked={form.display.disable_dbus_keyring_when_headless}
-                onChange={(e) =>
-                  updateSection('display', {
-                    disable_dbus_keyring_when_headless: e.target.checked,
-                  })
-                }
+                onChange={bindSection(
+                  'display',
+                  'disable_dbus_keyring_when_headless',
+                  fromChecked,
+                )}
               />
               Unset D-Bus keyring when headless (prevents gcr-prompter crash)
             </label>
@@ -1255,7 +1235,7 @@ function OpenShell() {
               <select
                 id="openshell-display-backend"
                 value={form.display.backend}
-                onChange={(e) => updateSection('display', { backend: e.target.value })}
+                onChange={bindSection('display', 'backend')}
               >
                 <option value="wayland">Wayland (Ubuntu 26.04 LTS default)</option>
                 <option value="x11">X11</option>
@@ -1268,7 +1248,7 @@ function OpenShell() {
                 id="openshell-wayland-display"
                 type="text"
                 value={form.display.wayland_display}
-                onChange={(e) => updateSection('display', { wayland_display: e.target.value })}
+                onChange={bindSection('display', 'wayland_display')}
               />
             </div>
             <div className="form-group">
@@ -1277,7 +1257,7 @@ function OpenShell() {
                 id="openshell-x11-display"
                 type="text"
                 value={form.display.x11_display}
-                onChange={(e) => updateSection('display', { x11_display: e.target.value })}
+                onChange={bindSection('display', 'x11_display')}
               />
             </div>
             <div className="form-group">
@@ -1286,7 +1266,7 @@ function OpenShell() {
                 id="openshell-xdg-runtime"
                 type="text"
                 value={form.display.xdg_runtime_dir}
-                onChange={(e) => updateSection('display', { xdg_runtime_dir: e.target.value })}
+                onChange={bindSection('display', 'xdg_runtime_dir')}
               />
             </div>
           </div>
@@ -1358,21 +1338,21 @@ function OpenShell() {
             <button
               type="button"
               className={previewTab === 'gateway' ? 'tab-active' : ''}
-              onClick={() => setPreviewTab('gateway')}
+              onClick={selectPreviewTab('gateway')}
             >
               gateway.toml
             </button>
             <button
               type="button"
               className={previewTab === 'policy' ? 'tab-active' : ''}
-              onClick={() => setPreviewTab('policy')}
+              onClick={selectPreviewTab('policy')}
             >
               agent-policy.yaml
             </button>
             <button
               type="button"
               className={previewTab === 'client' ? 'tab-active' : ''}
-              onClick={() => setPreviewTab('client')}
+              onClick={selectPreviewTab('client')}
             >
               penguind Profile
             </button>
