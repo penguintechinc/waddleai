@@ -121,26 +121,48 @@ jobs:
           for pair in cc:cc gcc:cc c++:c++ g++:c++; do
             shim="${pair%%:*}"
             mode="${pair##*:}"
-            cat > "$HOME/.local/bin/${shim}" <<EOF
-          #!/usr/bin/env bash
+            printf '#!/usr/bin/env bash\nmode=%q\n' "$mode" > "$HOME/.local/bin/${shim}"
+            cat >> "$HOME/.local/bin/${shim}" <<'EOF'
           set -euo pipefail
-          zig_bin="\$HOME/.local/lib/ziglang/zig"
+          zig_bin="$HOME/.local/lib/ziglang/zig"
           has_target=0
           is_probe=0
-          for arg in "\$@"; do
-            case "\$arg" in
-              -target|--target|--target=*) has_target=1 ;;
-              --version|-v|-V|-dumpversion|-dumpmachine) is_probe=1 ;;
+          expect_target=0
+          args=()
+          for arg in "$@"; do
+            if [ "$expect_target" -eq 1 ]; then
+              expect_target=0
+              has_target=1
+              args+=("${arg//-unknown-linux-/-linux-}")
+              continue
+            fi
+            case "$arg" in
+              -target|--target)
+                expect_target=1
+                args+=("-target")
+                ;;
+              -target=*|--target=*)
+                has_target=1
+                val="${arg#*=}"
+                args+=("-target" "${val//-unknown-linux-/-linux-}")
+                ;;
+              --version|-v|-V|-dumpversion|-dumpmachine)
+                is_probe=1
+                args+=("$arg")
+                ;;
+              *)
+                args+=("$arg")
+                ;;
             esac
           done
           extra=()
-          if [ "\$has_target" -eq 0 ]; then
+          if [ "$has_target" -eq 0 ]; then
             extra+=(-target x86_64-linux-gnu)
           fi
-          if [ "\$is_probe" -eq 0 ]; then
+          if [ "$is_probe" -eq 0 ]; then
             extra+=(-Qunused-arguments -fno-sanitize=undefined)
           fi
-          exec "\$zig_bin" ${mode} "\${extra[@]}" "\$@"
+          exec "$zig_bin" "$mode" ${extra[@]+"${extra[@]}"} ${args[@]+"${args[@]}"}
           EOF
             chmod 0755 "$HOME/.local/bin/${shim}"
           done
