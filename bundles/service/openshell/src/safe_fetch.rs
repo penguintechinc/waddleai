@@ -180,10 +180,11 @@ fn parse_ip_or_obfuscated(host: &str) -> Option<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(ip);
     }
-    if let Some(hex_str) = host.strip_prefix("0x") {
-        return u32::from_str_radix(hex_str, 16)
-            .ok()
-            .map(|v| IpAddr::V4(Ipv4Addr::from(v)));
+    if let Some(ip) = host
+        .strip_prefix("0x")
+        .and_then(|hex_str| u32::from_str_radix(hex_str, 16).ok())
+    {
+        return Some(IpAddr::V4(Ipv4Addr::from(ip)));
     }
     if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit()) {
         return host
