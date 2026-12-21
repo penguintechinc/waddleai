@@ -47,9 +47,23 @@ jobs:
       - name: Install Rust 1.98.0 toolchain and wasm32-wasip2 target
         run: |
           set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            url="https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init"
+            curl -fsSL "$url" -o "$tmp/rustup-init"
+            curl -fsSL "${url}.sha256" -o "$tmp/rustup-init.sha256"
+            expected="$(awk '{print $1}' "$tmp/rustup-init.sha256")"
+            echo "${expected}  $tmp/rustup-init" | sha256sum -c -
+            chmod 0755 "$tmp/rustup-init"
+            "$tmp/rustup-init" -y --no-modify-path --profile minimal \
+              --default-toolchain 1.98.0 --component clippy,rustfmt,llvm-tools-preview
+          fi
           rustup toolchain install 1.98.0 --profile minimal --component clippy,rustfmt,llvm-tools-preview
           rustup default 1.98.0
           rustup target add wasm32-wasip2
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install cargo-llvm-cov and wasm-tools
         run: |
@@ -125,7 +139,7 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
           echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  /tmp/shellcheck.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/shellcheck.tar.xz -C /tmp shellcheck-v0.10.0/shellcheck
+          python3 -c 'import tarfile; tarfile.open("/tmp/shellcheck.tar.xz", "r:xz").extract("shellcheck-v0.10.0/shellcheck", path="/tmp", filter="data")'
           mkdir -p "$HOME/.local/bin"
           install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck "$HOME/.local/bin/shellcheck"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

@@ -186,7 +186,6 @@ SURFACES: tuple[Surface, ...] = (
     Surface("proxy /v1/chat/completions (ok/malformed/unauth)", "captured", "golden snapshots"),
     Surface("proxy /v1/messages (malformed/unauth)", "captured", "golden snapshots"),
     Surface("proxy /v1/models (list/unauth)", "captured", "golden snapshots"),
-    Surface("proxy /mem0/* (removed)", "removed", "mem0 dropped"),
     Surface(
         "management /api/v1/* auth/orgs/keys/quotas/routing",
         "captured",

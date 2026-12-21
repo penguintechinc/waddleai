@@ -1,4 +1,4 @@
-"""Golden-snapshot contract tests for the proxy service's `/v1/*` and `/mem0/*` HTTP surface.
+"""Golden-snapshot contract tests for the proxy service's `/v1/*` HTTP surface.
 
 Captured against the current implementation. These snapshots are the
 behavior baseline that upcoming k8s/dependency changes must preserve.
@@ -11,13 +11,9 @@ which seeds one deterministic org/user/api_key and mints a real signed
 Bearer JWT (see ProxyServer._seed_contract_test_data() in
 proxy/apps/proxy_server/main.py). `_auth()` fetches that token (and the
 seeded wa- API key) from the test-only `/_contract_test/token` endpoint,
-which only exists under that flag. Some responses still genuinely capture
-current bugs (e.g. the mem0 delete/clear routes 500ing with an HTML body
-against the sqlite contract-test schema) -- that is intentional: the point of
-a golden snapshot is to lock in *current* behavior, not idealized behavior.
-(The /v1/chat/completions and /v1/messages malformed-body snapshots were
-updated from 500 to 400 by audit-2026-09-14-wave2 once input validation was
-added -- see those two tests.)
+which only exists under that flag. (The `/v1/chat/completions` and `/v1/messages`
+malformed-body snapshots were updated from 500 to 400 by audit-2026-09-14-wave2
+once input validation was added -- see those two tests.)
 """
 
 import httpx
@@ -287,5 +283,3 @@ def test_messages_auth_bad_key(proxy_url):
 # Memory access-control scope (personal vs org) — see
 # docs/superpowers/specs/2026-07-14-memory-access-control-design.md
 # ---------------------------------------------------------------------------
-
-

@@ -16,6 +16,7 @@ vi.mock('react-router-dom', () => ({
 }));
 
 vi.mock('../hooks/useVllmFleet', () => ({ useVllmRayEnabled: vi.fn() }));
+vi.mock('../hooks/useOpenShell', () => ({ useOpenShellEnabled: vi.fn(() => false) }));
 
 const mockLogout = vi.fn();
 vi.mock('../contexts/AuthContext', () => ({
@@ -24,11 +25,13 @@ vi.mock('../contexts/AuthContext', () => ({
 
 import { useAuth } from '../contexts/AuthContext';
 import { useVllmRayEnabled } from '../hooks/useVllmFleet';
+import { useOpenShellEnabled } from '../hooks/useOpenShell';
 
 describe('Header', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mockNavigate.mockReset();
+    useOpenShellEnabled.mockReturnValue(false);
   });
 
   it('renders the WaddleAI brand name', () => {
@@ -125,5 +128,16 @@ describe('Header', () => {
     useVllmRayEnabled.mockReturnValue(false);
     render(<Header />);
     expect(screen.queryByText('GPU Fleet')).toBeNull();
+  });
+
+  it('shows the OpenShell link only when the flag is on', () => {
+    useAuth.mockReturnValue({ user: { username: 'admin', role: 'Admin' }, logout: mockLogout });
+    useOpenShellEnabled.mockReturnValue(true);
+    const { unmount } = render(<Header />);
+    expect(screen.getByText('OpenShell').closest('a')).toHaveAttribute('href', '/openshell');
+    unmount();
+    useOpenShellEnabled.mockReturnValue(false);
+    render(<Header />);
+    expect(screen.queryByText('OpenShell')).toBeNull();
   });
 });

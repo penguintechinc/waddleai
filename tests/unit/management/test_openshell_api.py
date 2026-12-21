@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import pytest
 import yaml
@@ -85,15 +86,18 @@ class TestOpenShellConfig:
         assert data["compute"]["resource_admission_enabled"] is False
         assert data["network"]["default_egress"] == "deny"
         assert "169.254.169.254/32" in data["network"]["deny_cidrs"]
-        assert "*.penguintech.cloud" in data["network"]["allow_domains"]
-        assert "*.anthropic.com" in data["network"]["allow_domains"]
-        assert "claude.ai" in data["network"]["allow_domains"]
-        assert "claude.com" in data["network"]["allow_domains"]
-        assert "chatgpt.com" in data["network"]["allow_domains"]
-        assert "accounts.google.com" in data["network"]["allow_domains"]
-        assert "antigravity.google" in data["network"]["allow_domains"]
-        assert "api.githubcopilot.com" in data["network"]["allow_domains"]
-        assert "index.crates.io" in data["network"]["allow_domains"]
+        expected_domains = {
+            "*.penguintech.cloud",
+            "*.anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "chatgpt.com",
+            "accounts.google.com",
+            "antigravity.google",
+            "api.githubcopilot.com",
+            "index.crates.io",
+        }
+        assert expected_domains.issubset(set(data["network"]["allow_domains"]))
         assert (
             "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
             in data["allowed_binaries"]
@@ -388,7 +392,9 @@ class TestOpenShellClientProfile:
         data = await resp.get_json()
         assert data["enabled"] is True
         assert data["gateway_url"] == "grpcs://openshell.internal:17670"
-        assert data["spiffe_id"].startswith("spiffe://penguintech.io/")
+        parsed_spiffe = urlparse(data["spiffe_id"])
+        assert parsed_spiffe.scheme == "spiffe"
+        assert parsed_spiffe.netloc == "penguintech.io"
         assert data["display"]["enabled"] is True
         assert data["display"]["backend"] == "wayland"
         assert data["landlock"]["compatibility"] == "best_effort"
