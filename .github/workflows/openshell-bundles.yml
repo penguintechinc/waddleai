@@ -128,12 +128,18 @@ jobs:
           has_target=0
           is_probe=0
           expect_target=0
+          expect_undef=0
           args=()
           for arg in "$@"; do
             if [ "$expect_target" -eq 1 ]; then
               expect_target=0
               has_target=1
               args+=("${arg//-unknown-linux-/-linux-}")
+              continue
+            fi
+            if [ "$expect_undef" -eq 1 ]; then
+              expect_undef=0
+              args+=("-Wl,-u,${arg}")
               continue
             fi
             case "$arg" in
@@ -145,6 +151,12 @@ jobs:
                 has_target=1
                 val="${arg#*=}"
                 args+=("-target" "${val//-unknown-linux-/-linux-}")
+                ;;
+              -u)
+                expect_undef=1
+                ;;
+              -u?*)
+                args+=("-Wl,-u,${arg#-u}")
                 ;;
               --version|-v|-V|-dumpversion|-dumpmachine)
                 is_probe=1
@@ -196,7 +208,7 @@ jobs:
             cat "$log"
             if [ "$rc" -ne 0 ]; then
               local tail_msg
-              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{ if (length($0) > 300) s = substr($0, 1, 297) "..."; else s = $0; printf "%s%%0A", s }')"
               printf '::error title=%s::%s\n' "$label" "$tail_msg"
               rm -f "$log"
               exit "$rc"
@@ -224,7 +236,7 @@ jobs:
             cat "$log"
             if [ "$rc" -ne 0 ]; then
               local tail_msg
-              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{ if (length($0) > 300) s = substr($0, 1, 297) "..."; else s = $0; printf "%s%%0A", s }')"
               printf '::error title=%s::%s\n' "$label" "$tail_msg"
               rm -f "$log"
               exit "$rc"
@@ -261,7 +273,7 @@ jobs:
             cat "$log"
             if [ "$rc" -ne 0 ]; then
               local tail_msg
-              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              tail_msg="$(tail -n 35 "$log" | sed -e $'s/\x1b\\[[0-9;]*[mK]//g' -e 's/\r//g' -e 's/%/%25/g' | awk '{ if (length($0) > 300) s = substr($0, 1, 297) "..."; else s = $0; printf "%s%%0A", s }')"
               printf '::error title=%s::%s\n' "$label" "$tail_msg"
               rm -f "$log"
               exit "$rc"
