@@ -44,6 +44,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
       - name: Install Rust 1.98.0 toolchain and wasm32-wasip2 target
         run: |
           set -euo pipefail
@@ -93,6 +98,65 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" cargo llvm-cov --version
           "$HOME/.local/bin/wasm-tools" --version
+
+      - name: Ensure C compiler and linker (Zig shim on minimal runners)
+        run: |
+          set -euo pipefail
+          if command -v cc >/dev/null 2>&1; then
+            cc --version
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          zig_url="https://files.pythonhosted.org/packages/43/6b/351deeaec1dc94fa2e8a51a20c77ab71738209d0f8b929b0dd1621dcefb9/ziglang-0.14.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl"
+          curl -fsSL "$zig_url" -o "$tmp/ziglang.whl"
+          echo "cd7ae02ac7b320937e920ea37f05194fbf3ac354faa7116a561f8118fb9c0210  $tmp/ziglang.whl" | sha256sum -c -
+          python3 -m zipfile -e "$tmp/ziglang.whl" "$tmp/extract"
+          mkdir -p "$HOME/.local/lib" "$HOME/.local/bin" /tmp/zig-cache
+          rm -rf "$HOME/.local/lib/ziglang"
+          mv "$tmp/extract/ziglang" "$HOME/.local/lib/ziglang"
+          chmod 0755 "$HOME/.local/lib/ziglang/zig"
+
+          for pair in cc:cc gcc:cc c++:c++ g++:c++; do
+            shim="${pair%%:*}"
+            mode="${pair##*:}"
+            cat > "$HOME/.local/bin/${shim}" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          zig_bin="\$HOME/.local/lib/ziglang/zig"
+          has_target=0
+          is_probe=0
+          for arg in "\$@"; do
+            case "\$arg" in
+              -target|--target|--target=*) has_target=1 ;;
+              --version|-v|-V|-dumpversion|-dumpmachine) is_probe=1 ;;
+            esac
+          done
+          extra=()
+          if [ "\$has_target" -eq 0 ]; then
+            extra+=(-target x86_64-linux-gnu)
+          fi
+          if [ "\$is_probe" -eq 0 ]; then
+            extra+=(-Qunused-arguments -fno-sanitize=undefined)
+          fi
+          exec "\$zig_bin" ${mode} "\${extra[@]}" "\$@"
+          EOF
+            chmod 0755 "$HOME/.local/bin/${shim}"
+          done
+
+          for tool in ar ranlib; do
+            cat > "$HOME/.local/bin/${tool}" <<EOF
+          #!/usr/bin/env bash
+          exec "\$HOME/.local/lib/ziglang/zig" ${tool} "\$@"
+          EOF
+            chmod 0755 "$HOME/.local/bin/${tool}"
+          done
+
+          echo "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache" >> "$GITHUB_ENV"
+          echo "ZIG_LOCAL_CACHE_DIR=/tmp/zig-cache" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" cc --version
 
       - name: Check, test, and enforce 90% coverage on openshell-client
         working-directory: clients/openshell-client

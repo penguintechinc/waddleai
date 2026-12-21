@@ -144,6 +144,9 @@ web_modules/
 
 # Output of 'npm pack'
 *.tgz
+# Pinned upstream Helm subcharts vendored for offline/air-gapped chart rendering
+!k8s/helm/waddleai/charts/gpu-operator-v26.3.1.tgz
+!k8s/helm/waddleai/charts/kuberay-operator-1.6.2.tgz
 
 # Yarn Integrity file
 .yarn-integrity
