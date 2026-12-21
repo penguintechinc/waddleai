@@ -404,7 +404,7 @@ See [LICENSE.md](LICENSE.md) for the full terms.
 - [Ollama](https://ollama.ai) — Bringing LLMs to every machine
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) — Efficient, self-hosted LLM inference
 - [Llama](https://www.llama.com/) — State-of-the-art open-source models
-- [mem0](https://mem0.ai/) — Persistent memory for AI systems
+- [OpenShell](https://github.com/ai-openshell/openshell) — Kernel-isolated AI agent sandbox runtime
 - Quart and the Python community
 - OpenAI, Anthropic, Google, xAI, AWS, Meta for advancing the field
 
@@ -424,6 +424,39 @@ See [LICENSE.md](LICENSE.md) for the full terms.
    against the provider directly.
 5. **Yours to run** — self-hosted on your Kubernetes, open-first by default, no data leaving
    without a policy that allows it.
+
+---
+
+## OpenShell Server & Sandbox Display Configuration
+
+WaddleAI bundles the OpenShell Gateway (`ai-openshell/openshell`) in `k8s/helm/waddleai/` behind `.Values.openshell.enabled` and the `waddleai.openshell` feature flag. Base defaults mirror PenguinTech's `gateway.toml` (Schema v2) and OpenShell Policy Schema v1 (`agent-policy.yaml`, integer `version: 1`, partitioned `network_policies`, `filesystem_policy`, and `landlock`), including egress allowlist entries for Claude (`*.anthropic.com`, `api.anthropic.com`, `claude.ai`, `claude.com`, `console.anthropic.com`, `platform.claude.com`), ChatGPT/Codex (`chatgpt.com`, `auth.openai.com`, `platform.openai.com`), Antigravity/Google (`accounts.google.com`, `oauth2.googleapis.com`, `antigravity.google`, `*.googleapis.com`), GitHub/Copilot (`github.com`, `api.github.com`, `api.githubcopilot.com`, `*.githubusercontent.com`, `ghcr.io`), and package registries (`pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `crates.io`, `static.crates.io`, `index.crates.io`, `proxy.golang.org`). Every setting is editable via the WebUI (`/openshell`), REST API (`/api/v1/openshell/config`, `/api/v1/openshell/policy/lint`, `/api/v1/openshell/bundles`), MCP (`/mcp/admin`), and CLI (`waddleai openshell`).
+
+### Client Launch (`penguind`)
+
+Launch sandboxed coding agents through `penguind` (replacing legacy `openshell-wrap-*` / `os-*` shell wrappers):
+
+```bash
+penguind waddleai sandbox --claude
+penguind waddleai sandbox --codex
+penguind waddleai sandbox --agy
+penguind waddleai sandbox --opencode
+```
+
+### Foundation v0.8 WASM Bundles
+
+When `.Values.openshell.extensions.enabled=true`, the Helm chart renders the 3-container native-sidecar topology (`openshell`, `broker`, `wasm-host`) with pair-scoped `emptyDir` UDS volumes and Tetragon `AF_UNIX`-only confinement on `wasm-host`:
+
+- `openshell-service` (`penguin:openshell-service@1.0.0`, flag `waddleai.service.openshell`)
+- `openshell-app` (`penguin:openshell-app@1.0.0`, flag `waddleai.app.openshell`)
+
+> **Note on Sandbox Display Forwarding (Ubuntu 26.04 LTS defaults):**
+> The `display` configuration defaults target **Ubuntu 26.04 LTS** (`backend: wayland`, `wayland_display: wayland-0`, `x11_display: :0`, `xdg_runtime_dir: /run/user/1000`, with `disable_dbus_keyring_when_headless: true` so headless sandboxes unset `DBUS_SESSION_BUS_ADDRESS` and avoid `gcr-prompter` GTK crashes). **Other operating systems or Linux distributions** (e.g., macOS, Windows, Fedora, X11-only desktops, or non-1000 UID sessions) may need to change `display.backend`, `wayland_display`, `x11_display`, or `xdg_runtime_dir` via the WebUI, API, MCP, or `waddleai openshell set`.
+
+### Known Limitations
+
+- **Unprivileged user namespaces (`CLONE_NEWUSER` / `bwrap`)**: Nested user-namespace sandboxing inside the OpenShell microVM/sandbox may be blocked depending on host kernel/LSM policy (Landlock defaults to `best_effort`).
+- **`agy` Auto mode (upstream #6522)**: Interactive terminal sandboxing may require disabling terminal sandbox mode (`sandbox_runtime.agy_disable_terminal_sandbox`).
+- **Claude Science (upstream #5370)**: Tracked upstream compatibility limitation for specific Science tool flows inside strict egress/sandbox environments.
 
 ---
 

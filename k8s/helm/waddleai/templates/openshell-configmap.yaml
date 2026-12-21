@@ -1,0 +1,144 @@
+{{/*
+OpenShell Gateway configuration rendered into /etc/openshell/gateway.toml (Schema v2),
+/etc/openshell/agent-policy.yaml (OpenShell Policy Schema v1), and
+/etc/openshell/bundles.json (Foundation v0.8 bundle metadata).
+Secrets (database URLs, signing keys, provider credentials) are NEVER placed
+here — they are wired via Kubernetes Secret env vars in openshell-deployment.yaml.
+*/}}
+{{- if .Values.openshell.enabled -}}
+{{- $os := .Values.openshell -}}
+{{- $gw := $os.gatewayConfig -}}
+{{- $ptCloud := list -}}
+{{- $github := list -}}
+{{- $registries := list -}}
+{{- $providers := list -}}
+{{- range $gw.network.allowDomains -}}
+  {{- if or (eq . "penguintech.cloud") (hasSuffix ".penguintech.cloud" .) -}}
+    {{- $ptCloud = append $ptCloud . -}}
+  {{- else if or (contains "github" .) (eq . "ghcr.io") -}}
+    {{- $github = append $github . -}}
+  {{- else if or (eq . "pypi.org") (eq . "files.pythonhosted.org") (eq . "registry.npmjs.org") (contains "crates.io" .) (eq . "proxy.golang.org") -}}
+    {{- $registries = append $registries . -}}
+  {{- else -}}
+    {{- $providers = append $providers . -}}
+  {{- end -}}
+{{- end -}}
+{{- $svcBundle := dict "id" $os.extensions.bundles.service.id "kind" "service" "target" "svc-openshell" "flag" $os.extensions.bundles.service.flag "wit_package" $os.extensions.bundles.service.witPackage -}}
+{{- $appBundle := dict "id" $os.extensions.bundles.app.id "kind" "app" "target" "svc-openshell" "flag" $os.extensions.bundles.app.flag "wit_package" $os.extensions.bundles.app.witPackage -}}
+{{- $bundlesDoc := dict "bundles" (list $svcBundle $appBundle) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "waddleai.fullname" . }}-openshell-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+data:
+  gateway.toml: |
+    # PenguinTech OpenShell Gateway Configuration (Schema v2)
+    [openshell]
+    version = 2
+
+    [openshell.gateway]
+    compute_driver = {{ $gw.computeDriver | quote }}
+    listen_addr = "0.0.0.0:{{ $os.service.grpcPort }}"
+    health_addr = "0.0.0.0:{{ $os.service.httpPort }}"
+    log_level = {{ $gw.logLevel | quote }}
+    max_sandboxes_per_tenant = {{ $gw.maxSandboxesPerTenant }}
+    sandbox_idle_timeout_seconds = {{ $gw.sandboxIdleTimeoutSeconds }}
+    policy_prover_enabled = {{ $gw.policyProverEnabled }}
+    spiffe_id = "spiffe://penguintech.io/{{ $os.spiffeEnv }}/waddleai-openshell"
+
+    [openshell.gateway.auth]
+    allow_unauthenticated_users = {{ $gw.allowUnauthenticatedUsers }}
+
+    [openshell.drivers.vm]
+    vcpus = {{ $gw.vm.vcpus }}
+    mem_mib = {{ $gw.vm.memMib }}
+    overlay_disk_mib = {{ mul $gw.vm.overlayDiskGib 1024 }}
+    enable_bind_mounts = {{ $gw.vm.enableBindMounts }}
+    allow_driver_config = {{ $gw.vm.allowDriverConfig }}
+    sandbox_uid = {{ $gw.vm.sandboxUid }}
+    sandbox_gid = {{ $gw.vm.sandboxGid }}
+
+    [openshell.drivers.vm.resource_admission]
+    enabled = {{ $gw.vm.resourceAdmissionEnabled }}
+
+    [openshell.inference]
+    proxy_base_url = "http://{{ include "waddleai.fullname" . }}-proxy:{{ .Values.proxy.service.port }}"
+    enforce_waddleai_proxy = {{ $gw.enforceWaddleaiProxy }}
+  agent-policy.yaml: |
+    version: 1
+    filesystem_policy:
+      include_workdir: {{ $gw.filesystem.includeWorkdir }}
+      read_only:
+        {{- range $gw.filesystem.readOnly }}
+        - {{ . | quote }}
+        {{- end }}
+      read_write:
+        {{- range $gw.filesystem.readWrite }}
+        - {{ . | quote }}
+        {{- end }}
+    landlock:
+      compatibility: {{ $gw.landlock.compatibility | quote }}
+    {{- if $gw.network.allowDomains }}
+    network_policies:
+      {{- if $ptCloud }}
+      penguintech_cloud:
+        name: penguintech_cloud
+        endpoints:
+          {{- range $ptCloud }}
+          - host: {{ . | quote }}
+            port: 443
+          {{- end }}
+        binaries:
+          {{- range $gw.allowedBinaries }}
+          - path: {{ . | quote }}
+          {{- end }}
+      {{- end }}
+      {{- if $providers }}
+      model_providers:
+        name: model_providers
+        endpoints:
+          {{- range $providers }}
+          - host: {{ . | quote }}
+            port: 443
+          {{- end }}
+        binaries:
+          {{- range $gw.allowedBinaries }}
+          - path: {{ . | quote }}
+          {{- end }}
+      {{- end }}
+      {{- if $github }}
+      github:
+        name: github
+        endpoints:
+          {{- range $github }}
+          - host: {{ . | quote }}
+            port: 443
+          {{- end }}
+        binaries:
+          {{- range $gw.allowedBinaries }}
+          - path: {{ . | quote }}
+          {{- end }}
+      {{- end }}
+      {{- if $registries }}
+      package_registries:
+        name: package_registries
+        endpoints:
+          {{- range $registries }}
+          - host: {{ . | quote }}
+            port: 443
+          {{- end }}
+        binaries:
+          {{- range $gw.allowedBinaries }}
+          - path: {{ . | quote }}
+          {{- end }}
+      {{- end }}
+    {{- else }}
+    network_policies: {}
+    {{- end }}
+  bundles.json: |
+    {{- $bundlesDoc | toPrettyJson | nindent 4 }}
+{{- end }}

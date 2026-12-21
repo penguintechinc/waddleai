@@ -90,6 +90,9 @@ ROLE_PERMISSIONS = {
         Permission.MEMORY_SCOPING_ADMIN,
         Permission.OLLAMA_ADMIN,
         Permission.OLLAMA_MODEL_ADMIN,
+        Permission.OPENSHELL_READ,
+        Permission.OPENSHELL_WRITE,
+        Permission.OPENSHELL_ADMIN,
         Permission.ORG_ADMIN_UPDATE,
         Permission.PROVIDER_ADMIN,
         Permission.QUOTA_ORG_UPDATE,
@@ -153,6 +156,8 @@ ROLE_PERMISSIONS = {
         Permission.USAGE_READ_BY_USER,
         Permission.USER_MANAGE,
         Permission.MODEL_ACCESS_POLICY_WRITE,
+        Permission.OPENSHELL_READ,
+        Permission.OPENSHELL_WRITE,
     },
     Role.REPORTER: {
         Permission.SYSTEM_HEALTH,
@@ -161,6 +166,7 @@ ROLE_PERMISSIONS = {
         Permission.ANALYTICS_READ,
         Permission.ANALYTICS_SECURITY,
         Permission.PROXY_USE,
+        Permission.OPENSHELL_READ,
     },
     Role.USER: {
         Permission.SYSTEM_HEALTH,

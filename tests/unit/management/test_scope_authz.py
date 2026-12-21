@@ -110,6 +110,7 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.MEMORY_SCOPING_ADMIN.value,
     Permission.OLLAMA_ADMIN.value,
     Permission.OLLAMA_MODEL_ADMIN.value,
+    Permission.OPENSHELL_ADMIN.value,
     Permission.PROVIDER_ADMIN.value,
     Permission.QUOTA_ORG_UPDATE.value,
     Permission.QUOTA_ADMIN.value,
@@ -124,7 +125,13 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.TEAM_ORG_ADMIN.value,
 }
 
-_EXPECTED_ROUTE_COUNT = 146  # audited require_role call sites, both migration waves,
+_READ_TIER_SCOPES = {
+    Permission.OPENSHELL_READ.value,
+}
+
+_EXPECTED_ROUTE_COUNT = 151  # audited require_role call sites, both migration waves,
+#   +2 OpenShell read routes (POST /openshell/policy/lint, GET /openshell/bundles).
+#   +3 OpenShell config routes (GET/PUT /openshell/config, POST .../reset -> OPENSHELL_ADMIN).
 #   +4 net-new (not a require_role migration; +1 teams: POST /teams -> TEAM_ORG_ADMIN):
 #   +4 fleet savings/chargeback reports (+ /fleet/vllm/* aliases -> FLEET_ADMIN, Plan C8).
 #   94 from the original OIDC migration, +16 from branches cut before it landed
@@ -176,11 +183,10 @@ def test_scoped_routes_match_audited_count(flask_app) -> None:
 
 def test_scoped_routes_use_only_migrated_scopes(flask_app) -> None:
     """Every enumerated route's required scope(s) are ones this migration minted or reused."""
+    allowed = _MIGRATED_SCOPES | _READ_TIER_SCOPES
     for rule, method, scopes in _iter_scoped_routes(flask_app):
         for scope in scopes:
-            assert scope in _MIGRATED_SCOPES, (
-                f"{method} {rule.rule} requires unexpected scope {scope!r}"
-            )
+            assert scope in allowed, f"{method} {rule.rule} requires unexpected scope {scope!r}"
 
 
 @pytest.fixture
@@ -241,14 +247,15 @@ def test_resource_manager_matches_its_actual_tier(flask_app) -> None:
     in llamacpp.py.
     """
     rm_scopes = {p.value for p in ROLE_PERMISSIONS[Role.RESOURCE_MANAGER]}
+    rm_allowed_scopes = _B_TIER_SCOPES | _READ_TIER_SCOPES
     failures = []
     for rule, method, scopes in _iter_scoped_routes(flask_app):
         admitted = bool(rm_scopes.intersection(scopes))
-        is_b_tier = any(s in _B_TIER_SCOPES for s in scopes)
-        if admitted != is_b_tier:
+        expected = any(s in rm_allowed_scopes for s in scopes)
+        if admitted != expected:
             failures.append(
                 f"{method} {rule.rule} requires={scopes} resource_manager admitted={admitted} "
-                f"expected={is_b_tier}"
+                f"expected={expected}"
             )
     assert failures == [], "\n".join(failures)
 
@@ -370,6 +377,25 @@ def test_reused_permissions_unchanged_by_migration(
     route that reuses one of these.
     """
     assert _holders(permission) == expected_holders
+
+
+@pytest.mark.parametrize("permission", sorted(_READ_TIER_SCOPES))
+def test_read_tier_scope_held_by_admin_rm_and_reporter(permission: str) -> None:
+    """OpenShell read-tier scope is held by admin, resource_manager, and reporter (not user)."""
+    perm = Permission(permission)
+    assert _holders(perm) == {
+        Role.ADMIN,
+        Role.RESOURCE_MANAGER,
+        Role.REPORTER,
+    }, f"{perm} holders drifted: {_holders(perm)}"
+
+
+def test_openshell_write_scope_held_by_admin_and_resource_manager() -> None:
+    """OpenShell write scope is held by admin and resource_manager only."""
+    assert _holders(Permission.OPENSHELL_WRITE) == {
+        Role.ADMIN,
+        Role.RESOURCE_MANAGER,
+    }
 
 
 def test_reporter_and_user_hold_none_of_the_migrated_scopes() -> None:

@@ -1,0 +1,32 @@
+schema_version: 2
+component: openshell-app
+kind: app
+target: svc-openshell
+version: 0.1.0
+feature_flag: waddleai.app.openshell
+wit_package: penguin:openshell-app@1.0.0
+wit_world: openshell-app
+
+artifact:
+  path: openshell-app.wasm
+  # Stamped by bundles/build-openshell-bundles.sh --update-manifests during Rust 1.98+ wasm32-wasip2 build.
+  sha256: ""
+
+# Strictly tool.call:openshell:* permissions only — zero DB, zero network, zero host files, zero PII.
+permissions:
+  - id: tool.call:openshell:*
+    justification: Invokes openshell-service exported tools via penguin:tool.
+
+workflow_hooks:
+  - name: sandbox.preflight
+    export: penguin:openshell-app/workflow#sandbox-preflight
+    description: Checks waddleai.app.openshell flag, sandbox quota, agent kind, 3-mount allocation, VM-local keyring plan, and Ubuntu 26.04 LTS display/D-Bus env.
+  - name: policy.reconcile
+    export: penguin:openshell-app/workflow#policy-reconcile
+    description: Lints Policy Schema v1 via openshell:policy_lint before applying openshell:config_update; fails loud on lint error.
+  - name: client.bootstrap_plan
+    export: penguin:openshell-app/workflow#client-bootstrap-plan
+    description: Fetches openshell:client_profile and builds a non-secret penguind waddleai sandbox launch spec.
+  - name: egress.audit_evaluate
+    export: penguin:openshell-app/workflow#egress-audit-evaluate
+    description: Evaluates outbound URL/domain against active allowlist and optionally routes through openshell:safe_fetch_check.

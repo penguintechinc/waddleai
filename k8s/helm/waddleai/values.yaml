@@ -169,7 +169,7 @@ management:
       secretName: waddleai-secrets
       key: credential-encryption-key
 
-# AIProxy Service (data plane — /v1/chat/completions, /v1/messages, /v1/models, /mem0/*)
+# AIProxy Service (data plane — /v1/chat/completions, /v1/messages, /v1/models)
 # Plain Quart + hypercorn app; Cilium handles networking at the cluster level (no XDP/NET_ADMIN needed).
 proxy:
   enabled: true
@@ -199,7 +199,7 @@ proxy:
       cpu: "250m"
 
   # HorizontalPodAutoscaler (O4: "No HPA anywhere"). Proxy is the data-plane
-  # workload (/v1/chat/completions, /mem0/*) -- the most request-volume-
+  # workload (/v1/chat/completions, /v1/messages) -- the most request-volume-
   # sensitive of the three, so it gets the widest max. Disable per-
   # environment via proxy.autoscaling.enabled: false; see the management
   # block above for the replicas/HPA interaction note.
@@ -273,9 +273,6 @@ proxy:
   env:
     LOG_LEVEL: INFO
     HTTP_PORT: "8080"
-    # mem0 creates its cache dir at import time. The proxy runs with
-    # readOnlyRootFilesystem: true, so point it at the writable /tmp emptyDir.
-    MEM0_DIR: "/tmp/.mem0"
     GRPC_PORT: "50051"
     # See management.env above for the same three keys — proxy reads them
     # too (proxy/apps/proxy_server/main.py, shared/security/ner_filter.py).
@@ -1556,6 +1553,14 @@ tetragon:
           - /home/ray/anaconda3/lib/python3.12/site-packages/ray/core/src/ray/raylet/raylet
           - /usr/bin/bash
           - /bin/bash
+      # OpenShell Gateway (ai-openshell/openshell) — rendered only when
+      # openshell.enabled=true.
+      openshell:
+        enabled: true
+        mode: enforce
+        allowedExecs:
+          - /usr/local/bin/openshell-gateway
+          - /usr/bin/openshell-gateway
   egress:
     # Observe/flag AIProxy egress + unexpected file-write activity (spec
     # §12.2). FQDN allow-listing to provider endpoints is the
@@ -1950,3 +1955,261 @@ svcAssistant:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+
+# =============================================================================
+# Bundled OpenShell Server (ai-openshell/openshell gateway)
+# Provides kernel-isolated AI agent sandboxes, credential providers, and L7
+# network policies managed from the WaddleAI WebUI.
+# Disabled by default until enabled per-deployment and via PostHog flag
+# `waddleai.openshell`.
+# =============================================================================
+openshell:
+  enabled: false
+  replicaCount: 1
+  spiffeEnv: "alpha"
+  terminationGracePeriodSeconds: 30
+  tmpSizeLimit: 256Mi
+  binaryPath: "/usr/local/bin/openshell-gateway"
+  image:
+    registry: quay.io
+    repository: ai-openshell/openshell-gateway
+    tag: "0.1.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+  sandboxRuntime:
+    image: "quay.io/ai-openshell/openshell-sandbox-runtime:0.1.0"
+  supervisor:
+    image: "quay.io/ai-openshell/openshell-supervisor:0.1.0"
+  service:
+    type: ClusterIP
+    grpcPort: 17670
+    httpPort: 17671
+  gatewayConfig:
+    logLevel: "info"
+    policyName: "penguintech-agent-default"
+    computeDriver: "vm"
+    policyDriver: "openshell-driver-vm"
+    allowUnauthenticatedUsers: false
+    maxSandboxesPerTenant: 16
+    sandboxIdleTimeoutSeconds: 1800
+    policyProverEnabled: true
+    enforceWaddleaiProxy: true
+    vm:
+      vcpus: 4
+      memMib: 8192
+      overlayDiskGib: 20
+      rootfsImmutable: true
+      rootfsEphemeralOverlay: true
+      enableBindMounts: true
+      allowDriverConfig: true
+      sandboxUid: 1000
+      sandboxGid: 1000
+      resourceAdmissionEnabled: false
+    network:
+      defaultEgress: "deny"
+      auditBlocked: true
+      denyCidrs:
+        - "169.254.169.254/32"
+        - "10.0.0.0/8"
+        - "172.16.0.0/12"
+        - "192.168.0.0/16"
+      allowDomains:
+        - "*.penguintech.cloud"
+        - "*.anthropic.com"
+        - "api.anthropic.com"
+        - "claude.ai"
+        - "claude.com"
+        - "console.anthropic.com"
+        - "platform.claude.com"
+        - "api.openai.com"
+        - "chatgpt.com"
+        - "auth.openai.com"
+        - "platform.openai.com"
+        - "generativelanguage.googleapis.com"
+        - "accounts.google.com"
+        - "oauth2.googleapis.com"
+        - "antigravity.google"
+        - "*.googleapis.com"
+        - "github.com"
+        - "api.github.com"
+        - "api.githubcopilot.com"
+        - "*.githubusercontent.com"
+        - "ghcr.io"
+        - "pypi.org"
+        - "files.pythonhosted.org"
+        - "registry.npmjs.org"
+        - "crates.io"
+        - "static.crates.io"
+        - "index.crates.io"
+        - "proxy.golang.org"
+    credentials:
+      mode: "proxy-inject"
+      allowSandboxEnvSecrets: false
+      source: "waddleai-proxy"
+      keychainService: "penguintech-openshell"
+    filesystem:
+      workspaceRw: true
+      includeWorkdir: true
+      readOnly:
+        - "/usr"
+        - "/lib"
+        - "/lib64"
+        - "/bin"
+        - "/sbin"
+        - "/etc"
+      readWrite:
+        - "/tmp"
+        - "/dev/null"
+        - "/dev/ptmx"
+        - "/dev/pts"
+        - "/workspace/project"
+        - "/workspace/.git-common"
+        - "/sandbox"
+        - "/home/ubuntu"
+        - "/home/sandbox"
+      denyHostPaths:
+        - "~/.ssh"
+        - "~/.aws"
+        - "~/.kube"
+        - "~/.gnupg"
+    landlock:
+      compatibility: "best_effort"
+    allowedBinaries:
+      - "/usr/local/bin/agy"
+      - "/usr/local/bin/claude"
+      - "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+      - "/usr/local/bin/codex"
+      - "/usr/local/bin/opencode"
+      - "/usr/bin/node"
+      - "/usr/bin/npm"
+      - "/usr/bin/cargo"
+      - "/usr/bin/git"
+      - "/usr/bin/gh"
+      - "/usr/bin/curl"
+      - "/usr/bin/python3"
+    safeFetch:
+      enabled: true
+      searxngUrl: "http://127.0.0.1:18888"
+      maxBytes: 2097152
+      timeoutSeconds: 15
+      dnsblEnabled: true
+      cloudflareMalwareDns: true
+      urlhausEnabled: true
+      sanitizePromptInjections: true
+    # Display / GUI forwarding (Ubuntu 26.04 LTS defaults: Wayland + XWayland).
+    # Other OSes/distros may need different display/runtime socket values.
+    display:
+      enabled: false
+      backend: "wayland"
+      waylandDisplay: "wayland-0"
+      x11Display: ":0"
+      xdgRuntimeDir: "/run/user/1000"
+      disableDbusKeyringWhenHeadless: true
+  # Foundation v0.8 3-container extension topology (default OFF until
+  # broker/wasm-host images are built and pushed).
+  extensions:
+    enabled: false
+    podSecurity:
+      profile: "standard"
+      hostNetwork: false
+      privileged: false
+      addedCapabilities: []
+    uds:
+      sizeLimit: "16Mi"
+      mounts:
+        cNativeBroker: "/run/penguin/uds-c"
+        bBrokerNative: "/run/penguin/uds-b"
+        aClassS: "/run/penguin/uds-a-class-s"
+        aClassA: "/run/penguin/uds-a-class-a"
+    broker:
+      image:
+        repository: waddleai/svc-openshell-broker
+        tag: "0.1.0"
+        digest: ""
+        pullPolicy: IfNotPresent
+      binaryPath: "/usr/local/bin/svc-openshell-broker"
+      uid: 10002
+      gid: 10002
+      healthPort: 17672
+      resources:
+        requests:
+          cpu: "200m"
+          memory: "256Mi"
+        limits:
+          cpu: "1000m"
+          memory: "1Gi"
+    wasmHost:
+      image:
+        repository: waddleai/svc-openshell-wasm-host
+        tag: "0.1.0"
+        digest: ""
+        pullPolicy: IfNotPresent
+      binaryPath: "/usr/local/bin/svc-openshell-wasm-host"
+      uid: 10003
+      gid: 10003
+      classSUid: 10003
+      classAUid: 10004
+      wasmtime:
+        maxMemoryBytes: 134217728
+        fuelLimit: 10000000
+        epochTickMs: 10
+      resources:
+        requests:
+          cpu: "250m"
+          memory: "512Mi"
+        limits:
+          cpu: "2000m"
+          memory: "2Gi"
+    bundles:
+      service:
+        id: "openshell-service"
+        flag: "waddleai.service.openshell"
+        witPackage: "penguin:openshell-service@1.0.0"
+      app:
+        id: "openshell-app"
+        flag: "waddleai.app.openshell"
+        witPackage: "penguin:openshell-app@1.0.0"
+  probes:
+    startupPath: /healthz
+    livenessPath: /healthz
+    readinessPath: /readyz
+  otel:
+    endpoint: "http://otel-collector.observability.svc.cluster.local:4317"
+    protocol: "grpc"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  pdb:
+    enabled: false
+    minAvailable: 1
+  env: {}
+  secretEnv: []
+  cilium:
+    egress:
+      otlp:
+        namespace: observability
+        selector:
+          app.kubernetes.io/name: otel-collector
+        ports:
+          - 4317
+          - 4318

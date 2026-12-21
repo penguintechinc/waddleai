@@ -347,9 +347,9 @@ class MemoryStoresConfig:
 
 @dataclass
 class MemoryConfig:
-    """mem0 memory layer configuration."""
+    """Memory layer configuration (disabled while replacement engine is evaluated)."""
 
-    enabled: bool = True
+    enabled: bool = False
     vector_store: str = "pgvector"  # qdrant | pgvector
     embedding_model: str = "nomic-embed-text"
     stores: MemoryStoresConfig = field(default_factory=MemoryStoresConfig)

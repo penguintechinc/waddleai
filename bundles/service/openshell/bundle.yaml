@@ -1,0 +1,323 @@
+schema_version: 2
+id: openshell-service
+name: OpenShell Service Bundle
+kind: service
+publisher: penguintechinc
+version: 0.1.0
+license: AGPL-3.0-only
+feature_flag: waddleai.service.openshell
+target: svc-openshell
+language: rust
+execution_model: wasi-component
+wit_package: penguin:openshell-service@1.0.0
+wit_world: openshell-service
+
+artifact:
+  path: svc-openshell/openshell-service.wasm
+  # Stamped by bundles/build-openshell-bundles.sh --update-manifests during Rust 1.98+ wasm32-wasip2 build.
+  sha256: ""
+
+limits:
+  timeout_ms: 10000
+  memory_mb: 64
+  egress_rps: 20
+
+egress:
+  - target: svc-openshell-gateway
+    purpose: declared OpenShell gateway health probe and policy validation
+
+schema:
+  rls_tenant_column: tenant_public_id
+  tables:
+    - name: openshell_configs
+      domain: config
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: team_public_id, type: uuid, nullable: true }
+        - { name: schema_version, type: smallint, not_null: true }
+        - { name: policy_version, type: smallint, not_null: true }
+        - { name: compute_driver_code, type: smallint, not_null: true }
+        - { name: landlock_compat_code, type: smallint, not_null: true }
+        - { name: config_json, type: jsonb, not_null: true }
+        - { name: policy_sha256, type: text, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+
+    - name: openshell_sandboxes
+      domain: runtime
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: team_public_id, type: uuid, nullable: true }
+        - { name: owner_actor_public_id, type: uuid, not_null: true }
+        - { name: agent_kind_code, type: smallint, not_null: true }
+        - { name: compute_driver_code, type: smallint, not_null: true }
+        - { name: status_code, type: smallint, not_null: true }
+        - { name: label, type: text, not_null: true }
+        - { name: bind_mount_count, type: smallint, not_null: true }
+        - { name: policy_sha256, type: text, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+        - { name: updated_at_ms, type: bigint, not_null: true }
+        - { name: terminated_at_ms, type: bigint, nullable: true }
+
+    - name: openshell_policy_revisions
+      domain: policy
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: config_public_id, type: uuid, not_null: true }
+        - { name: actor_public_id, type: uuid, not_null: true }
+        - { name: schema_version, type: smallint, not_null: true }
+        - { name: policy_version, type: smallint, not_null: true }
+        - { name: policy_sha256, type: text, not_null: true }
+        - { name: gateway_toml_sha256, type: text, not_null: true }
+        - { name: gateway_toml, type: text, not_null: true }
+        - { name: agent_policy_yaml, type: text, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+
+    - name: openshell_egress_audits
+      domain: audit
+      columns:
+        - { name: id, type: bigint, primary_key: true }
+        - { name: public_id, type: uuid, unique: true, not_null: true }
+        - { name: tenant_public_id, type: uuid, not_null: true }
+        - { name: actor_public_id, type: uuid, not_null: true }
+        - { name: host, type: text, not_null: true }
+        - { name: url_sha256, type: text, not_null: true }
+        - { name: verdict_code, type: smallint, not_null: true }
+        - { name: allowed, type: boolean, not_null: true }
+        - { name: findings, type: jsonb, not_null: true }
+        - { name: zero_width_removed, type: integer, not_null: true }
+        - { name: created_at_ms, type: bigint, not_null: true }
+
+exported_tools:
+  - name: openshell:config_get
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required: [public_id, config, policy_sha256, updated_at_ms]
+      properties:
+        public_id: { type: string, format: uuid }
+        config: { type: object }
+        policy_sha256: { type: string }
+        updated_at_ms: { type: integer }
+
+  - name: openshell:config_update
+    required_scope: openshell:admin
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [patch]
+      properties:
+        patch: { type: object }
+    output_schema:
+      type: object
+      required: [public_id, config, gateway_toml, agent_policy_yaml, policy_sha256, updated_at_ms]
+      properties:
+        public_id: { type: string, format: uuid }
+        config: { type: object }
+        gateway_toml: { type: string }
+        agent_policy_yaml: { type: string }
+        policy_sha256: { type: string }
+        updated_at_ms: { type: integer }
+
+  - name: openshell:config_reset
+    required_scope: openshell:admin
+    returns_pii: false
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required: [public_id, config, gateway_toml, agent_policy_yaml, policy_sha256, updated_at_ms]
+      properties:
+        public_id: { type: string, format: uuid }
+        config: { type: object }
+        gateway_toml: { type: string }
+        agent_policy_yaml: { type: string }
+        policy_sha256: { type: string }
+        updated_at_ms: { type: integer }
+
+  - name: openshell:policy_render
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        override_config: { type: object }
+    output_schema:
+      type: object
+      required:
+        - gateway_toml
+        - agent_policy_yaml
+        - gateway_toml_sha256
+        - policy_sha256
+        - gateway_schema_version
+        - policy_schema_version
+      properties:
+        gateway_toml: { type: string }
+        agent_policy_yaml: { type: string }
+        gateway_toml_sha256: { type: string }
+        policy_sha256: { type: string }
+        gateway_schema_version: { type: integer }
+        policy_schema_version: { type: integer }
+
+  - name: openshell:policy_lint
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        policy_yaml: { type: string }
+    output_schema:
+      type: object
+      required: [valid, errors, warnings, sha256, schema_version, groups_examined]
+      properties:
+        valid: { type: boolean }
+        errors: { type: array, items: { type: string } }
+        warnings: { type: array, items: { type: string } }
+        sha256: { type: string }
+        schema_version: { type: integer }
+        groups_examined: { type: integer }
+
+  - name: openshell:client_profile
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required:
+        - public_id
+        - enabled
+        - gateway_url
+        - spiffe_id
+        - policy_name
+        - compute_driver
+        - enforce_waddleai_proxy
+        - gateway_toml
+        - agent_policy_yaml
+        - policy_sha256
+      properties:
+        public_id: { type: string, format: uuid }
+        enabled: { type: boolean }
+        gateway_url: { type: string }
+        spiffe_id: { type: string }
+        policy_name: { type: string }
+        compute_driver: { type: string }
+        enforce_waddleai_proxy: { type: boolean }
+        compute: { type: object }
+        landlock: { type: object }
+        network: { type: object }
+        credentials: { type: object }
+        filesystem: { type: object }
+        display: { type: object }
+        safe_fetch: { type: object }
+        sandbox_runtime: { type: object }
+        allowed_binaries: { type: array, items: { type: string } }
+        gateway_toml: { type: string }
+        agent_policy_yaml: { type: string }
+        policy_sha256: { type: string }
+
+  - name: openshell:sandbox_register
+    required_scope: openshell:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [agent_kind]
+      properties:
+        agent_kind: { type: string }
+        agent_kind_code: { type: integer }
+        compute_driver: { type: string }
+        compute_driver_code: { type: integer }
+        label: { type: string, maxLength: 128 }
+        bind_mount_count: { type: integer, minimum: 0, maximum: 3 }
+    output_schema:
+      type: object
+      required: [sandbox]
+      properties:
+        sandbox: { type: object }
+
+  - name: openshell:sandbox_list
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties:
+        status_code: { type: integer }
+        agent_kind_code: { type: integer }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+    output_schema:
+      type: object
+      required: [sandboxes, count, active_count, max_sandboxes_per_tenant]
+      properties:
+        sandboxes: { type: array, items: { type: object } }
+        count: { type: integer }
+        active_count: { type: integer }
+        max_sandboxes_per_tenant: { type: integer }
+
+  - name: openshell:sandbox_terminate
+    required_scope: openshell:write
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [public_id]
+      properties:
+        public_id: { type: string, format: uuid }
+    output_schema:
+      type: object
+      required: [sandbox, terminated]
+      properties:
+        sandbox: { type: object }
+        terminated: { type: boolean }
+
+  - name: openshell:safe_fetch_check
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string, minLength: 1 }
+        content: { type: string }
+        record_audit: { type: boolean }
+    output_schema:
+      type: object
+      required: [allowed, verdict_code, verdict, host, reason, sanitized_content, zero_width_removed, findings]
+      properties:
+        allowed: { type: boolean }
+        verdict_code: { type: integer }
+        verdict: { type: string }
+        host: { type: string }
+        reason: { type: string }
+        sanitized_content: { type: string }
+        zero_width_removed: { type: integer }
+        findings: { type: array, items: { type: string } }
+        audit_public_id: { type: string, format: uuid }
+
+  - name: openshell:status
+    required_scope: openshell:read
+    returns_pii: false
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required: [bundle, version, kind, tenant_public_id, now_unix_ms, counts, returns_pii]
+      properties:
+        bundle: { type: string }
+        version: { type: string }
+        kind: { type: string }
+        tenant_public_id: { type: string, format: uuid }
+        now_unix_ms: { type: integer }
+        counts: { type: object }
+        returns_pii: { type: boolean }

@@ -2674,6 +2674,37 @@ components:
       - size_bytes
       title: OllamaModelSummary
       type: object
+    OpenShellBundleInfo:
+      description: Metadata and resolved flag state for one Foundation v0.8 OpenShell
+        bundle.
+      properties:
+        enabled:
+          title: Enabled
+          type: boolean
+        feature_flag:
+          title: Feature Flag
+          type: string
+        id:
+          title: Id
+          type: string
+        kind:
+          title: Kind
+          type: string
+        target:
+          title: Target
+          type: string
+        wit_package:
+          title: Wit Package
+          type: string
+      required:
+      - id
+      - kind
+      - target
+      - wit_package
+      - feature_flag
+      - enabled
+      title: OpenShellBundleInfo
+      type: object
     OrgListItem:
       description: A single organization in the list response -- exact fields shipped
         today.
@@ -9909,6 +9940,576 @@ paths:
         '200': *id001
       summary: 'Public OpenAPI document: the login endpoint only. Unauthenticated
         by design.'
+  /api/v1/openshell/bundles:
+    get:
+      description: ''
+      operationId: get_get_openshell_bundles
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Response body for GET /api/v1/openshell/bundles.
+                properties:
+                  bundles:
+                    items:
+                      $ref: '#/components/schemas/OpenShellBundleInfo'
+                    title: Bundles
+                    type: array
+                  openshell_flag_enabled:
+                    title: Openshell Flag Enabled
+                    type: boolean
+                required:
+                - openshell_flag_enabled
+                title: OpenShellBundlesResponse
+                type: object
+          description: Response body for GET /api/v1/openshell/bundles.
+      summary: Return Foundation v0.8 OpenShell bundle metadata and resolved feature-flag
+        states.
+  /api/v1/openshell/client-profile:
+    get:
+      description: ''
+      operationId: get_get_openshell_client_profile
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Machine-readable client bootstrap profile consumed by
+                  penguind / CLI / MCP.
+                properties:
+                  agent_policy_yaml:
+                    default: ''
+                    title: Agent Policy Yaml
+                    type: string
+                  allowed_binaries:
+                    items:
+                      type: string
+                    title: Allowed Binaries
+                    type: array
+                  compute:
+                    additionalProperties: true
+                    title: Compute
+                    type: object
+                  compute_driver:
+                    title: Compute Driver
+                    type: string
+                  credentials:
+                    additionalProperties: true
+                    title: Credentials
+                    type: object
+                  display:
+                    additionalProperties: true
+                    title: Display
+                    type: object
+                  enabled:
+                    title: Enabled
+                    type: boolean
+                  enforce_waddleai_proxy:
+                    title: Enforce Waddleai Proxy
+                    type: boolean
+                  filesystem:
+                    additionalProperties: true
+                    title: Filesystem
+                    type: object
+                  gateway_toml:
+                    default: ''
+                    title: Gateway Toml
+                    type: string
+                  gateway_url:
+                    title: Gateway Url
+                    type: string
+                  landlock:
+                    additionalProperties: true
+                    title: Landlock
+                    type: object
+                  network:
+                    additionalProperties: true
+                    title: Network
+                    type: object
+                  policy_name:
+                    title: Policy Name
+                    type: string
+                  public_id:
+                    title: Public Id
+                    type: string
+                  safe_fetch:
+                    additionalProperties: true
+                    title: Safe Fetch
+                    type: object
+                  sandbox_runtime:
+                    additionalProperties: true
+                    title: Sandbox Runtime
+                    type: object
+                  spiffe_id:
+                    title: Spiffe Id
+                    type: string
+                required:
+                - public_id
+                - enabled
+                - gateway_url
+                - spiffe_id
+                - policy_name
+                - compute_driver
+                - enforce_waddleai_proxy
+                title: OpenShellClientProfileResponse
+                type: object
+          description: Machine-readable client bootstrap profile consumed by penguind
+            / CLI / MCP.
+      summary: Return the OpenShell client bootstrap profile for penguind / CLI /
+        MCP.
+  /api/v1/openshell/config:
+    get:
+      description: ''
+      operationId: get_get_openshell_config
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Response body for GET/PUT /api/v1/openshell/config and
+                  POST .../reset.
+                properties:
+                  agent_policy_yaml:
+                    default: ''
+                    title: Agent Policy Yaml
+                    type: string
+                  allow_unauthenticated_users:
+                    title: Allow Unauthenticated Users
+                    type: boolean
+                  allowed_binaries:
+                    items:
+                      type: string
+                    title: Allowed Binaries
+                    type: array
+                  bundled_gateway_url:
+                    title: Bundled Gateway Url
+                    type: string
+                  client_bootstrap_enabled:
+                    title: Client Bootstrap Enabled
+                    type: boolean
+                  compute:
+                    additionalProperties: true
+                    title: Compute
+                    type: object
+                  compute_driver:
+                    title: Compute Driver
+                    type: string
+                  configured:
+                    title: Configured
+                    type: boolean
+                  credentials:
+                    additionalProperties: true
+                    title: Credentials
+                    type: object
+                  custom_policy_yaml:
+                    default: ''
+                    title: Custom Policy Yaml
+                    type: string
+                  display:
+                    additionalProperties: true
+                    title: Display
+                    type: object
+                  enabled:
+                    title: Enabled
+                    type: boolean
+                  enforce_waddleai_proxy:
+                    title: Enforce Waddleai Proxy
+                    type: boolean
+                  filesystem:
+                    additionalProperties: true
+                    title: Filesystem
+                    type: object
+                  gateway_toml:
+                    default: ''
+                    title: Gateway Toml
+                    type: string
+                  gateway_url:
+                    title: Gateway Url
+                    type: string
+                  landlock:
+                    additionalProperties: true
+                    title: Landlock
+                    type: object
+                  max_sandboxes_per_tenant:
+                    title: Max Sandboxes Per Tenant
+                    type: integer
+                  network:
+                    additionalProperties: true
+                    title: Network
+                    type: object
+                  policy_name:
+                    title: Policy Name
+                    type: string
+                  policy_prover_enabled:
+                    title: Policy Prover Enabled
+                    type: boolean
+                  policy_version:
+                    title: Policy Version
+                    type: string
+                  public_id:
+                    title: Public Id
+                    type: string
+                  safe_fetch:
+                    additionalProperties: true
+                    title: Safe Fetch
+                    type: object
+                  sandbox_idle_timeout_seconds:
+                    title: Sandbox Idle Timeout Seconds
+                    type: integer
+                  sandbox_runtime:
+                    additionalProperties: true
+                    title: Sandbox Runtime
+                    type: object
+                  schema_version:
+                    title: Schema Version
+                    type: integer
+                  updated_at:
+                    anyOf:
+                    - type: string
+                    - type: 'null'
+                    default: null
+                    title: Updated At
+                required:
+                - public_id
+                - bundled_gateway_url
+                - configured
+                - enabled
+                - gateway_url
+                - policy_name
+                - schema_version
+                - policy_version
+                - compute_driver
+                - allow_unauthenticated_users
+                - max_sandboxes_per_tenant
+                - sandbox_idle_timeout_seconds
+                - policy_prover_enabled
+                - enforce_waddleai_proxy
+                - client_bootstrap_enabled
+                title: OpenShellConfigResponse
+                type: object
+          description: Response body for GET/PUT /api/v1/openshell/config and POST
+            .../reset.
+      summary: Get the OpenShell server configuration for the caller's organization.
+    put:
+      description: ''
+      operationId: put_update_openshell_config
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Response body for GET/PUT /api/v1/openshell/config and
+                  POST .../reset.
+                properties:
+                  agent_policy_yaml:
+                    default: ''
+                    title: Agent Policy Yaml
+                    type: string
+                  allow_unauthenticated_users:
+                    title: Allow Unauthenticated Users
+                    type: boolean
+                  allowed_binaries:
+                    items:
+                      type: string
+                    title: Allowed Binaries
+                    type: array
+                  bundled_gateway_url:
+                    title: Bundled Gateway Url
+                    type: string
+                  client_bootstrap_enabled:
+                    title: Client Bootstrap Enabled
+                    type: boolean
+                  compute:
+                    additionalProperties: true
+                    title: Compute
+                    type: object
+                  compute_driver:
+                    title: Compute Driver
+                    type: string
+                  configured:
+                    title: Configured
+                    type: boolean
+                  credentials:
+                    additionalProperties: true
+                    title: Credentials
+                    type: object
+                  custom_policy_yaml:
+                    default: ''
+                    title: Custom Policy Yaml
+                    type: string
+                  display:
+                    additionalProperties: true
+                    title: Display
+                    type: object
+                  enabled:
+                    title: Enabled
+                    type: boolean
+                  enforce_waddleai_proxy:
+                    title: Enforce Waddleai Proxy
+                    type: boolean
+                  filesystem:
+                    additionalProperties: true
+                    title: Filesystem
+                    type: object
+                  gateway_toml:
+                    default: ''
+                    title: Gateway Toml
+                    type: string
+                  gateway_url:
+                    title: Gateway Url
+                    type: string
+                  landlock:
+                    additionalProperties: true
+                    title: Landlock
+                    type: object
+                  max_sandboxes_per_tenant:
+                    title: Max Sandboxes Per Tenant
+                    type: integer
+                  network:
+                    additionalProperties: true
+                    title: Network
+                    type: object
+                  policy_name:
+                    title: Policy Name
+                    type: string
+                  policy_prover_enabled:
+                    title: Policy Prover Enabled
+                    type: boolean
+                  policy_version:
+                    title: Policy Version
+                    type: string
+                  public_id:
+                    title: Public Id
+                    type: string
+                  safe_fetch:
+                    additionalProperties: true
+                    title: Safe Fetch
+                    type: object
+                  sandbox_idle_timeout_seconds:
+                    title: Sandbox Idle Timeout Seconds
+                    type: integer
+                  sandbox_runtime:
+                    additionalProperties: true
+                    title: Sandbox Runtime
+                    type: object
+                  schema_version:
+                    title: Schema Version
+                    type: integer
+                  updated_at:
+                    anyOf:
+                    - type: string
+                    - type: 'null'
+                    default: null
+                    title: Updated At
+                required:
+                - public_id
+                - bundled_gateway_url
+                - configured
+                - enabled
+                - gateway_url
+                - policy_name
+                - schema_version
+                - policy_version
+                - compute_driver
+                - allow_unauthenticated_users
+                - max_sandboxes_per_tenant
+                - sandbox_idle_timeout_seconds
+                - policy_prover_enabled
+                - enforce_waddleai_proxy
+                - client_bootstrap_enabled
+                title: OpenShellConfigResponse
+                type: object
+          description: Response body for GET/PUT /api/v1/openshell/config and POST
+            .../reset.
+      summary: Create or partially/fully update the organization's OpenShell configuration.
+  /api/v1/openshell/config/reset:
+    post:
+      description: ''
+      operationId: post_reset_openshell_config
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Response body for GET/PUT /api/v1/openshell/config and
+                  POST .../reset.
+                properties:
+                  agent_policy_yaml:
+                    default: ''
+                    title: Agent Policy Yaml
+                    type: string
+                  allow_unauthenticated_users:
+                    title: Allow Unauthenticated Users
+                    type: boolean
+                  allowed_binaries:
+                    items:
+                      type: string
+                    title: Allowed Binaries
+                    type: array
+                  bundled_gateway_url:
+                    title: Bundled Gateway Url
+                    type: string
+                  client_bootstrap_enabled:
+                    title: Client Bootstrap Enabled
+                    type: boolean
+                  compute:
+                    additionalProperties: true
+                    title: Compute
+                    type: object
+                  compute_driver:
+                    title: Compute Driver
+                    type: string
+                  configured:
+                    title: Configured
+                    type: boolean
+                  credentials:
+                    additionalProperties: true
+                    title: Credentials
+                    type: object
+                  custom_policy_yaml:
+                    default: ''
+                    title: Custom Policy Yaml
+                    type: string
+                  display:
+                    additionalProperties: true
+                    title: Display
+                    type: object
+                  enabled:
+                    title: Enabled
+                    type: boolean
+                  enforce_waddleai_proxy:
+                    title: Enforce Waddleai Proxy
+                    type: boolean
+                  filesystem:
+                    additionalProperties: true
+                    title: Filesystem
+                    type: object
+                  gateway_toml:
+                    default: ''
+                    title: Gateway Toml
+                    type: string
+                  gateway_url:
+                    title: Gateway Url
+                    type: string
+                  landlock:
+                    additionalProperties: true
+                    title: Landlock
+                    type: object
+                  max_sandboxes_per_tenant:
+                    title: Max Sandboxes Per Tenant
+                    type: integer
+                  network:
+                    additionalProperties: true
+                    title: Network
+                    type: object
+                  policy_name:
+                    title: Policy Name
+                    type: string
+                  policy_prover_enabled:
+                    title: Policy Prover Enabled
+                    type: boolean
+                  policy_version:
+                    title: Policy Version
+                    type: string
+                  public_id:
+                    title: Public Id
+                    type: string
+                  safe_fetch:
+                    additionalProperties: true
+                    title: Safe Fetch
+                    type: object
+                  sandbox_idle_timeout_seconds:
+                    title: Sandbox Idle Timeout Seconds
+                    type: integer
+                  sandbox_runtime:
+                    additionalProperties: true
+                    title: Sandbox Runtime
+                    type: object
+                  schema_version:
+                    title: Schema Version
+                    type: integer
+                  updated_at:
+                    anyOf:
+                    - type: string
+                    - type: 'null'
+                    default: null
+                    title: Updated At
+                required:
+                - public_id
+                - bundled_gateway_url
+                - configured
+                - enabled
+                - gateway_url
+                - policy_name
+                - schema_version
+                - policy_version
+                - compute_driver
+                - allow_unauthenticated_users
+                - max_sandboxes_per_tenant
+                - sandbox_idle_timeout_seconds
+                - policy_prover_enabled
+                - enforce_waddleai_proxy
+                - client_bootstrap_enabled
+                title: OpenShellConfigResponse
+                type: object
+          description: Response body for GET/PUT /api/v1/openshell/config and POST
+            .../reset.
+      summary: Reset the organization's OpenShell configuration to PenguinTech base
+        defaults.
+  /api/v1/openshell/flags:
+    get:
+      description: ''
+      operationId: get_get_openshell_flags
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Feature-flag status for the OpenShell UI surface.
+                properties:
+                  openshell:
+                    title: Openshell
+                    type: boolean
+                required:
+                - openshell
+                title: OpenShellFlagsResponse
+                type: object
+          description: Feature-flag status for the OpenShell UI surface.
+      summary: Return whether OpenShell is enabled for the caller's organization.
+  /api/v1/openshell/policy/lint:
+    post:
+      description: ''
+      operationId: post_lint_openshell_policy
+      parameters: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                description: Response body for POST /api/v1/openshell/policy/lint.
+                properties:
+                  errors:
+                    items:
+                      type: string
+                    title: Errors
+                    type: array
+                  valid:
+                    title: Valid
+                    type: boolean
+                required:
+                - valid
+                title: OpenShellPolicyLintResponse
+                type: object
+          description: Response body for POST /api/v1/openshell/policy/lint.
+      summary: Lint a supplied Policy Schema v1 YAML document or the active org's
+        rendered policy.
   /api/v1/organizations:
     get:
       description: ''

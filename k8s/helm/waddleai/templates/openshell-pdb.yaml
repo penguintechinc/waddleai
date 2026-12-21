@@ -1,0 +1,16 @@
+{{- if and .Values.openshell.enabled .Values.openshell.pdb.enabled (gt (int .Values.openshell.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "waddleai.fullname" . }}-openshell
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+spec:
+  minAvailable: {{ .Values.openshell.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: openshell
+{{- end }}

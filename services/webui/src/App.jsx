@@ -25,6 +25,7 @@ import Quotas from './pages/Quotas';
 import SecurityPolicies from './pages/SecurityPolicies';
 import Knowledge from './pages/Knowledge';
 import CacheAndManifests from './pages/CacheAndManifests';
+import OpenShell from './pages/OpenShell';
 import './App.css';
 
 function App() {
@@ -65,6 +66,7 @@ function App() {
                         <Route path="/security-policies" element={<SecurityPolicies />} />
                         <Route path="/knowledge" element={<Knowledge />} />
                         <Route path="/cache-manifests" element={<CacheAndManifests />} />
+                        <Route path="/openshell" element={<OpenShell />} />
                         <Route path="*" element={<Navigate to="/" replace />} />
                       </Routes>
                     </main>

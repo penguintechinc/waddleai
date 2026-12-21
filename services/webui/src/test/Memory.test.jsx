@@ -62,7 +62,7 @@ describe('Memory page', () => {
   it('loads and displays all three config sections', async () => {
     render(<Memory />);
     await waitFor(() => {
-      expect(screen.getByText('Conversation Memory (mem0 / pgvector)')).toBeInTheDocument();
+      expect(screen.getByText('Conversation Memory (pgvector)')).toBeInTheDocument();
     });
     expect(screen.getByText('RAG Document Retrieval')).toBeInTheDocument();
     expect(screen.getByText('Embedding Backend')).toBeInTheDocument();
@@ -199,7 +199,7 @@ describe('Memory page', () => {
   it('toggles enabled checkboxes', async () => {
     render(<Memory />);
     await waitFor(() => {
-      expect(screen.getByText('Conversation Memory (mem0 / pgvector)')).toBeInTheDocument();
+      expect(screen.getByText('Conversation Memory (pgvector)')).toBeInTheDocument();
     });
 
     const checkboxes = screen.getAllByRole('checkbox');

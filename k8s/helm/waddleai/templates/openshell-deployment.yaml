@@ -1,0 +1,340 @@
+{{/*
+Bundled OpenShell Server (ai-openshell/openshell gateway) for WaddleAI.
+Security posture: rootless (runAsNonRoot), read-only root FS (/tmp emptyDir only),
+no privilege escalation, all Linux capabilities dropped, RuntimeDefault seccomp,
+automountServiceAccountToken: false, no hostNetwork/hostPID/hostIPC.
+
+When openshell.extensions.enabled=true, also renders the Foundation v0.8
+3-container native-sidecar topology:
+  - openshell (main container, UID 1000): OpenShell Gateway control plane
+  - broker    (native sidecar, UID 10002): authz, grants, bundle verify/compile
+  - wasm-host (native sidecar, UID 10003): untrusted WASM executor with zero
+                                           DB/secret env vars and zero SA token
+*/}}
+{{- if .Values.openshell.enabled -}}
+{{- $os := .Values.openshell -}}
+{{- $ext := $os.extensions -}}
+{{- /* Foundation Privileged Split guard (§2, security C-2) */ -}}
+{{- if $ext.enabled -}}
+  {{- if $ext.podSecurity.hostNetwork -}}
+    {{- fail "openshell: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with hostNetwork=true" -}}
+  {{- end -}}
+  {{- if $ext.podSecurity.privileged -}}
+    {{- fail "openshell: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with privileged=true" -}}
+  {{- end -}}
+  {{- if gt (len $ext.podSecurity.addedCapabilities) 0 -}}
+    {{- fail (printf "openshell: Foundation Privileged Split violation — extensions.enabled=true cannot be combined with added capabilities (%v)" $ext.podSecurity.addedCapabilities) -}}
+  {{- end -}}
+  {{- if ne $ext.podSecurity.profile "standard" -}}
+    {{- fail (printf "openshell: Foundation Privileged Split violation — extensions.enabled=true requires podSecurity.profile='standard' (got %q)" $ext.podSecurity.profile) -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $os.service.type "ClusterIP" -}}
+  {{- fail (printf "openshell: service.type must be 'ClusterIP' (got %q) — NodePort/LoadBalancer forbidden" $os.service.type) -}}
+{{- end -}}
+{{- /* Resolve container images with global.imageRegistry + optional SHA256 digest */ -}}
+{{- $osImg := printf "%s:%s" $os.image.repository $os.image.tag -}}
+{{- if $os.image.digest -}}
+  {{- $osImg = printf "%s@%s" $os.image.repository $os.image.digest -}}
+{{- end -}}
+{{- if $os.image.registry -}}
+  {{- $osImg = printf "%s/%s" $os.image.registry $osImg -}}
+{{- else if .Values.global.imageRegistry -}}
+  {{- $osImg = printf "%s/%s" .Values.global.imageRegistry $osImg -}}
+{{- end -}}
+{{- $brokerImg := printf "%s:%s" $ext.broker.image.repository $ext.broker.image.tag -}}
+{{- if $ext.broker.image.digest -}}
+  {{- $brokerImg = printf "%s@%s" $ext.broker.image.repository $ext.broker.image.digest -}}
+{{- end -}}
+{{- if .Values.global.imageRegistry -}}
+  {{- $brokerImg = printf "%s/%s" .Values.global.imageRegistry $brokerImg -}}
+{{- end -}}
+{{- $wasmImg := printf "%s:%s" $ext.wasmHost.image.repository $ext.wasmHost.image.tag -}}
+{{- if $ext.wasmHost.image.digest -}}
+  {{- $wasmImg = printf "%s@%s" $ext.wasmHost.image.repository $ext.wasmHost.image.digest -}}
+{{- end -}}
+{{- if .Values.global.imageRegistry -}}
+  {{- $wasmImg = printf "%s/%s" .Values.global.imageRegistry $wasmImg -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "waddleai.fullname" . }}-openshell
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+    penguin.io/pod-type: "svc-openshell"
+  annotations:
+    checkov.io/skip1: "CKV2_K8S_6=Isolation is enforced by CiliumNetworkPolicy (openshell-network-policy.yaml), which checkov cannot see"
+spec:
+  replicas: {{ $os.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "waddleai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: openshell
+  template:
+    metadata:
+      labels:
+        {{- include "waddleai.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: openshell
+        penguin.io/pod-type: "svc-openshell"
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/openshell-configmap.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "waddleai.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: {{ $os.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml $os.podSecurityContext | nindent 8 }}
+      {{- if $ext.enabled }}
+      # Kubernetes native sidecars (restartPolicy: Always) start before and stop
+      # after `openshell` (Foundation §2 Operations).
+      initContainers:
+        - name: broker
+          restartPolicy: Always
+          image: {{ $brokerImg | quote }}
+          imagePullPolicy: {{ $ext.broker.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $ext.broker.uid }}
+            runAsGroup: {{ $ext.broker.gid }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: broker-health
+              containerPort: {{ $ext.broker.healthPort }}
+              protocol: TCP
+          env:
+            - name: PENGUIN_POD_TYPE
+              value: "svc-openshell"
+            - name: PENGUIN_BROKER_HEALTH_PORT
+              value: {{ $ext.broker.healthPort | quote }}
+            - name: PENGUIN_UDS_C_PATH
+              value: {{ printf "%s/invoke.sock" $ext.uds.mounts.cNativeBroker | quote }}
+            - name: PENGUIN_UDS_B_PATH
+              value: {{ printf "%s/capabilities.sock" $ext.uds.mounts.bBrokerNative | quote }}
+            - name: PENGUIN_UDS_A_CLASS_S_PATH
+              value: {{ printf "%s/host.sock" $ext.uds.mounts.aClassS | quote }}
+            - name: PENGUIN_UDS_A_CLASS_A_PATH
+              value: {{ printf "%s/host.sock" $ext.uds.mounts.aClassA | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: "waddleai-openshell-broker"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $os.otel.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ $os.otel.protocol | quote }}
+          startupProbe:
+            grpc:
+              port: {{ $ext.broker.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 15
+          readinessProbe:
+            grpc:
+              port: {{ $ext.broker.healthPort }}
+              service: "penguin.broker.ProcessHealth"
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            grpc:
+              port: {{ $ext.broker.healthPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml $ext.broker.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openshell
+              readOnly: true
+            - name: uds-c-native-broker
+              mountPath: {{ $ext.uds.mounts.cNativeBroker }}
+            - name: uds-b-broker-native
+              mountPath: {{ $ext.uds.mounts.bBrokerNative }}
+            - name: uds-a-class-s
+              mountPath: {{ $ext.uds.mounts.aClassS }}
+            - name: uds-a-class-a
+              mountPath: {{ $ext.uds.mounts.aClassA }}
+            - name: broker-tmp
+              mountPath: /tmp
+        # Untrusted WASM host (D11, D57):
+        # - ZERO DB/secret/token/SPIRE env vars
+        # - ZERO service account token (automountServiceAccountToken: false)
+        # - ZERO startupProbe/readinessProbe gating `openshell`
+        # - Mounts ONLY uds-a-class-s and uds-a-class-a (never uds-c, uds-b, or config)
+        - name: wasm-host
+          restartPolicy: Always
+          image: {{ $wasmImg | quote }}
+          imagePullPolicy: {{ $ext.wasmHost.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $ext.wasmHost.uid }}
+            runAsGroup: {{ $ext.wasmHost.gid }}
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: PENGUIN_UDS_A_CLASS_S_PATH
+              value: {{ printf "%s/host.sock" $ext.uds.mounts.aClassS | quote }}
+            - name: PENGUIN_UDS_A_CLASS_A_PATH
+              value: {{ printf "%s/host.sock" $ext.uds.mounts.aClassA | quote }}
+            - name: PENGUIN_WASM_CLASS_S_UID
+              value: {{ $ext.wasmHost.classSUid | quote }}
+            - name: PENGUIN_WASM_CLASS_A_UID
+              value: {{ $ext.wasmHost.classAUid | quote }}
+            - name: PENGUIN_WASM_MAX_MEMORY_BYTES
+              value: {{ $ext.wasmHost.wasmtime.maxMemoryBytes | quote }}
+            - name: PENGUIN_WASM_FUEL_LIMIT
+              value: {{ $ext.wasmHost.wasmtime.fuelLimit | quote }}
+            - name: PENGUIN_WASM_EPOCH_TICK_MS
+              value: {{ $ext.wasmHost.wasmtime.epochTickMs | quote }}
+          resources:
+            {{- toYaml $ext.wasmHost.resources | nindent 12 }}
+          volumeMounts:
+            - name: uds-a-class-s
+              mountPath: {{ $ext.uds.mounts.aClassS }}
+            - name: uds-a-class-a
+              mountPath: {{ $ext.uds.mounts.aClassA }}
+            - name: wasm-host-tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: openshell
+          securityContext:
+            {{- toYaml $os.securityContext | nindent 12 }}
+          image: {{ $osImg | quote }}
+          imagePullPolicy: {{ $os.image.pullPolicy }}
+          ports:
+            - name: grpc
+              containerPort: {{ $os.service.grpcPort }}
+              protocol: TCP
+            - name: http
+              containerPort: {{ $os.service.httpPort }}
+              protocol: TCP
+          env:
+            - name: OPENSHELL_CONFIG
+              value: "/etc/openshell/gateway.toml"
+            - name: OPENSHELL_SANDBOX_RUNTIME_IMAGE
+              value: {{ $os.sandboxRuntime.image | quote }}
+            - name: OPENSHELL_SUPERVISOR_IMAGE
+              value: {{ $os.supervisor.image | quote }}
+            - name: PENGUIN_EXTENSIONS_ENABLED
+              value: {{ $ext.enabled | quote }}
+            {{- if $ext.enabled }}
+            - name: PENGUIN_UDS_C_PATH
+              value: {{ printf "%s/invoke.sock" $ext.uds.mounts.cNativeBroker | quote }}
+            - name: PENGUIN_UDS_B_PATH
+              value: {{ printf "%s/capabilities.sock" $ext.uds.mounts.bBrokerNative | quote }}
+            {{- end }}
+            - name: OTEL_SERVICE_NAME
+              value: "waddleai-openshell"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $os.otel.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ $os.otel.protocol | quote }}
+            {{- range $key, $value := $os.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- range $os.secretEnv }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key }}
+                  {{- if .optional }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openshell
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $ext.enabled }}
+            - name: uds-c-native-broker
+              mountPath: {{ $ext.uds.mounts.cNativeBroker }}
+            - name: uds-b-broker-native
+              mountPath: {{ $ext.uds.mounts.bBrokerNative }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: {{ $os.probes.startupPath }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: {{ $os.probes.livenessPath }}
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ $os.probes.readinessPath }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml $os.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "waddleai.fullname" . }}-openshell-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $os.tmpSizeLimit }}
+        {{- if $ext.enabled }}
+        - name: uds-c-native-broker
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $ext.uds.sizeLimit }}
+        - name: uds-b-broker-native
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $ext.uds.sizeLimit }}
+        - name: uds-a-class-s
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $ext.uds.sizeLimit }}
+        - name: uds-a-class-a
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $ext.uds.sizeLimit }}
+        - name: broker-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: wasm-host-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        {{- end }}
+{{- end }}

@@ -1,0 +1,49 @@
+package penguin:openshell-app@1.0.0;
+
+/// Minimal core host primitives (`penguin:core`): clock, structured telemetry, feature flags.
+/// Zero raw DB, zero network, zero host filesystem, zero PII.
+interface core {
+    /// Returns current UTC Unix timestamp in milliseconds.
+    now-unix-ms: func() -> s64;
+
+    /// Emits a structured PII-free log event.
+    log: func(level: string, message: string, fields-json: string);
+
+    /// Increments an OpenTelemetry counter.
+    metric-inc: func(name: string, value: u64, labels-json: string);
+
+    /// Evaluates a PostHog feature flag (fail-closed `false` if unseen/unreachable).
+    get-flag: func(flag-key: string) -> bool;
+}
+
+/// Broker-mediated tool invocation (`penguin:tool`).
+/// App bundles interact with service bundles exclusively through granted `openshell:*` tools.
+interface tool {
+    /// Invokes a granted `openshell:*` tool on the target service bundle.
+    call-tool: func(tool-name: string, args-json: string) -> result<string, string>;
+}
+
+/// Guest export: OpenShell workflow orchestration hooks ("the what, why, and when").
+interface workflow {
+    /// Validates feature flag, sandbox quota, agent kind, 3-mount allocation, VM-local keyring,
+    /// and Ubuntu 26.04 LTS display/headless D-Bus environment via `openshell:*` tools.
+    sandbox-preflight: func(input-json: string) -> result<string, string>;
+
+    /// Lints policy via `openshell:policy_lint` before applying `openshell:config_update`.
+    policy-reconcile: func(input-json: string) -> result<string, string>;
+
+    /// Produces a non-secret `penguind waddleai sandbox --<agent>` launch specification.
+    client-bootstrap-plan: func(input-json: string) -> result<string, string>;
+
+    /// Evaluates outbound URL/domain against active allowlist and `openshell:safe_fetch_check`.
+    egress-audit-evaluate: func(input-json: string) -> result<string, string>;
+}
+
+/// Foundation D21 `kind: app` world for OpenShell (`svc-openshell`).
+/// Imports ONLY `core` (`penguin:core`) and `tool` (`penguin:tool`).
+world openshell-app {
+    import core;
+    import tool;
+
+    export workflow;
+}

@@ -1,0 +1,304 @@
+syntax = "proto3";
+
+package waddleai.openshell.v1;
+
+// OpenShellService exposes the versioned gRPC contract between wrapper clients
+// (management API, MCP, CLI, penguind) and the svc-openshell data-plane host.
+// All entity references use UUID public_ids and integer enum codes (zero PII).
+service OpenShellService {
+  // Returns the tenant's resolved OpenShell configuration (defaults merged with overrides).
+  rpc GetConfig(GetConfigRequest) returns (GetConfigResponse);
+
+  // Deep-merges and validates a partial or full OpenShell configuration update.
+  rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse);
+
+  // Resets the tenant's OpenShell configuration back to PenguinTech base defaults.
+  rpc ResetConfig(ResetConfigRequest) returns (ResetConfigResponse);
+
+  // Renders OpenShell gateway.toml (Schema v2) and agent-policy.yaml (v1).
+  rpc RenderPolicy(RenderPolicyRequest) returns (RenderPolicyResponse);
+
+  // Lints an OpenShell agent-policy.yaml (v1) document for mandatory safety rules.
+  rpc LintPolicy(LintPolicyRequest) returns (LintPolicyResponse);
+
+  // Returns the machine-readable client bootstrap profile for penguind.
+  rpc GetClientProfile(GetClientProfileRequest) returns (GetClientProfileResponse);
+
+  // Registers an active sandbox session while enforcing per-tenant quotas.
+  rpc RegisterSandbox(RegisterSandboxRequest) returns (RegisterSandboxResponse);
+
+  // Lists sandbox records visible to the caller's tenant scope.
+  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+
+  // Marks an active sandbox as terminated.
+  rpc TerminateSandbox(TerminateSandboxRequest) returns (TerminateSandboxResponse);
+
+  // Validates an egress URL for SSRF/metadata safety and sanitizes fetched content.
+  rpc CheckSafeFetch(CheckSafeFetchRequest) returns (CheckSafeFetchResponse);
+
+  // Returns bundle health, table counts, and zero-PII posture metadata.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}
+
+// Compute driver code selected for OpenShell sandboxes.
+enum ComputeDriverCode {
+  COMPUTE_DRIVER_CODE_UNSPECIFIED = 0;
+  COMPUTE_DRIVER_CODE_VM = 1;
+  COMPUTE_DRIVER_CODE_KATA_CLH = 2;
+  COMPUTE_DRIVER_CODE_DOCKER = 3;
+  COMPUTE_DRIVER_CODE_PODMAN = 4;
+}
+
+// Lifecycle status code for a registered OpenShell sandbox.
+enum SandboxStatus {
+  SANDBOX_STATUS_UNSPECIFIED = 0;
+  SANDBOX_STATUS_PENDING = 1;
+  SANDBOX_STATUS_ACTIVE = 2;
+  SANDBOX_STATUS_IDLE = 3;
+  SANDBOX_STATUS_TERMINATING = 4;
+  SANDBOX_STATUS_TERMINATED = 5;
+  SANDBOX_STATUS_FAILED = 6;
+}
+
+// Agent CLI harness classification hosted inside an OpenShell sandbox.
+enum AgentKindCode {
+  AGENT_KIND_CODE_UNSPECIFIED = 0;
+  AGENT_KIND_CODE_CLAUDE = 1;
+  AGENT_KIND_CODE_CODEX = 2;
+  AGENT_KIND_CODE_AGY = 3;
+  AGENT_KIND_CODE_OPENCODE = 4;
+  AGENT_KIND_CODE_CUSTOM = 5;
+}
+
+// Verdict code returned by egress policy evaluation and safe-fetch inspection.
+enum EgressVerdictCode {
+  EGRESS_VERDICT_CODE_UNSPECIFIED = 0;
+  EGRESS_VERDICT_CODE_ALLOW_DIRECT = 1;
+  EGRESS_VERDICT_CODE_ALLOW_SAFE_FETCH = 2;
+  EGRESS_VERDICT_CODE_DENY_POLICY = 3;
+  EGRESS_VERDICT_CODE_DENY_SSRF = 4;
+  EGRESS_VERDICT_CODE_DENY_PROMPT_INJECTION = 5;
+}
+
+// Landlock compatibility mode emitted into OpenShell Policy Schema v1.
+enum LandlockCompatCode {
+  LANDLOCK_COMPAT_CODE_UNSPECIFIED = 0;
+  LANDLOCK_COMPAT_CODE_BEST_EFFORT = 1;
+  LANDLOCK_COMPAT_CODE_HARD_REQUIREMENT = 2;
+  LANDLOCK_COMPAT_CODE_DISABLED = 3;
+}
+
+// Opaque tenant/team/actor identity carried on every request (UUIDs only; zero PII).
+message RequestContext {
+  string tenant_public_id = 1;
+  string team_public_id = 2;
+  string actor_public_id = 3;
+  string request_id = 4;
+}
+
+// Registered OpenShell sandbox record using integer enums and UUID references.
+message SandboxRecord {
+  string public_id = 1;
+  string tenant_public_id = 2;
+  string team_public_id = 3;
+  string owner_actor_public_id = 4;
+  AgentKindCode agent_kind = 5;
+  ComputeDriverCode compute_driver = 6;
+  SandboxStatus status = 7;
+  string label = 8;
+  uint32 bind_mount_count = 9;
+  string policy_sha256 = 10;
+  int64 created_at_unix_ms = 11;
+  int64 updated_at_unix_ms = 12;
+  int64 terminated_at_unix_ms = 13;
+}
+
+// Request to read the active tenant OpenShell configuration.
+message GetConfigRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+}
+
+// Response containing the resolved configuration JSON and revision metadata.
+message GetConfigResponse {
+  string public_id = 1;
+  string config_json = 2;
+  string policy_sha256 = 3;
+  int64 updated_at_unix_ms = 4;
+}
+
+// Request to deep-merge and persist an OpenShell configuration patch.
+message UpdateConfigRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string patch_json = 3;
+}
+
+// Response containing the updated configuration, rendered artifacts, and digest.
+message UpdateConfigResponse {
+  string public_id = 1;
+  string config_json = 2;
+  string gateway_toml = 3;
+  string agent_policy_yaml = 4;
+  string policy_sha256 = 5;
+  int64 updated_at_unix_ms = 6;
+}
+
+// Request to reset the tenant configuration to PenguinTech base defaults.
+message ResetConfigRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+}
+
+// Response containing the reset default configuration and digest.
+message ResetConfigResponse {
+  string public_id = 1;
+  string config_json = 2;
+  string gateway_toml = 3;
+  string agent_policy_yaml = 4;
+  string policy_sha256 = 5;
+  int64 updated_at_unix_ms = 6;
+}
+
+// Request to render gateway.toml (Schema v2) and agent-policy.yaml (v1).
+message RenderPolicyRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string override_config_json = 3;
+}
+
+// Rendered OpenShell configuration artifacts and SHA-256 integrity digests.
+message RenderPolicyResponse {
+  string gateway_toml = 1;
+  string agent_policy_yaml = 2;
+  string gateway_toml_sha256 = 3;
+  string policy_sha256 = 4;
+  uint32 gateway_schema_version = 5;
+  uint32 policy_schema_version = 6;
+}
+
+// Request to lint an OpenShell Policy Schema v1 YAML document.
+message LintPolicyRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string policy_yaml = 3;
+}
+
+// Lint result indicating validity, blocking errors, warnings, and content digest.
+message LintPolicyResponse {
+  bool valid = 1;
+  repeated string errors = 2;
+  repeated string warnings = 3;
+  string policy_sha256 = 4;
+  uint32 policy_schema_version = 5;
+  uint32 groups_examined = 6;
+}
+
+// Request to fetch the penguind client bootstrap profile.
+message GetClientProfileRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+}
+
+// Non-secret machine-readable bootstrap profile returned to penguind.
+message GetClientProfileResponse {
+  string public_id = 1;
+  bool enabled = 2;
+  string gateway_url = 3;
+  string spiffe_id = 4;
+  string policy_name = 5;
+  ComputeDriverCode compute_driver = 6;
+  LandlockCompatCode landlock_compatibility = 7;
+  bool enforce_waddleai_proxy = 8;
+  string config_json = 9;
+  string gateway_toml = 10;
+  string agent_policy_yaml = 11;
+  string policy_sha256 = 12;
+  repeated string allowed_binaries = 13;
+}
+
+// Request to register a new OpenShell sandbox under the tenant quota.
+message RegisterSandboxRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  AgentKindCode agent_kind = 3;
+  ComputeDriverCode compute_driver = 4;
+  string label = 5;
+  uint32 bind_mount_count = 6;
+}
+
+// Created sandbox registration response.
+message RegisterSandboxResponse {
+  SandboxRecord sandbox = 1;
+}
+
+// Request to list sandboxes with optional status/agent filters and pagination limit.
+message ListSandboxesRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  SandboxStatus status = 3;
+  AgentKindCode agent_kind = 4;
+  uint32 limit = 5;
+}
+
+// List of sandboxes matching the requested filters.
+message ListSandboxesResponse {
+  repeated SandboxRecord sandboxes = 1;
+  uint32 count = 2;
+  uint32 active_count = 3;
+  uint32 max_sandboxes_per_tenant = 4;
+}
+
+// Request to terminate an active sandbox by UUID public_id.
+message TerminateSandboxRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string public_id = 3;
+}
+
+// Updated sandbox record after termination.
+message TerminateSandboxResponse {
+  SandboxRecord sandbox = 1;
+  bool terminated = 2;
+}
+
+// Request to validate an egress URL and optionally sanitize fetched content.
+message CheckSafeFetchRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+  string url = 3;
+  string content = 4;
+  bool record_audit = 5;
+}
+
+// Safe-fetch verdict, sanitized content, and detected risk categories.
+message CheckSafeFetchResponse {
+  bool allowed = 1;
+  EgressVerdictCode verdict = 2;
+  string host = 3;
+  string reason = 4;
+  string sanitized_content = 5;
+  uint32 zero_width_removed = 6;
+  repeated string findings = 7;
+  string audit_public_id = 8;
+}
+
+// Request for OpenShell bundle status and record counts.
+message GetStatusRequest {
+  string api_version = 1;
+  RequestContext context = 2;
+}
+
+// Health and zero-PII posture summary for svc-openshell.
+message GetStatusResponse {
+  string bundle = 1;
+  string version = 2;
+  string kind = 3;
+  string tenant_public_id = 4;
+  int64 now_unix_ms = 5;
+  uint32 config_count = 6;
+  uint32 sandbox_count = 7;
+  uint32 policy_revision_count = 8;
+  uint32 egress_audit_count = 9;
+  bool returns_pii = 10;
+}

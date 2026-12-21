@@ -1,0 +1,23 @@
+[package]
+name = "waddleai-openshell-client"
+version = "0.1.0"
+edition = "2021"
+description = "WaddleAI OpenShell client module for penguind — fetches tenant OpenShell bootstrap profiles and manages gateway connectivity"
+license = "AGPL-3.0-only"
+repository = "https://github.com/penguintechinc/waddleai"
+
+[dependencies]
+reqwest = { version = "0.13.4", default-features = false, features = [
+    "json",
+    "rustls",
+] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+tracing = "0.1.44"
+url = "2.5.8"
+uuid = { version = "1.11.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+wiremock = "0.6.5"

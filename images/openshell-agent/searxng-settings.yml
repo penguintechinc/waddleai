@@ -1,0 +1,30 @@
+# PenguinTech Local SearXNG Configuration (loopback-only, DuckDuckGo + JSON API)
+use_default_settings: true
+
+general:
+  instance_name: "PenguinTech Local Search"
+  enable_metrics: false
+
+search:
+  safe_search: 1
+  default_lang: "en"
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  secret_key: "__SEARXNG_SECRET_KEY__"
+  limiter: false
+  image_proxy: false
+
+engines:
+  - name: duckduckgo
+    engine: duckduckgo
+    shortcut: ddg
+    disabled: false
+  - name: wikipedia
+    engine: wikipedia
+    shortcut: wp
+    disabled: false

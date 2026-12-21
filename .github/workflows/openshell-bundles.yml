@@ -1,0 +1,154 @@
+name: OpenShell Bundles, Client, and Helm CI
+
+on:
+  push:
+    branches: [ main, 'release/**' ]
+    paths:
+      - 'bundles/service/openshell/**'
+      - 'bundles/app/openshell/**'
+      - 'bundles/build-openshell-bundles.sh'
+      - 'wit/penguin-openshell/**'
+      - 'clients/openshell-client/**'
+      - 'proto/waddleai/openshell/**'
+      - 'k8s/helm/waddleai/**'
+      - 'tests/helm/test_openshell_render.py'
+      - 'images/openshell-agent/**'
+      - '.github/workflows/openshell-bundles.yml'
+  pull_request:
+    branches: [ main, 'release/**' ]
+    paths:
+      - 'bundles/service/openshell/**'
+      - 'bundles/app/openshell/**'
+      - 'bundles/build-openshell-bundles.sh'
+      - 'wit/penguin-openshell/**'
+      - 'clients/openshell-client/**'
+      - 'proto/waddleai/openshell/**'
+      - 'k8s/helm/waddleai/**'
+      - 'tests/helm/test_openshell_render.py'
+      - 'images/openshell-agent/**'
+      - '.github/workflows/openshell-bundles.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  openshell-rust-and-wasm:
+    name: OpenShell Rust crates & WASM bundles
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-latest"' || '{"group":"dal2alpha"}') }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.98.0 toolchain and wasm32-wasip2 target
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.0 --profile minimal --component clippy,rustfmt,llvm-tools-preview
+          rustup default 1.98.0
+          rustup target add wasm32-wasip2
+
+      - name: Install cargo-llvm-cov and wasm-tools
+        run: |
+          set -euo pipefail
+          cargo install cargo-llvm-cov --locked --version 0.9.1
+          cargo install wasm-tools --locked --version 1.262.0
+
+      - name: Check, test, and enforce 90% coverage on openshell-client
+        working-directory: clients/openshell-client
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo llvm-cov --fail-under-lines 90
+
+      - name: Check, test, cover, build, and validate openshell-service bundle
+        working-directory: bundles/service/openshell
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo llvm-cov --fail-under-lines 90
+          cargo build --target wasm32-wasip2 --release
+          mapfile -t wasms < <(find target/wasm32-wasip2/release -maxdepth 1 -name '*.wasm' | sort)
+          test "${#wasms[@]}" -eq 1
+          wasm-tools validate --features all "${wasms[0]}"
+          echo "Validated WASM bundle: ${wasms[0]}"
+
+      - name: Check, test, cover, build, and validate openshell-app bundle
+        working-directory: bundles/app/openshell
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo llvm-cov --fail-under-lines 90
+          cargo build --target wasm32-wasip2 --release
+          mapfile -t wasms < <(find target/wasm32-wasip2/release -maxdepth 1 -name '*.wasm' | sort)
+          test "${#wasms[@]}" -eq 1
+          wasm-tools validate --features all "${wasms[0]}"
+          echo "Validated WASM bundle: ${wasms[0]}"
+
+  openshell-helm-and-shell:
+    name: OpenShell Helm chart & shell script checks
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-latest"' || '{"group":"dal2alpha"}') }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Install pinned Helm v3.17.3 (SHA256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          echo "ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  /tmp/helm.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/helm.tar.gz -C /tmp linux-amd64/helm
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 /tmp/linux-amd64/helm "$HOME/.local/bin/helm"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
+          "$HOME/.local/bin/helm" version
+
+      - name: Install pinned ShellCheck v0.10.0 (SHA256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+          echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp shellcheck-v0.10.0/shellcheck
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck "$HOME/.local/bin/shellcheck"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          rm -rf /tmp/shellcheck.tar.xz /tmp/shellcheck-v0.10.0
+          "$HOME/.local/bin/shellcheck" --version
+
+      - name: Install pytest and pyyaml
+        run: |
+          set -euo pipefail
+          python -m pip install pytest==8.3.5 pyyaml==6.0.2
+
+      - name: Lint Helm chart
+        run: |
+          set -euo pipefail
+          helm dependency build k8s/helm/waddleai
+          helm lint k8s/helm/waddleai
+
+      - name: Run OpenShell Helm render tests
+        run: |
+          set -euo pipefail
+          pytest -o addopts="" tests/helm/test_openshell_render.py -v
+
+      - name: ShellCheck bundle build script
+        run: |
+          set -euo pipefail
+          shellcheck --severity=warning bundles/build-openshell-bundles.sh

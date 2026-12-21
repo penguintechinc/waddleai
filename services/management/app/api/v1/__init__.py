@@ -40,4 +40,5 @@ from . import (  # noqa: I001 -- append-only order, see comment above
     managed_mcp,
     fleet_vllm,
     fleet_chargeback,
+    openshell,
 )

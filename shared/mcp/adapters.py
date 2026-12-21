@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import secrets
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -26,6 +27,14 @@ from shared.mcp.tools import ServiceUnavailableError
 from shared.routing.engine import RoutingEngine, RoutingInput
 from shared.routing.heuristics import RequestSignals
 from shared.routing.offers import load_offers_from_model_configs
+from shared.utils.openshell_config import (
+    default_openshell_config,
+    lint_agent_policy_yaml,
+    merge_openshell_config,
+    render_agent_policy_yaml,
+    render_gateway_toml,
+    validate_openshell_config,
+)
 
 _PERMITTED_DOCS_LICENSES = ("PSF", "MIT", "Apache", "BSD", "Ruby", "CC-BY")
 
@@ -1904,3 +1913,179 @@ class DbHubAdminService(_DbHelperMixin):
             "revision_id": rev_id,
             "manifest_digest": digest,
         }
+
+    @staticmethod
+    def _bundled_openshell_gateway_url() -> str:
+        return os.getenv("OPENSHELL_GATEWAY_URL", "http://waddleai-openshell:17670").strip()
+
+    @staticmethod
+    def _format_openshell_response(row: dict[str, Any] | None, *, bundled: str) -> dict[str, Any]:
+        """Build an OpenShell config response dict matching the Management API DTO."""
+        defaults = default_openshell_config(bundled_gateway_url=bundled)
+        if row is None:
+            public_id = str(uuid.uuid4())
+            cfg = defaults
+            configured = False
+            updated_at: str | None = None
+        else:
+            stored_json = _parse_json_field(row.get("config_json"), {})
+            cfg = merge_openshell_config(
+                defaults, stored_json if isinstance(stored_json, dict) else {}
+            )
+            cfg["enabled"] = bool(row.get("enabled"))
+            if row.get("gateway_url"):
+                cfg["gateway_url"] = str(row["gateway_url"])
+            public_id = str(row["public_id"])
+            configured = True
+            updated_raw = row.get("updated_at")
+            updated_at = str(updated_raw) if updated_raw is not None else None
+
+        return {
+            "public_id": public_id,
+            "bundled_gateway_url": bundled,
+            "configured": configured,
+            "enabled": bool(cfg["enabled"]),
+            "gateway_url": str(cfg["gateway_url"] or bundled),
+            "policy_name": str(cfg["policy_name"]),
+            "schema_version": int(cfg["schema_version"]),
+            "policy_version": str(cfg["policy_version"]),
+            "compute_driver": str(cfg["compute_driver"]),
+            "allow_unauthenticated_users": bool(cfg["allow_unauthenticated_users"]),
+            "max_sandboxes_per_tenant": int(cfg["max_sandboxes_per_tenant"]),
+            "sandbox_idle_timeout_seconds": int(cfg["sandbox_idle_timeout_seconds"]),
+            "policy_prover_enabled": bool(cfg["policy_prover_enabled"]),
+            "enforce_waddleai_proxy": bool(cfg["enforce_waddleai_proxy"]),
+            "client_bootstrap_enabled": bool(cfg["client_bootstrap_enabled"]),
+            "compute": dict(cfg["compute"]),
+            "network": dict(cfg["network"]),
+            "credentials": dict(cfg["credentials"]),
+            "filesystem": dict(cfg["filesystem"]),
+            "landlock": dict(cfg["landlock"]),
+            "display": dict(cfg["display"]),
+            "safe_fetch": dict(cfg["safe_fetch"]),
+            "sandbox_runtime": dict(cfg["sandbox_runtime"]),
+            "allowed_binaries": list(cfg["allowed_binaries"]),
+            "custom_policy_yaml": str(cfg["custom_policy_yaml"]),
+            "gateway_toml": render_gateway_toml(cfg),
+            "agent_policy_yaml": render_agent_policy_yaml(cfg),
+            "updated_at": updated_at,
+        }
+
+    async def _fetch_openshell_row(self, org_id: int) -> dict[str, Any] | None:
+        return await self._query_one(
+            "SELECT id, public_id, organization_id, enabled, gateway_url, sandbox_driver, "
+            "default_network_policy, max_sandboxes_per_tenant, sandbox_idle_timeout_seconds, "
+            "policy_prover_enabled, enforce_waddleai_proxy, client_bootstrap_enabled, "
+            "allowed_egress_domains, allowed_binaries, policy_yaml, config_json, updated_at "
+            "FROM openshell_configs WHERE organization_id = :org_id",
+            {"org_id": org_id},
+        )
+
+    async def _upsert_openshell_config(self, org_id: int, cfg: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        params = {
+            "org_id": org_id,
+            "enabled": bool(cfg["enabled"]),
+            "gateway_url": str(cfg["gateway_url"]),
+            "sandbox_driver": str(cfg["compute_driver"]),
+            "default_network_policy": str(cfg["network"].get("default_egress", "deny")),
+            "max_sandboxes_per_tenant": int(cfg["max_sandboxes_per_tenant"]),
+            "sandbox_idle_timeout_seconds": int(cfg["sandbox_idle_timeout_seconds"]),
+            "policy_prover_enabled": bool(cfg["policy_prover_enabled"]),
+            "enforce_waddleai_proxy": bool(cfg["enforce_waddleai_proxy"]),
+            "client_bootstrap_enabled": bool(cfg["client_bootstrap_enabled"]),
+            "allowed_egress_domains": json.dumps(list(cfg["network"].get("allow_domains") or [])),
+            "allowed_binaries": json.dumps(list(cfg["allowed_binaries"])),
+            "policy_yaml": str(cfg["custom_policy_yaml"]),
+            "config_json": json.dumps(cfg),
+            "updated_at": now,
+        }
+        existing = await self._query_one(
+            "SELECT id FROM openshell_configs WHERE organization_id = :org_id",
+            {"org_id": org_id},
+        )
+        if existing is not None:
+            await self._execute(
+                "UPDATE openshell_configs SET "
+                "enabled = :enabled, gateway_url = :gateway_url, "
+                "sandbox_driver = :sandbox_driver, "
+                "default_network_policy = :default_network_policy, "
+                "max_sandboxes_per_tenant = :max_sandboxes_per_tenant, "
+                "sandbox_idle_timeout_seconds = :sandbox_idle_timeout_seconds, "
+                "policy_prover_enabled = :policy_prover_enabled, "
+                "enforce_waddleai_proxy = :enforce_waddleai_proxy, "
+                "client_bootstrap_enabled = :client_bootstrap_enabled, "
+                "allowed_egress_domains = :allowed_egress_domains, "
+                "allowed_binaries = :allowed_binaries, "
+                "policy_yaml = :policy_yaml, "
+                "config_json = :config_json, "
+                "updated_at = :updated_at "
+                "WHERE organization_id = :org_id",
+                params,
+            )
+        else:
+            params["public_id"] = str(uuid.uuid4())
+            await self._execute(
+                "INSERT INTO openshell_configs ("
+                "public_id, organization_id, enabled, gateway_url, sandbox_driver, "
+                "default_network_policy, max_sandboxes_per_tenant, sandbox_idle_timeout_seconds, "
+                "policy_prover_enabled, enforce_waddleai_proxy, client_bootstrap_enabled, "
+                "allowed_egress_domains, allowed_binaries, policy_yaml, config_json, updated_at"
+                ") VALUES ("
+                ":public_id, :org_id, :enabled, :gateway_url, :sandbox_driver, "
+                ":default_network_policy, :max_sandboxes_per_tenant, "
+                ":sandbox_idle_timeout_seconds, :policy_prover_enabled, "
+                ":enforce_waddleai_proxy, :client_bootstrap_enabled, "
+                ":allowed_egress_domains, :allowed_binaries, :policy_yaml, :config_json, "
+                ":updated_at)",
+                params,
+            )
+        row = await self._fetch_openshell_row(org_id)
+        if row is None:
+            raise RuntimeError(f"openshell_configs row missing after upsert for org_id={org_id}")
+        return row
+
+    async def get_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Return the organization's OpenShell server and Policy Schema v1 configuration."""
+        bundled = self._bundled_openshell_gateway_url()
+        row = await self._fetch_openshell_row(org_id)
+        return self._format_openshell_response(row, bundled=bundled)
+
+    async def update_openshell_config(
+        self, *, org_id: int, config: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Validate, lint custom YAML, and upsert the organization's OpenShell configuration."""
+        if not isinstance(config, dict):
+            raise ValueError("config must be a mapping/object")
+        bundled = self._bundled_openshell_gateway_url()
+        existing = await self._fetch_openshell_row(org_id)
+        defaults = default_openshell_config(bundled_gateway_url=bundled)
+        if existing is None:
+            current = defaults
+        else:
+            stored_json = _parse_json_field(existing.get("config_json"), {})
+            current = merge_openshell_config(
+                defaults, stored_json if isinstance(stored_json, dict) else {}
+            )
+            current["enabled"] = bool(existing.get("enabled"))
+            if existing.get("gateway_url"):
+                current["gateway_url"] = str(existing["gateway_url"])
+
+        merged = merge_openshell_config(current, config)
+        err = validate_openshell_config(merged)
+        if err:
+            raise ValueError(err)
+        custom_yaml = (merged.get("custom_policy_yaml") or "").strip()
+        if custom_yaml:
+            lint_errors = lint_agent_policy_yaml(custom_yaml)
+            if lint_errors:
+                raise ValueError(f"invalid custom_policy_yaml: {'; '.join(lint_errors)}")
+        saved = await self._upsert_openshell_config(org_id, merged)
+        return self._format_openshell_response(saved, bundled=bundled)
+
+    async def reset_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Reset the organization's OpenShell configuration to PenguinTech base defaults."""
+        bundled = self._bundled_openshell_gateway_url()
+        defaults = default_openshell_config(bundled_gateway_url=bundled)
+        saved = await self._upsert_openshell_config(org_id, defaults)
+        return self._format_openshell_response(saved, bundled=bundled)

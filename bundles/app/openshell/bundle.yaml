@@ -1,0 +1,48 @@
+schema_version: 2
+id: openshell-app
+name: OpenShell App Bundle
+kind: app
+publisher: penguintechinc
+version: 0.1.0
+license: AGPL-3.0-only
+feature_flag: waddleai.app.openshell
+target: svc-openshell
+language: rust
+execution_model: wasi-component
+wit_package: penguin:openshell-app@1.0.0
+wit_world: openshell-app
+
+artifact:
+  path: svc-openshell/openshell-app.wasm
+  # Stamped by bundles/build-openshell-bundles.sh --update-manifests during Rust 1.98+ wasm32-wasip2 build.
+  sha256: ""
+
+limits:
+  timeout_ms: 5000
+  memory_mb: 32
+  egress_rps: 0
+
+egress: []
+
+# Foundation D55: app bundles declare zero schemas or DDL.
+schema:
+  tables: []
+
+# Foundation D21 / D41 / D46: strictly tool.call:openshell:* only (zero DB, zero network, zero host files, zero PII).
+permissions:
+  - id: tool.call:openshell:*
+    justification: Orchestrates OpenShell sandbox preflight, policy reconcile, bootstrap plan, and egress audit exclusively via openshell:* tools.
+
+workflow_hooks:
+  - name: sandbox.preflight
+    export: penguin:openshell-app/workflow#sandbox-preflight
+    returns_pii: false
+  - name: policy.reconcile
+    export: penguin:openshell-app/workflow#policy-reconcile
+    returns_pii: false
+  - name: client.bootstrap_plan
+    export: penguin:openshell-app/workflow#client-bootstrap-plan
+    returns_pii: false
+  - name: egress.audit_evaluate
+    export: penguin:openshell-app/workflow#egress-audit-evaluate
+    returns_pii: false

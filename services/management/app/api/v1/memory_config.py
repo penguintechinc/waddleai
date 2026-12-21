@@ -1,7 +1,7 @@
 """Memory Injection Configuration Routes.
 
 Manages per-organization configuration for:
-- Conversation memory injection (mem0 via pgvector)
+- Conversation memory injection (pgvector)
 - RAG document retrieval injection
 - Embedding backend settings (ollama/openai/anthropic)
 

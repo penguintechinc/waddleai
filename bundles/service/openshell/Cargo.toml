@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "openshell-service-bundle"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "Penguin Foundation D21 kind:service WASM bundle for OpenShell (config, Schema v2/v1 rendering & linting, sandbox lifecycle, SSRF & prompt-injection safe-fetch barrier)."
+
+[lib]
+name = "openshell_service"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hex = "=0.4.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+uuid = { version = "=1.29.0", features = ["serde", "v5"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = "=0.57.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

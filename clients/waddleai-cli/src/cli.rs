@@ -168,6 +168,13 @@ pub enum Command {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Configure and inspect the bundled OpenShell server and client bootstrap profile.
+    Openshell {
+        #[command(subcommand)]
+        action: crate::openshell::OpenShellCommand,
+    },
+    /// Launch a coding agent inside an OpenShell sandbox (alias for `waddleai openshell sandbox`).
+    Sandbox(Box<crate::openshell::OpenShellSandboxArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -420,6 +427,17 @@ pub async fn run(cli: Cli, store: &dyn TokenStore, opener: &dyn BrowserOpener) -
         Command::Apply { file, confirm } => {
             cmd_apply(&api_url, &file, confirm.as_deref(), store).await
         }
+        Command::Openshell { action } => match action {
+            crate::openshell::OpenShellCommand::Sandbox(args) => {
+                crate::openshell::run_sandbox(*args).await
+            }
+            other => {
+                let token = resolve_token(&api_url, store).await?;
+                let client = ApiClient::new(&api_url, Some(token))?;
+                crate::openshell::run(&client, other).await
+            }
+        },
+        Command::Sandbox(args) => crate::openshell::run_sandbox(*args).await,
     }
 }
 
@@ -1257,5 +1275,50 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_sandbox_alias_and_openshell_sandbox_dry_run_without_login() {
+        let store = InMemoryTokenStore::default();
+        let opener = RecordingBrowserOpener::default();
+        let make_args = || crate::openshell::OpenShellSandboxArgs {
+            claude: true,
+            codex: false,
+            agy: false,
+            opencode: false,
+            agent: None,
+            image: None,
+            policy: None,
+            workdir: Some(std::env::temp_dir()),
+            gateway: None,
+            keep: false,
+            dry_run: true,
+            openshell_bin: PathBuf::from("openshell"),
+            args: vec![],
+        };
+
+        run(
+            cli_for(
+                "https://waddleai.example",
+                Command::Sandbox(Box::new(make_args())),
+            ),
+            &store,
+            &opener,
+        )
+        .await
+        .expect("top-level sandbox dry-run");
+
+        run(
+            cli_for(
+                "https://waddleai.example",
+                Command::Openshell {
+                    action: crate::openshell::OpenShellCommand::Sandbox(Box::new(make_args())),
+                },
+            ),
+            &store,
+            &opener,
+        )
+        .await
+        .expect("openshell sandbox dry-run");
     }
 }

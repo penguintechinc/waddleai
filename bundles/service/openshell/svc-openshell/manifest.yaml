@@ -1,0 +1,45 @@
+schema_version: 2
+component: openshell-service
+kind: service
+target: svc-openshell
+version: 0.1.0
+feature_flag: waddleai.service.openshell
+wit_package: penguin:openshell-service@1.0.0
+wit_world: openshell-service
+entrypoint: penguin:openshell-service/tool-provider#invoke-tool
+
+artifact:
+  path: openshell-service.wasm
+  # Stamped by bundles/build-openshell-bundles.sh --update-manifests during Rust 1.98+ wasm32-wasip2 build.
+  sha256: ""
+
+permissions:
+  - id: db.table.read_write
+    tables:
+      - openshell_configs
+      - openshell_sandboxes
+      - openshell_policy_revisions
+      - openshell_egress_audits
+    justification: Broker-mediated typed table access with mandatory tenant RLS (`SET LOCAL`) for OpenShell config, sandboxes, policy revisions, and egress audits.
+  - id: storage.kv
+    justification: Caches last-rendered policy SHA-256 digests and gateway health probe state per tenant.
+  - id: gateway.openshell
+    via: svc-openshell-gateway
+    justification: Probes OpenShell gateway health and runs optional gateway-side Policy Schema v1 validation.
+  - id: identity.caller
+    justification: Reads opaque caller UUIDs and OIDC scopes (zero PII).
+  - id: telemetry.otel
+    justification: Emits OpenTelemetry logs, counters, and latency histograms.
+
+exported_tools:
+  - { name: openshell:config_get, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:config_update, required_scope: openshell:admin, returns_pii: false }
+  - { name: openshell:config_reset, required_scope: openshell:admin, returns_pii: false }
+  - { name: openshell:policy_render, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:policy_lint, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:client_profile, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:sandbox_register, required_scope: openshell:write, returns_pii: false }
+  - { name: openshell:sandbox_list, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:sandbox_terminate, required_scope: openshell:write, returns_pii: false }
+  - { name: openshell:safe_fetch_check, required_scope: openshell:read, returns_pii: false }
+  - { name: openshell:status, required_scope: openshell:read, returns_pii: false }

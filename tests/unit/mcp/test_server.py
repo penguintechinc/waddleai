@@ -13,6 +13,7 @@ import mcp.shared.memory as mcp_memory
 import pytest
 
 from shared.mcp.server import (
+    ADMIN_READ_TOOL_NAMES,
     ADMIN_TOOL_NAMES,
     ADMIN_WRITE_TOOL_NAMES,
     FORBIDDEN_TOOL_NAME_SUBSTRINGS,
@@ -222,3 +223,9 @@ def test_user_and_admin_tool_names_are_fully_disjoint():
     assert (USER_TOOL_NAMES - SHARED_SCOPED_TOOL_NAMES).isdisjoint(
         ADMIN_TOOL_NAMES - SHARED_SCOPED_TOOL_NAMES
     )
+
+
+def test_openshell_admin_tools_registered_in_expected_tiers():
+    """OpenShell read tool is in ADMIN_READ_TOOL_NAMES; mutators in ADMIN_WRITE_TOOL_NAMES."""
+    assert "get_openshell_config" in ADMIN_READ_TOOL_NAMES
+    assert {"update_openshell_config", "reset_openshell_config"} <= ADMIN_WRITE_TOOL_NAMES

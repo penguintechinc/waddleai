@@ -25,6 +25,7 @@ pub mod llamacpp;
 pub mod mcp_shim;
 pub mod memory;
 pub mod ollama;
+pub mod openshell;
 pub mod orgs;
 pub mod providers;
 pub mod quotas;

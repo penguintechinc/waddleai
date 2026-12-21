@@ -1,0 +1,28 @@
+{{/*
+ClusterIP Service for the bundled OpenShell server (gRPC control plane + HTTP health/metrics).
+Never NodePort or LoadBalancer — external access routes through Cilium Gateway API.
+*/}}
+{{- if .Values.openshell.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "waddleai.fullname" . }}-openshell
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+spec:
+  type: ClusterIP
+  ports:
+    - name: grpc
+      port: {{ .Values.openshell.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+    - name: http
+      port: {{ .Values.openshell.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "waddleai.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+{{- end }}

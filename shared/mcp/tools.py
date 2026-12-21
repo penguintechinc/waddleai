@@ -256,6 +256,20 @@ class AdminConfigService(Protocol):
         """Update a provider's configuration."""
         ...
 
+    async def get_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Return the organization's OpenShell server and policy configuration."""
+        ...
+
+    async def update_openshell_config(
+        self, *, org_id: int, config: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Partially or fully update the organization's OpenShell configuration."""
+        ...
+
+    async def reset_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Reset the organization's OpenShell configuration to PenguinTech base defaults."""
+        ...
+
 
 @runtime_checkable
 class HubUserService(Protocol):
@@ -613,6 +627,20 @@ class HubAdminService(Protocol):
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Hub admin operation: apply_manifest."""
+        ...
+
+    async def get_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Hub admin operation: get_openshell_config."""
+        ...
+
+    async def update_openshell_config(
+        self, *, org_id: int, config: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Hub admin operation: update_openshell_config."""
+        ...
+
+    async def reset_openshell_config(self, *, org_id: int) -> dict[str, Any]:
+        """Hub admin operation: reset_openshell_config."""
         ...
 
 
@@ -1519,3 +1547,23 @@ class AdminTools:
             actor_id=self._ctx.user_uuid,
             dry_run=dry_run,
         )
+
+    async def get_openshell_config(self) -> dict[str, Any]:
+        """Get the caller's organization OpenShell server and policy configuration."""
+        self._require_enabled()
+        self._require_fresh_read_session()
+        return await self._require_hub().get_openshell_config(org_id=self._ctx.org_id)
+
+    async def update_openshell_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Update any OpenShell server or policy toggles/fields for the caller's organization."""
+        self._require_enabled()
+        self._require_fresh_write_session()
+        return await self._require_hub().update_openshell_config(
+            org_id=self._ctx.org_id, config=config
+        )
+
+    async def reset_openshell_config(self) -> dict[str, Any]:
+        """Reset the caller's organization OpenShell configuration to PenguinTech base defaults."""
+        self._require_enabled()
+        self._require_fresh_write_session()
+        return await self._require_hub().reset_openshell_config(org_id=self._ctx.org_id)

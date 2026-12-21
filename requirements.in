@@ -44,9 +44,8 @@ transformers>=5.5.0
 torch>=2.13.0
 # Memory and Vector Databases
 # chromadb removed: PYSEC-2026-311, pre-auth code injection in its server
-# component with no fixed release. pgvector (shared/vectorstore/) and qdrant
-# already cover the same ground; see Makefile's pip-audit section.
-mem0ai>=0.1.0
+# component with no fixed release. mem0ai removed while evaluating replacement
+# memory engines. pgvector (shared/vectorstore/) and qdrant cover vector storage.
 sentence-transformers>=2.2.2
 numpy>=1.24.0
 # RAG Vector Stores

@@ -396,3 +396,45 @@ async def test_stub_adapters_raise_service_unavailable(monkeypatch):
     )
     with pytest.raises(ServiceUnavailableError):
         await tools.search_code("q")
+
+
+@pytest.mark.asyncio
+class TestAdminOpenShellTools:
+    """OpenShell admin MCP tools delegate to HubAdminService with ctx.org_id."""
+
+    @pytest.fixture(autouse=True)
+    def _flag_on(self, monkeypatch):
+        """Force waddleai.mcp_v2 on for this test."""
+        monkeypatch.setenv("WADDLEAI_FLAG_MCP_V2", "1")
+
+    async def test_openshell_tools_route_via_hub_with_org_id(self):
+        """get/update/reset delegate through hub using ToolContext.org_id."""
+        hub = AsyncMock()
+        hub.get_openshell_config.return_value = {"configured": False}
+        hub.update_openshell_config.return_value = {"configured": True, "enabled": True}
+        hub.reset_openshell_config.return_value = {"configured": True, "enabled": False}
+        tools = AdminTools(_ctx(org_id=42), usage=AsyncMock(), config=AsyncMock(), hub=hub)
+
+        assert (await tools.get_openshell_config())["configured"] is False
+        hub.get_openshell_config.assert_awaited_once_with(org_id=42)
+
+        updated = await tools.update_openshell_config({"enabled": True})
+        assert updated["enabled"] is True
+        hub.update_openshell_config.assert_awaited_once_with(org_id=42, config={"enabled": True})
+
+        reset = await tools.reset_openshell_config()
+        assert reset["enabled"] is False
+        hub.reset_openshell_config.assert_awaited_once_with(org_id=42)
+
+    async def test_openshell_write_tools_enforce_stale_session(self):
+        """update/reset fail loudly when admin session exceeds write ceiling."""
+        stale_ctx = _ctx(authenticated_at=time.time() - (ADMIN_WRITE_MAX_AGE_SECONDS + 1))
+        hub = AsyncMock()
+        tools = AdminTools(stale_ctx, usage=AsyncMock(), config=AsyncMock(), hub=hub)
+
+        with pytest.raises(StaleSessionError):
+            await tools.update_openshell_config({"enabled": True})
+        with pytest.raises(StaleSessionError):
+            await tools.reset_openshell_config()
+        assert not hub.update_openshell_config.called
+        assert not hub.reset_openshell_config.called

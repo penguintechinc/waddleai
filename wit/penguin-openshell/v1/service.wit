@@ -1,0 +1,90 @@
+package penguin:openshell-service@1.0.0;
+
+/// Broker-mediated typed table storage (Foundation D42 / D55).
+/// The broker enforces tenant RLS (`SET LOCAL`) and table allowlists;
+/// bundles never execute raw SQL or supply tenant identifiers.
+interface storage {
+    record query-filter {
+        field: string,
+        op: string,
+        value-json: string,
+    }
+
+    /// Queries rows from a declared table owned by this service bundle.
+    /// Returns a JSON array of row objects.
+    query-rows: func(
+        table: string,
+        filters: list<query-filter>,
+        limit: u32,
+    ) -> result<string, string>;
+
+    /// Upserts a typed row (serialized as JSON) into a declared table.
+    /// Returns the persisted row JSON including its UUID `public_id`.
+    upsert-row: func(
+        table: string,
+        row-json: string,
+    ) -> result<string, string>;
+
+    /// Soft-deletes or marks a row by UUID `public_id` in a declared table.
+    delete-row: func(
+        table: string,
+        public-id: string,
+    ) -> result<bool, string>;
+
+    /// Reads a key from the bundle's broker-scoped KV store.
+    kv-get: func(key: string) -> result<option<string>, string>;
+
+    /// Writes a key to the bundle's broker-scoped KV store with optional TTL (seconds).
+    kv-set: func(key: string, value: string, ttl-seconds: option<u32>) -> result<_, string>;
+}
+
+/// Broker-mediated opaque identity context (zero PII; UUIDs and OIDC scopes only).
+interface identity {
+    record caller-context {
+        tenant-public-id: string,
+        team-public-id: option<string>,
+        actor-public-id: string,
+        scopes: list<string>,
+    }
+
+    /// Returns the authenticated caller's opaque UUID context and granted OIDC scopes.
+    get-caller: func() -> caller-context;
+
+    /// Returns current UTC Unix timestamp in milliseconds from the host clock.
+    now-unix-ms: func() -> s64;
+}
+
+/// OpenTelemetry-backed structured logging and metrics (zero PII).
+interface telemetry {
+    log: func(level: string, message: string, fields-json: string);
+    metric-inc: func(name: string, value: u64, labels-json: string);
+    metric-observe: func(name: string, value: f64, labels-json: string);
+}
+
+/// Broker-mediated OpenShell gateway probes and policy validation.
+interface gateway {
+    /// Checks health of the configured OpenShell gateway endpoint.
+    /// Returns a JSON health payload.
+    check-health: func(gateway-url: string) -> result<string, string>;
+
+    /// Validates an OpenShell Policy Schema v1 YAML document against the gateway prover.
+    /// Returns a JSON validation summary.
+    validate-policy: func(policy-yaml: string) -> result<string, string>;
+}
+
+/// Guest export: dispatches `openshell:*` service tools.
+interface tool-provider {
+    /// Invokes a named `openshell:*` tool with a JSON argument object and returns JSON.
+    /// Outputs are strictly PII-free (`returns_pii: false`).
+    invoke-tool: func(tool-name: string, args-json: string) -> result<string, string>;
+}
+
+/// Foundation D21 `kind: service` world for OpenShell (`svc-openshell`).
+world openshell-service {
+    import storage;
+    import identity;
+    import telemetry;
+    import gateway;
+
+    export tool-provider;
+}

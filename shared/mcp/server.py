@@ -102,6 +102,7 @@ ADMIN_READ_TOOL_NAMES: frozenset[str] = frozenset(
         "get_cilium_status",
         "get_usage_breakdown",
         "get_pooled_quota",
+        "get_openshell_config",
     }
 )
 
@@ -129,6 +130,8 @@ ADMIN_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_ollama_deployment",
         "reconcile_cilium",
         "apply_manifest",
+        "update_openshell_config",
+        "reset_openshell_config",
     }
 )
 

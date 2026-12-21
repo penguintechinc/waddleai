@@ -103,6 +103,10 @@ spec:
             - name: WADDLEAI_PUBLIC_HOST
               value: {{ . | quote }}
             {{- end }}
+            {{- if .Values.openshell.enabled }}
+            - name: OPENSHELL_GATEWAY_URL
+              value: "http://{{ include "waddleai.fullname" . }}-openshell:{{ .Values.openshell.service.grpcPort }}"
+            {{- end }}
             {{- range .Values.management.secretEnv }}
             - name: {{ .name }}
               valueFrom:

@@ -1,0 +1,124 @@
+{{/*
+CiliumNetworkPolicy set for the bundled OpenShell server (NOT plain NetworkPolicy).
+Default-deny comes from cilium-network-policy.yaml; these are the explicit allows:
+  ingress: waddleai-management, waddleai-proxy, and cluster gateway -> grpcPort;
+           Prometheus -> httpPort
+  egress : kube-dns, waddleai-proxy (LLM inference), Postgres (state), OTLP collector
+plus the mirror egress rule letting waddleai-management reach openshell on grpcPort.
+*/}}
+{{- if and .Values.openshell.enabled .Values.cilium.enabled .Values.cilium.networkPolicy.enabled (.Capabilities.APIVersions.Has "cilium.io/v2") -}}
+{{- $ns := .Values.namespace }}
+{{- $os := .Values.openshell }}
+{{- $t := .Values.cilium.topology }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: waddleai-openshell-ingress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "waddleai.name" . }}
+      app.kubernetes.io/component: openshell
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.management | nindent 12 }}
+        - matchLabels:
+            {{- toYaml $t.selectors.aiproxy | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $os.service.grpcPort | quote }}
+              protocol: TCP
+            - port: {{ $os.service.httpPort | quote }}
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $t.selectors.gateway }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            "k8s:io.kubernetes.pod.namespace": {{ $t.gatewayNamespace | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $os.service.grpcPort | quote }}
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: waddleai-openshell-egress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: openshell
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "waddleai.name" . }}
+      app.kubernetes.io/component: openshell
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            "k8s-app": kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.aiproxy | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $t.aiproxyPort | quote }}
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml $t.selectors.postgres | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $t.postgresPort | quote }}
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $os.cilium.egress.otlp.selector }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            "k8s:io.kubernetes.pod.namespace": {{ $os.cilium.egress.otlp.namespace | quote }}
+      toPorts:
+        - ports:
+            {{- range $os.cilium.egress.otlp.ports }}
+            - port: {{ . | quote }}
+              protocol: TCP
+            {{- end }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: waddleai-allow-management-to-openshell-egress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "waddleai.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- toYaml $t.selectors.management | nindent 6 }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: {{ include "waddleai.name" . }}
+            app.kubernetes.io/component: openshell
+      toPorts:
+        - ports:
+            - port: {{ $os.service.grpcPort | quote }}
+              protocol: TCP
+            - port: {{ $os.service.httpPort | quote }}
+              protocol: TCP
+{{- end }}

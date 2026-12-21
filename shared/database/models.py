@@ -316,7 +316,7 @@ def define_tables(db):
         db,
         "conversation_memory_configs",
         Field("name", notnull=True),
-        Field("provider", "string", default="mem0"),  # mem0, pgvector
+        Field("provider", "string", default="pgvector"),  # pgvector (mem0 removed)
         Field("connection_string"),
         Field("api_key", "password"),
         Field("collection_name"),
@@ -618,6 +618,28 @@ def define_tables(db):
         Field("final_model", "string"),
         Field("routed_from", "json"),
         Field("escalated", "boolean", default=False),
+    )
+
+    # OpenShell Server Configuration (per-organization)
+    _define_table_if_absent(
+        db,
+        "openshell_configs",
+        Field("public_id", "string", length=36, notnull=True),
+        Field("organization_id", "integer", notnull=True),
+        Field("enabled", "boolean", default=False),
+        Field("gateway_url", "string", length=512, default=""),
+        Field("sandbox_driver", "string", length=32, default="vm"),
+        Field("default_network_policy", "string", length=32, default="deny"),
+        Field("max_sandboxes_per_tenant", "integer", default=16),
+        Field("sandbox_idle_timeout_seconds", "integer", default=1800),
+        Field("policy_prover_enabled", "boolean", default=True),
+        Field("enforce_waddleai_proxy", "boolean", default=True),
+        Field("client_bootstrap_enabled", "boolean", default=True),
+        Field("allowed_egress_domains", "json"),
+        Field("allowed_binaries", "json"),
+        Field("policy_yaml", "text", default=""),
+        Field("config_json", "json"),
+        Field("updated_at", "datetime", default=datetime.utcnow),
     )
 
     return db

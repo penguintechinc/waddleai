@@ -1959,21 +1959,26 @@ class TestAfterRequestMetricsEndpointLabel:
         assert calls[-1]["endpoint"] == "/healthz"
 
     async def test_parametrized_route_uses_template_not_concrete_id(self, running_app, monkeypatch):
-        """DELETE /mem0/memories/<id> records the route template, never the concrete id.
+        """A parameterized route records the route template, never the concrete id.
 
-        Regardless of what status code the handler itself returns (memory
-        manager may not be wired in this fixture), the metrics middleware
-        must never see the raw id in the `endpoint` label -- that was the
-        exact unbounded-cardinality bug (release-audit-2026-10-02, ops O1-a).
-        mem0_bp is mounted at the `/mem0` url_prefix (see mem0_api.py).
+        The metrics middleware must never see the raw id in the `endpoint`
+        label -- that was the exact unbounded-cardinality bug
+        (release-audit-2026-10-02, ops O1-a).
         """
+        rule_path = "/_test/cardinality/<item_id>"
+        if not any(r.rule == rule_path for r in proxy_main.app.url_map.iter_rules()):
+
+            @proxy_main.app.route(rule_path, methods=["GET"])
+            async def _cardinality_probe(item_id: str):
+                return {"item_id": item_id}, 200
+
         calls = []
         monkeypatch.setattr(
             proxy_main.proxy_server.metrics, "record_request", lambda **kw: calls.append(kw)
         )
         client = running_app.test_client()
-        await client.delete("/mem0/memories/999999999", headers=_bearer_headers())
-        assert calls[-1]["endpoint"] == "/mem0/memories/<memory_id>"
+        await client.get("/_test/cardinality/999999999", headers=_bearer_headers())
+        assert calls[-1]["endpoint"] == rule_path
         assert "999999999" not in calls[-1]["endpoint"]
 
     async def test_unmatched_route_falls_back_to_unmatched_label(self, running_app, monkeypatch):

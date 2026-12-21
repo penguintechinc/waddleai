@@ -1798,6 +1798,48 @@ class AuditLog(Base):
     )
 
 
+class OpenShellConfig(Base):
+    """Per-organization OpenShell server and Policy Schema v1 configuration (migration 035)."""
+
+    __tablename__ = "openshell_configs"
+    __table_args__ = (
+        UniqueConstraint("public_id", name="uq_openshell_configs_public_id"),
+        UniqueConstraint("organization_id", name="uq_openshell_configs_org_id"),
+    )
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    public_id = Column(String(36), nullable=False)
+    organization_id = Column(
+        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    enabled = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    gateway_url = Column(String(512), nullable=False, default="", server_default="")
+    sandbox_driver = Column(String(32), nullable=False, default="vm", server_default="vm")
+    default_network_policy = Column(
+        String(32), nullable=False, default="deny", server_default="deny"
+    )
+    max_sandboxes_per_tenant = Column(Integer, nullable=False, default=16, server_default="16")
+    sandbox_idle_timeout_seconds = Column(
+        Integer, nullable=False, default=1800, server_default="1800"
+    )
+    policy_prover_enabled = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    enforce_waddleai_proxy = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    client_bootstrap_enabled = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    allowed_egress_domains = Column(JSON, nullable=True)
+    allowed_binaries = Column(JSON, nullable=True)
+    policy_yaml = Column(Text, nullable=False, default="", server_default="")
+    config_json = Column(JSON, nullable=True)
+    updated_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, server_default=func.now()
+    )
+
+
 def init_schema(database_url: str):
     """Initialize database schema using SQLAlchemy.
 

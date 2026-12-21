@@ -1,12 +1,14 @@
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useVllmRayEnabled } from '../hooks/useVllmFleet';
+import { useOpenShellEnabled } from '../hooks/useOpenShell';
 import './Header.css';
 
 function Header() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const gpuFleetEnabled = useVllmRayEnabled();
+  const openShellEnabled = useOpenShellEnabled();
 
   const handleLogout = () => {
     logout();
@@ -40,6 +42,7 @@ function Header() {
           <Link to="/knowledge" className="nav-link">Knowledge</Link>
           <Link to="/cache-manifests" className="nav-link">Cache &amp; DAC</Link>
           {gpuFleetEnabled && <Link to="/gpu-fleet" className="nav-link">GPU Fleet</Link>}
+          {openShellEnabled && <Link to="/openshell" className="nav-link">OpenShell</Link>}
         </nav>
         <div className="header-user">
           <span className="user-name">{user?.username || 'User'}</span>

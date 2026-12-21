@@ -317,3 +317,66 @@ async def test_unwired_hub_fails_loudly() -> None:
     )
     with pytest.raises(ServiceUnavailableError, match="HubUserService is not wired"):
         await tools.list_keys()
+
+
+@pytest.mark.asyncio
+async def test_admin_openshell_config_adapter_crud_and_validation(db) -> None:
+    """DbHubAdminService persists, validates, lints, and resets openshell_configs."""
+    import yaml
+
+    admin = AdminTools(
+        _ctx(),
+        usage=DbUsageService(db),
+        config=DbAdminConfigService(db),
+        hub=DbHubAdminService(db),
+    )
+
+    initial = await admin.get_openshell_config()
+    assert initial["configured"] is False
+    assert initial["enabled"] is False
+    assert initial["landlock"]["compatibility"] == "best_effort"
+    assert initial["safe_fetch"]["searxng_url"] == "http://127.0.0.1:18888"
+    assert initial["sandbox_runtime"]["openshell_version"] == "0.1.12"
+    policy_doc = yaml.safe_load(initial["agent_policy_yaml"])
+    assert type(policy_doc["version"]) is int
+    assert policy_doc["version"] == 1
+    assert "name" not in policy_doc
+
+    updated = await admin.update_openshell_config(
+        {
+            "enabled": True,
+            "compute": {"vcpus": 8, "resource_admission_enabled": True},
+            "landlock": {"compatibility": "hard_requirement"},
+        }
+    )
+    assert updated["configured"] is True
+    assert updated["enabled"] is True
+    assert updated["compute"]["vcpus"] == 8
+    assert updated["compute"]["resource_admission_enabled"] is True
+    assert updated["landlock"]["compatibility"] == "hard_requirement"
+    assert "vcpus = 8" in updated["gateway_toml"]
+
+    reloaded = await admin.get_openshell_config()
+    assert reloaded["public_id"] == updated["public_id"]
+    assert reloaded["compute"]["vcpus"] == 8
+
+    with pytest.raises(ValueError, match="searxng_url"):
+        await admin.update_openshell_config({"safe_fetch": {"searxng_url": "http://8.8.8.8:80"}})
+
+    with pytest.raises(ValueError, match="custom_policy_yaml"):
+        await admin.update_openshell_config(
+            {
+                "custom_policy_yaml": (
+                    "version: 1\n"
+                    "name: bad\n"
+                    "filesystem_policy:\n"
+                    "  read_write: [/dev/ptmx, /dev/pts]\n"
+                )
+            }
+        )
+
+    reset = await admin.reset_openshell_config()
+    assert reset["configured"] is True
+    assert reset["enabled"] is False
+    assert reset["compute"]["vcpus"] == 4
+    assert reset["landlock"]["compatibility"] == "best_effort"
