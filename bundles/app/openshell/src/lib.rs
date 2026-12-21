@@ -329,4 +329,259 @@ mod tests {
         assert_eq!(denied["verdict"], "deny_policy");
         assert_eq!(denied["barrier"], "policy_deny");
     }
+
+    #[test]
+    fn preflight_covers_disabled_mounts_x11_and_headless_options() {
+        let rt = MockAppRuntime::new(1_700_000_000_000);
+        rt.push_response(
+            "openshell:config_get",
+            Ok(json!({ "config": { "enabled": false, "max_sandboxes_per_tenant": 4 } })),
+        );
+        rt.push_response(
+            "openshell:sandbox_list",
+            Ok(json!({ "active_count": 0, "max_sandboxes_per_tenant": 4 })),
+        );
+        let disabled = parse(sandbox_preflight(
+            &rt,
+            &json!({ "agent": "claude" }).to_string(),
+        ));
+        assert_eq!(disabled["allowed"], false);
+        assert_eq!(disabled["reason"], "openshell_disabled");
+
+        rt.push_response(
+            "openshell:config_get",
+            Ok(json!({
+                "config": {
+                    "enabled": true,
+                    "max_bind_mounts": 0,
+                    "sandbox_runtime": { "vm_local_keyring": false },
+                    "display": {
+                        "enabled": false,
+                        "backend": "wayland",
+                        "disable_dbus_keyring_when_headless": false,
+                    },
+                }
+            })),
+        );
+        rt.push_response(
+            "openshell:sandbox_list",
+            Ok(json!({ "active_count": 0, "max_sandboxes_per_tenant": 4 })),
+        );
+        let zero_mounts = parse(sandbox_preflight(
+            &rt,
+            &json!({ "agent": "claude" }).to_string(),
+        ));
+        assert_eq!(zero_mounts["mount_count"], 0);
+        assert_eq!(zero_mounts["keyring_plan"]["mode"], "disabled");
+        assert_eq!(zero_mounts["display_env"]["env_unset"], json!([]));
+
+        rt.push_response(
+            "openshell:config_get",
+            Ok(json!({
+                "config": {
+                    "enabled": true,
+                    "max_bind_mounts": 3,
+                    "display": {
+                        "enabled": true,
+                        "backend": "x11",
+                        "x11_display": ":1",
+                        "xdg_runtime_dir": "/run/user/1000",
+                    },
+                }
+            })),
+        );
+        rt.push_response(
+            "openshell:sandbox_list",
+            Ok(json!({ "active_count": 0, "max_sandboxes_per_tenant": 4 })),
+        );
+        let x11 = parse(sandbox_preflight(
+            &rt,
+            &json!({
+                "agent": "agy",
+                "is_worktree": false,
+                "has_agents_dir": true,
+                "extra_mount": "/data",
+            })
+            .to_string(),
+        ));
+        assert_eq!(x11["mount_count"], 3);
+        assert_eq!(x11["mounts"][1]["target"], "/workspace/.agents");
+        assert_eq!(x11["mounts"][1]["mode"], "ro");
+        assert_eq!(x11["mounts"][2]["target"], "/data");
+        assert_eq!(x11["display_env"]["env_set"]["DISPLAY"], ":1");
+        assert!(x11["display_env"]["env_set"]
+            .get("WAYLAND_DISPLAY")
+            .is_none());
+
+        rt.push_response(
+            "openshell:config_get",
+            Ok(json!({
+                "config": {
+                    "enabled": true,
+                    "display": { "enabled": true, "backend": "headless" },
+                }
+            })),
+        );
+        rt.push_response(
+            "openshell:sandbox_list",
+            Ok(json!({ "active_count": 0, "max_sandboxes_per_tenant": 4 })),
+        );
+        let headless = parse(sandbox_preflight(
+            &rt,
+            &json!({ "agent": "codex" }).to_string(),
+        ));
+        assert_eq!(headless["display_env"]["headless"], true);
+    }
+
+    #[test]
+    fn reconcile_and_bootstrap_cover_flag_off_and_error_paths() {
+        let mut flag_off = MockAppRuntime::new(1_700_000_000_000);
+        flag_off.set_flag("waddleai.app.openshell", false);
+        assert!(policy_reconcile(&flag_off, "{}").is_err());
+        assert!(
+            client_bootstrap_plan(&flag_off, &json!({ "agent": "claude" }).to_string()).is_err()
+        );
+
+        let rt = MockAppRuntime::new(1_700_000_000_000);
+        rt.push_response(
+            "openshell:policy_lint",
+            Ok(json!({ "valid": true, "errors": [] })),
+        );
+        rt.push_response(
+            "openshell:config_update",
+            Ok(json!({ "policy_sha256": "abc" })),
+        );
+        let from_patch = parse(policy_reconcile(
+            &rt,
+            &json!({ "patch": { "custom_policy_yaml": "version: 1\n" } }).to_string(),
+        ));
+        assert_eq!(from_patch["applied"], true);
+
+        rt.push_response(
+            "openshell:policy_lint",
+            Ok(json!({ "valid": true, "errors": [] })),
+        );
+        rt.push_response(
+            "openshell:config_update",
+            Ok(json!({ "policy_sha256": "def" })),
+        );
+        let from_yaml = parse(policy_reconcile(
+            &rt,
+            &json!({ "policy_yaml": "version: 1\n" }).to_string(),
+        ));
+        assert_eq!(from_yaml["applied"], true);
+        let calls = rt.recorded_calls();
+        assert_eq!(calls[3].args["patch"]["custom_policy_yaml"], "version: 1\n");
+
+        assert!(client_bootstrap_plan(&rt, &json!({ "agent": "bogus" }).to_string()).is_err());
+
+        rt.push_response("openshell:client_profile", Ok(json!({ "enabled": false })));
+        assert!(client_bootstrap_plan(&rt, &json!({ "agent": "claude" }).to_string()).is_err());
+
+        rt.push_response(
+            "openshell:client_profile",
+            Ok(json!({ "enabled": true, "gateway_url": "", "spiffe_id": "spiffe://x" })),
+        );
+        assert!(client_bootstrap_plan(&rt, &json!({ "agent": "claude" }).to_string()).is_err());
+
+        rt.push_response(
+            "openshell:client_profile",
+            Ok(json!({
+                "enabled": true,
+                "gateway_url": "grpcs://gw:17670",
+                "spiffe_id": "https://bad",
+            })),
+        );
+        assert!(client_bootstrap_plan(&rt, &json!({ "agent": "claude" }).to_string()).is_err());
+    }
+
+    #[test]
+    fn egress_audit_runtime_and_entrypoints_cover_edge_paths() {
+        let mut flag_off = MockAppRuntime::new(1_700_000_000_000);
+        flag_off.set_flag("waddleai.app.openshell", false);
+        assert!(
+            egress_audit_evaluate(&flag_off, &json!({ "url": "https://a.com" }).to_string())
+                .is_err()
+        );
+
+        let rt = MockAppRuntime::new(1_700_000_000_000);
+        for bad_input in [
+            json!({}),
+            json!({ "url": "   " }),
+            json!({ "url": "ftp://x" }),
+            json!({ "url": "no-scheme" }),
+            json!({ "url": "https:///empty" }),
+            json!({ "url": "https://u:p@host" }),
+            json!({ "url": "http://[::1" }),
+            json!({ "url": "http://:80/" }),
+        ] {
+            assert!(
+                egress_audit_evaluate(&rt, &bad_input.to_string()).is_err(),
+                "expected error for {bad_input}"
+            );
+        }
+
+        let cfg = json!({
+            "config": {
+                "network": { "allow_domains": ["::1", "api.anthropic.com"] },
+                "safe_fetch": { "enabled": true },
+            }
+        });
+        rt.push_response("openshell:config_get", Ok(cfg.clone()));
+        let ipv6_allow = parse(egress_audit_evaluate(
+            &rt,
+            &json!({ "url": "http://[::1]/" }).to_string(),
+        ));
+        assert_eq!(ipv6_allow["verdict"], "allow_direct");
+
+        rt.push_response("openshell:config_get", Ok(cfg.clone()));
+        let port_allow = parse(egress_audit_evaluate(
+            &rt,
+            &json!({ "url": "https://api.anthropic.com:443/v1" }).to_string(),
+        ));
+        assert_eq!(port_allow["verdict"], "allow_direct");
+
+        rt.push_response("openshell:config_get", Ok(cfg.clone()));
+        rt.push_response(
+            "openshell:safe_fetch_check",
+            Ok(json!({ "allowed": true, "verdict_code": 2, "verdict": "allow_safe_fetch" })),
+        );
+        let implicit_sf = parse(egress_audit_evaluate(
+            &rt,
+            &json!({ "url": "https://other.example.org/", "content": "hi" }).to_string(),
+        ));
+        assert_eq!(implicit_sf["barrier"], "safe_fetch");
+
+        rt.push_response("openshell:config_get", Ok(cfg));
+        let implicit_deny = parse(egress_audit_evaluate(
+            &rt,
+            &json!({ "url": "https://other.example.org/" }).to_string(),
+        ));
+        assert_eq!(implicit_deny["verdict"], "deny_policy");
+
+        rt.push_response(
+            "openshell:config_get",
+            Ok(json!({
+                "config": {
+                    "network": { "allow_domains": [] },
+                    "safe_fetch": { "enabled": false },
+                }
+            })),
+        );
+        let sf_off_deny = parse(egress_audit_evaluate(
+            &rt,
+            &json!({ "url": "https://other.example.org/", "use_safe_fetch": true }).to_string(),
+        ));
+        assert_eq!(sf_off_deny["verdict"], "deny_policy");
+
+        let fallback = call_openshell_tool(&rt, "openshell:status", &json!({})).expect("fallback");
+        assert_eq!(fallback, json!({ "ok": true }));
+        rt.push_response("openshell:status", Err("tool error".to_string()));
+        assert!(call_openshell_tool(&rt, "openshell:status", &json!({})).is_err());
+
+        assert!(sandbox_preflight(&rt, "{").is_err());
+        assert!(policy_reconcile(&rt, "{").is_err());
+        assert!(client_bootstrap_plan(&rt, "{").is_err());
+        assert!(egress_audit_evaluate(&rt, "{").is_err());
+    }
 }
