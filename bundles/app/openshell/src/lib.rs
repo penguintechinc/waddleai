@@ -471,7 +471,7 @@ mod tests {
         ));
         assert_eq!(from_yaml["applied"], true);
         let calls = rt.recorded_calls();
-        assert_eq!(calls[3].args["patch"]["custom_policy_yaml"], "version: 1\n");
+        assert_eq!(calls[3].args["patch"]["custom_policy_yaml"], "version: 1");
 
         assert!(client_bootstrap_plan(&rt, &json!({ "agent": "bogus" }).to_string()).is_err());
 
