@@ -404,7 +404,6 @@ See [LICENSE.md](LICENSE.md) for the full terms.
 - [Ollama](https://ollama.ai) — Bringing LLMs to every machine
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) — Efficient, self-hosted LLM inference
 - [Llama](https://www.llama.com/) — State-of-the-art open-source models
-- [mem0](https://mem0.ai/) — Persistent memory for AI systems
 - Quart and the Python community
 - OpenAI, Anthropic, Google, xAI, AWS, Meta for advancing the field
 

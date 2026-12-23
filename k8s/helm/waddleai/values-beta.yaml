@@ -157,9 +157,6 @@ httproute:
       service: "waddleai-proxy"
       port: 8080
       timeoutSeconds: 600
-    - path: /mem0/
-      service: "waddleai-proxy"
-      port: 8080
     - path: /api
       service: "waddleai-management"
       port: 8001

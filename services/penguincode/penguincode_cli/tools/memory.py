@@ -1,28 +1,20 @@
-"""Memory management using mem0's open-source memory layer.
+"""Memory management layer (mem0 removed while evaluating replacement engine).
 
 Two layers live here:
 
-1. ``MemoryManager`` -- a thin, scope-agnostic wrapper around mem0's OSS
-   ``Memory`` class (pgvector-backed by default; see
-   ``_get_vector_store_config``). Used as-is by the local single-user CLI
-   (``core/repl.py`` / ``agents/chat.py``), which has no JWT/tenant at all.
-2. ``ScopedMemoryManager`` -- wraps a ``MemoryManager`` and enforces
-   penguincode's tenant/org/team/user/visibility model (spec S8) on top of
-   it. mem0's own metadata filtering is **not trusted** as a tenant isolation
-   boundary (spec S16: "mem0 manages its own memory table; scope is injected
-   via metadata and enforced by a scoping wrapper/view"): every write stamps
-   scope onto the mem0 memory's metadata from the caller's validated
-   ``ScopeContext`` (never from caller-supplied metadata), and every read
-   re-filters mem0's raw results against that same metadata *in this module*
-   -- never relying on mem0's own partitioning/metadata filter alone.
+1. ``MemoryManager`` -- previously wrapped mem0's OSS ``Memory`` class. mem0
+   has been removed from WaddleAI while a replacement memory engine is
+   evaluated. When ``config.enabled`` is False, ``self.memory`` is ``None``;
+   when ``config.enabled`` is True, initialization fails fast with a clear
+   ``RuntimeError`` instead of silently falling back.
+2. ``ScopedMemoryManager`` -- enforces penguincode's tenant/org/team/user/
+   visibility model (spec S8) around a ``MemoryManager`` instance.
 """
 
 from __future__ import annotations
 
 import logging
 from typing import Any, Final
-
-from mem0 import Memory  # type: ignore[import-untyped]  # mem0ai ships no py.typed marker
 
 from penguincode_cli.auth.scope import ScopeContext
 from penguincode_cli.config.settings import MemoryConfig
@@ -85,29 +77,11 @@ class MemoryManager:
             self.memory = None
             return
 
-        # Configure mem0 with Ollama backend -- LLM (chat) calls stay on
-        # `ollama_url`; embedder calls route to `self.embedding_ollama_url`,
-        # which is `ollama_url` itself unless a dedicated embedding
-        # endpoint was configured.
-        mem0_config = {
-            "llm": {
-                "provider": "ollama",
-                "config": {
-                    "model": llm_model,
-                    "ollama_base_url": ollama_url,
-                },
-            },
-            "embedder": {
-                "provider": "ollama",
-                "config": {
-                    "model": config.embedding_model,
-                    "ollama_base_url": self.embedding_ollama_url,
-                },
-            },
-            "vector_store": self._get_vector_store_config(config),
-        }
-
-        self.memory = Memory.from_config(mem0_config)
+        raise RuntimeError(
+            "The mem0 memory backend has been removed from WaddleAI while a "
+            "replacement memory engine is evaluated. Disable memory.enabled "
+            "or wait for the replacement backend."
+        )
 
     def _get_vector_store_config(self, config: MemoryConfig) -> dict[str, Any]:
         """

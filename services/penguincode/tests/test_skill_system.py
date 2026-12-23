@@ -689,9 +689,9 @@ class TestConfigUtilities:
         assert new == "llama3.2:3b"
 
     def test_set_config_value_bool(self, default_settings):
-        old, new = set_config_value(default_settings, "memory.enabled", "false")
-        assert old is True
-        assert new is False
+        old, new = set_config_value(default_settings, "memory.enabled", "true")
+        assert old is False
+        assert new is True
 
     def test_set_config_value_float(self, default_settings):
         old, new = set_config_value(default_settings, "defaults.temperature", "0.3")

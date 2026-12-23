@@ -194,19 +194,18 @@ class TestLiveMemoryAddTriggersMemoryGraphExtraction:
         # `test_memory.py`'s `_enabled_manager_with_fake_mem0`) -- only the
         # memory-graph extraction's GraphStore write is live here.
         config = MemoryConfig(
-            enabled=True,
+            enabled=False,
             vector_store="pgvector",
             stores=MemoryStoresConfig(
                 pgvector=PGVectorStoreConfig(url=live_dsn, table_name="test_memory")
             ),
         )
-        with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-            fake_mem0 = MagicMock()
-            fake_mem0.add.return_value = {
-                "results": [{"id": "1", "memory": "I like dark mode", "event": "ADD"}]
-            }
-            mock_memory_cls.from_config.return_value = fake_mem0
-            manager = MemoryManager(config, ollama_url="http://localhost:11434")
+        fake_mem0 = MagicMock()
+        fake_mem0.add.return_value = {
+            "results": [{"id": "1", "memory": "I like dark mode", "event": "ADD"}]
+        }
+        manager = MemoryManager(config, ollama_url="http://localhost:11434")
+        manager.memory = fake_mem0
 
         scoped = ScopedMemoryManager(manager)
 

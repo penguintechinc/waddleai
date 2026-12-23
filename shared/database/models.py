@@ -316,7 +316,7 @@ def define_tables(db):
         db,
         "conversation_memory_configs",
         Field("name", notnull=True),
-        Field("provider", "string", default="mem0"),  # mem0, pgvector
+        Field("provider", "string", default="pgvector"),  # pgvector (mem0 removed)
         Field("connection_string"),
         Field("api_key", "password"),
         Field("collection_name"),

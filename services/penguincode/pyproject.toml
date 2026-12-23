@@ -52,9 +52,8 @@ dependencies = [
     "pathspec==1.1.1",
     "beautifulsoup4==4.15.0",
 
-    # Memory Layer (mem0)
-    "ollama==0.6.2",  # Required by mem0 OllamaEmbedding
-    "mem0ai==2.2.0",
+    # Memory / Vector Store Layer (mem0ai removed while evaluating replacement)
+    "ollama==0.6.2",  # Ollama embedding / chat client
     # The Chroma vector-store package was removed (T9, 2026-09-25): it
     # carried 4 open CVEs (GHSA-f4j7-r4q5-qw2c/CVE-2026-45829,
     # GHSA-36p7-vc44-83pf/CVE-2026-45833, GHSA-2wm9-hf6c-p5cr,
