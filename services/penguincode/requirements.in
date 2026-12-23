@@ -35,7 +35,6 @@ beautifulsoup4==4.15.0
 
 # Memory Layer (mem0)
 ollama==0.6.2
-mem0ai==2.2.0
 # The Chroma vector-store package was removed (T9) - see pyproject.toml for the CVE/removal note.
 qdrant-client==1.19.1
 psycopg[binary]==3.3.6

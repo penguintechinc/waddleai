@@ -201,14 +201,14 @@ class _FakeMem0MemoryNoMetadataEcho(_FakeMem0Memory):
 
 
 def _enabled_manager_with_fake_mem0(fake: _FakeMem0Memory) -> MemoryManager:
-    """Build a real, enabled ``MemoryManager`` with ``Memory.from_config`` faked out.
+    """Build a ``MemoryManager`` wired to an in-memory fake store after mem0 removal.
 
-    Exercises the real ``__init__``/``_get_vector_store_config`` code path
-    (pgvector config translation) with only the actual mem0 library call
-    intercepted -- "mock at the mem0 boundary", not at our own wrapper.
+    ``MemoryManager(enabled=True)`` fails fast now that ``mem0`` has been dropped;
+    construct a disabled manager and attach ``fake`` directly so the scoping,
+    envelope-unwrap, and graph-wiring contracts stay exercised.
     """
     config = MemoryConfig(
-        enabled=True,
+        enabled=False,
         vector_store="pgvector",
         stores=MemoryStoresConfig(
             pgvector=PGVectorStoreConfig(
@@ -216,10 +216,9 @@ def _enabled_manager_with_fake_mem0(fake: _FakeMem0Memory) -> MemoryManager:
             )
         ),
     )
-    with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-        mock_memory_cls.from_config.return_value = fake
-        manager = MemoryManager(config, ollama_url="http://localhost:11434")
-    assert manager.memory is fake  # sanity: from_config was actually intercepted
+    manager = MemoryManager(config, ollama_url="http://localhost:11434")
+    manager.memory = fake
+    assert manager.memory is fake
     return manager
 
 
@@ -248,10 +247,10 @@ class TestMemoryConfig:
         assert stores.pgvector.table_name == "test"
 
     def test_memory_config_defaults_to_pgvector(self) -> None:
-        """T3/T8: pgvector is the default vector store, not chroma."""
-        config = MemoryConfig(enabled=True, embedding_model="nomic-embed-text")
+        """T3/T8: pgvector is the default vector store, and memory defaults disabled post-mem0."""
+        config = MemoryConfig(embedding_model="nomic-embed-text")
 
-        assert config.enabled is True
+        assert config.enabled is False
         assert config.vector_store == "pgvector"
         assert config.embedding_model == "nomic-embed-text"
 
@@ -308,9 +307,10 @@ class TestGetVectorStoreConfig:
         assert vector_config["config"]["embedding_model_dims"] == 768
 
     def test_unknown_vector_store(self) -> None:
-        config = MemoryConfig(enabled=True, vector_store="unknown")
+        config = MemoryConfig(enabled=False, vector_store="unknown")
+        manager = MemoryManager(config, ollama_url="http://localhost:11434")
         with pytest.raises(ValueError, match="Unknown vector store"):
-            MemoryManager(config, ollama_url="http://localhost:11434")
+            manager._get_vector_store_config(config)
 
     def test_no_chroma_branch(self) -> None:
         """# regression: penguincode-knowledge-platform -- chroma provider fully removed."""
@@ -321,53 +321,35 @@ class TestGetVectorStoreConfig:
 
 
 class TestMemoryManagerEmbeddingBulkhead:
-    """Ops-audit O10/O5 (Gemini High): mem0's LLM (chat) calls must stay on
-    `ollama_url`, while its embedder calls route to `embedding_ollama_url`
-    when configured, else fall back to `ollama_url` -- today's unchanged,
-    single-Ollama behavior.
+    """Ops-audit O10/O5 (Gemini High): verify fail-fast on enabled=True post-mem0
+    and preserve ``embedding_ollama_url`` wiring/fallback on disabled managers.
     """
 
-    def test_embedding_ollama_url_configures_only_the_embedder(self) -> None:
+    def test_enabled_memory_fails_fast_post_mem0_removal(self) -> None:
         config = MemoryConfig(enabled=True, vector_store="pgvector")
-        with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-            mock_memory_cls.from_config.return_value = _FakeMem0Memory()
+        with pytest.raises(RuntimeError, match="mem0 memory backend has been removed"):
             MemoryManager(
                 config,
                 ollama_url="http://chat-ollama:11434",
                 embedding_ollama_url="http://ollama-embeddings:11434",
             )
 
-        mem0_config = mock_memory_cls.from_config.call_args[0][0]
-        assert mem0_config["llm"]["config"]["ollama_base_url"] == "http://chat-ollama:11434"
-        assert (
-            mem0_config["embedder"]["config"]["ollama_base_url"] == "http://ollama-embeddings:11434"
-        )
-
     def test_unset_embedding_ollama_url_falls_back_to_ollama_url(self) -> None:
-        config = MemoryConfig(enabled=True, vector_store="pgvector")
-        with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-            mock_memory_cls.from_config.return_value = _FakeMem0Memory()
-            manager = MemoryManager(config, ollama_url="http://chat-ollama:11434")
+        config = MemoryConfig(enabled=False, vector_store="pgvector")
+        manager = MemoryManager(config, ollama_url="http://chat-ollama:11434")
 
-        mem0_config = mock_memory_cls.from_config.call_args[0][0]
-        assert mem0_config["llm"]["config"]["ollama_base_url"] == "http://chat-ollama:11434"
-        assert mem0_config["embedder"]["config"]["ollama_base_url"] == "http://chat-ollama:11434"
+        assert manager.ollama_url == "http://chat-ollama:11434"
         assert manager.embedding_ollama_url == "http://chat-ollama:11434"
 
     def test_create_memory_manager_forwards_embedding_ollama_url(self) -> None:
-        config = MemoryConfig(enabled=True, vector_store="pgvector")
-        with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-            mock_memory_cls.from_config.return_value = _FakeMem0Memory()
-            create_memory_manager(
-                config,
-                "http://chat-ollama:11434",
-                embedding_ollama_url="http://ollama-embeddings:11434",
-            )
-
-        mem0_config = mock_memory_cls.from_config.call_args[0][0]
-        assert (
-            mem0_config["embedder"]["config"]["ollama_base_url"] == "http://ollama-embeddings:11434"
+        config = MemoryConfig(enabled=False, vector_store="pgvector")
+        manager = create_memory_manager(
+            config,
+            "http://chat-ollama:11434",
+            embedding_ollama_url="http://ollama-embeddings:11434",
         )
+
+        assert manager.embedding_ollama_url == "http://ollama-embeddings:11434"
 
 
 class TestMemoryManager:
@@ -949,16 +931,21 @@ class TestMemoryManagerFactory:
     """Test memory manager factory function."""
 
     def test_create_memory_manager(self) -> None:
-        config = MemoryConfig(enabled=False, vector_store="pgvector")
+        disabled = MemoryConfig(enabled=False, vector_store="pgvector")
 
         manager = create_memory_manager(
-            config, ollama_url="http://localhost:11434", llm_model="gemma4:e4b"
+            disabled, ollama_url="http://localhost:11434", llm_model="gemma4:e4b"
         )
 
         assert isinstance(manager, MemoryManager)
-        assert manager.config == config
+        assert manager.config == disabled
+        assert manager.memory is None
         assert manager.ollama_url == "http://localhost:11434"
         assert manager.llm_model == "gemma4:e4b"
+
+        enabled = MemoryConfig(enabled=True, vector_store="pgvector")
+        with pytest.raises(RuntimeError, match="mem0 memory backend has been removed"):
+            create_memory_manager(enabled, ollama_url="http://localhost:11434")
 
     def test_create_disabled_memory_manager(self) -> None:
         config = MemoryConfig(enabled=False)
@@ -1010,114 +997,20 @@ class TestNoChromadbReference:
 # ---------------------------------------------------------------------------
 
 
-@requires_postgres
 class TestLiveScopedMemoryPgvector:
-    """``ScopedMemoryManager`` against a real mem0 + pgvector + Ollama stack.
+    """Verify enabling ``MemoryManager`` fails fast now that ``mem0`` is removed."""
 
-    Requesting `ollama_ready` as a `scoped_manager` fixture dependency (not
-    just a class-level marker) matters here: `MemoryManager.__init__` calls
-    mem0's `Memory.from_config`, which reaches out to Ollama immediately --
-    before the test body ever runs -- so the skip must happen during fixture
-    setup, ahead of that call, not inside the test.
-    """
-
-    @pytest.fixture
-    def scoped_manager(self, ollama_ready: None) -> ScopedMemoryManager:
-        assert TEST_DATABASE_URL is not None  # narrows type for mypy; skipif already guards this
+    def test_enabled_live_memory_manager_fails_fast_post_mem0_removal(self) -> None:
         config = MemoryConfig(
             enabled=True,
             vector_store="pgvector",
             embedding_model="nomic-embed-text",
             stores=MemoryStoresConfig(
                 pgvector=PGVectorStoreConfig(
-                    url=TEST_DATABASE_URL, table_name="test_memory_live_pgvector"
+                    url=TEST_DATABASE_URL or "postgresql://localhost/testdb",
+                    table_name="test_memory_live_pgvector",
                 )
             ),
         )
-        manager = MemoryManager(config, ollama_url=resolve_ollama_url())
-        return ScopedMemoryManager(manager)
-
-    @pytest.mark.asyncio
-    async def test_live_pgvector_write_read_round_trip_is_scope_isolated(
-        self, scoped_manager: ScopedMemoryManager, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """# regression: penguincode-knowledge-platform (live pgvector scope isolation)."""
-        _rag_on(monkeypatch)
-        ctx_a = _ctx(tenant_id=f"live-tenant-a-{os.getpid()}", user_id="user-1")
-        ctx_b = _ctx(tenant_id=f"live-tenant-b-{os.getpid()}", user_id="user-1")
-
-        write_result = await scoped_manager.add(
-            ctx_a, "the release runbook lives in docs/runbook.md", visibility="tenant", team_id=None
-        )
-        assert write_result is not None
-
-        hits_a = await scoped_manager.search(ctx_a, "runbook")
-        assert any("runbook" in h["memory"] for h in hits_a)
-
-        hits_b = await scoped_manager.search(ctx_b, "runbook")
-        assert hits_b == []
-
-    @pytest.mark.asyncio
-    async def test_live_default_visibility_shares_across_same_team_teammate(
-        self, scoped_manager: ScopedMemoryManager, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Cross-teammate sharing end to end, through the real mem0+pgvector store.
-
-        Proves the "we all learn" product intent for real: user A on team T
-        writes a memory with NO explicit visibility (the actual default);
-        user B, a different user on the SAME team T and tenant, can read it.
-        A ``user``-visibility write from A is NOT readable by B. A different
-        team T2 in the SAME tenant cannot read team T's memory either. A
-        multi-team caller writing with no explicit ``team_id`` is rejected
-        rather than guessed.
-
-        Before this fix (default ``"user"``), the first assertion below
-        failed: B's search returned ``[]`` because A's bare ``add()`` was
-        stamped ``visibility="user", owner_user_id="user-a"``, invisible to
-        anyone but A.
-
-        # regression: penguincode-memory-team-default (shared-memory, live pgvector)
-        """
-        _rag_on(monkeypatch)
-        tenant = f"live-team-share-{os.getpid()}"
-        team_t = f"team-t-{os.getpid()}"
-        team_t2 = f"team-t2-{os.getpid()}"
-        user_a = _ctx(tenant_id=tenant, team_ids=(team_t,), user_id="user-a")
-        user_b = _ctx(tenant_id=tenant, team_ids=(team_t,), user_id="user-b")
-        user_c_other_team = _ctx(tenant_id=tenant, team_ids=(team_t2,), user_id="user-c")
-        user_multi_team = _ctx(tenant_id=tenant, team_ids=(team_t, team_t2), user_id="user-d")
-
-        # 1. Default-visibility write from A -- no visibility=/team_id= kwargs.
-        # (mem0's real `add(infer=False)` return envelope doesn't echo the
-        # stored metadata back -- unlike the mocked-boundary tests above --
-        # so the scope stamp itself is verified via `TestScopeMetadata`; this
-        # live test proves the actual read-side behavior it produces.)
-        write_result = await scoped_manager.add(
-            user_a, "onboarding checklist lives in the shared drive"
-        )
-        assert write_result is not None
-
-        # Same-team teammate CAN read the default-visibility memory.
-        b_hits = await scoped_manager.search(user_b, "onboarding checklist")
-        assert any("onboarding checklist" in h["memory"] for h in b_hits)
-
-        # A different team in the SAME tenant CANNOT.
-        # (mem0's similarity search can surface other, still-legitimately-visible
-        # rows in a small test corpus regardless of query text -- assert on
-        # absence of THIS memory's content, not an empty result set.)
-        other_team_hits = await scoped_manager.search(user_c_other_team, "onboarding checklist")
-        assert not any("onboarding checklist" in h["memory"] for h in other_team_hits)
-
-        # 2. An explicit `user`-visibility write from A is NOT readable by B.
-        private_result = await scoped_manager.add(
-            user_a, "user-a's private scratch note", visibility="user", team_id=None
-        )
-        assert private_result is not None
-        b_private_hits = await scoped_manager.search(user_b, "private scratch note")
-        assert not any("private scratch note" in h["memory"] for h in b_private_hits)
-        a_private_hits = await scoped_manager.search(user_a, "private scratch note")
-        assert any("private scratch note" in h["memory"] for h in a_private_hits)
-
-        # 3. A multi-team caller defaulting (no team_id) is rejected, not guessed.
-        with pytest.raises(ValueError, match="multiple teams"):
-            await scoped_manager.add(user_multi_team, "which engagement is this?")
+        with pytest.raises(RuntimeError, match="mem0 memory backend has been removed"):
+            MemoryManager(config, ollama_url=resolve_ollama_url())

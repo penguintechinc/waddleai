@@ -71,7 +71,6 @@ from . import streaming
 from .feature_flag_cache import FeatureFlagsHelper
 from .grpc_server import CallerIdentity, ServerComponents, run_grpc_in_thread
 from .mcp_mount import MCPMount, McpServiceFactory
-from .mem0_api import mem0_bp, set_memory_manager
 from .pipeline import (
     METERING_FLAG,
     AuthStage,
@@ -850,9 +849,6 @@ class ProxyServer:
         # no pgvector) it fails closed deterministically without an
         # additional test-only backend swap.
         await self.memory_manager.initialize()
-
-        # Wire memory manager into mem0-compatible API
-        set_memory_manager(self.memory_manager)
 
         # In test mode (SQLite, no Postgres/pgvector), wrap memory_store so
         # contract-test endpoints degrade deterministically while production
@@ -1671,9 +1667,6 @@ app = Quart(__name__)
 # so the cap is well above a typical chat/messages payload while still
 # bounding worst-case memory use per in-flight request.
 app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("PROXY_MAX_BODY_BYTES", str(10 * 1024 * 1024)))
-
-# Register mem0-compatible API blueprint
-app.register_blueprint(mem0_bp)
 
 # Public paths excluded from OIDC middleware authentication
 _PUBLIC_PATHS: set = {"/healthz", "/livez", "/readyz", "/metrics", "/docs"}

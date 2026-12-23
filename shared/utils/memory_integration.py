@@ -1,11 +1,10 @@
 """Memory Integration for WaddleAI.
 
-Provides conversation memory using pgvector (default) or mem0 (user choice).
+Provides conversation memory using pgvector (default).
 
-The chromadb backend was removed: PYSEC-2026-311 is a pre-authentication
-code injection in chromadb's server component with no fixed release in any
-version >=1.0.0. ``create_memory_manager(backend="chromadb")`` now fails
-fast -- see its docstring for the replacement backends.
+Both chromadb (PYSEC-2026-311) and mem0 (dropped while evaluating replacement
+memory engines) have been removed. ``create_memory_manager(backend="mem0")``
+and ``create_memory_manager(backend="chromadb")`` fail fast.
 """
 
 import asyncio
@@ -16,15 +15,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
-
-# Optional mem0 import (if available)
-try:
-    from mem0 import MemoryClient
-
-    HAS_MEM0 = True
-except ImportError:
-    MemoryClient = None
-    HAS_MEM0 = False
 
 logger = logging.getLogger(__name__)
 
@@ -114,312 +104,11 @@ class MemoryStore(ABC):
         pass
 
 
-def _normalize_mem0_results(response: Any, source: str) -> list[dict[str, Any]]:
-    """Normalise a mem0ai client response into a plain list of memory dicts.
-
-    Calibrated against mem0ai 2.0.18's hosted ``MemoryClient``: both
-    ``search()`` and ``get_all()`` return a paginated envelope
-    (``{"count": ..., "next": ..., "previous": ..., "results": [...]}``)
-    rather than a bare list, per ``mem0/client/main.py``. Older/OSS mem0
-    clients have returned a bare list directly, so both shapes are accepted
-    here defensively -- the pinned version does not guarantee a future mem0
-    bump won't change shape again, and this library ships no ``py.typed``
-    marker so mypy cannot catch a mismatch on its own.
-
-    Args:
-        response: The raw return value of ``client.search()`` or
-            ``client.get_all()``.
-        source: Caller label (e.g. "search", "get_all") used in the warning
-            logged on an unrecognised shape.
-
-    Returns:
-        The extracted ``list[dict[str, Any]]``, or ``[]`` with a logged
-        warning if the shape is neither a bare list nor an envelope dict
-        with a "results" list.
-    """
-    if isinstance(response, list):
-        return response
-    if isinstance(response, dict):
-        results = response.get("results")
-        if isinstance(results, list):
-            return results
-        logger.warning(
-            "mem0 %s response dict missing a 'results' list; got keys=%s",
-            source,
-            list(response.keys()),
-        )
-        return []
-    logger.warning(
-        "mem0 %s returned unexpected type %s; expected list or dict envelope",
-        source,
-        type(response).__name__,
-    )
-    return []
-
-
-class Mem0MemoryStore(MemoryStore):
-    """mem0-based memory storage."""
-
-    def __init__(
-        self, api_key: str | None = None, org_id: str | None = None, config: dict | None = None
-    ):
-        """Store mem0 credentials/config; raises if the optional mem0ai package isn't installed."""
-        if not HAS_MEM0:
-            raise ImportError("mem0ai package not installed. Install with: pip install mem0ai")
-
-        self.api_key = api_key
-        self.org_id = org_id
-        self.config = config or {}
-        self.client: MemoryClient | None = None
-
-    async def initialize(self):
-        """Initialize mem0 client."""
-        try:
-            # Initialize mem0 client
-            client_config = {}
-            if self.api_key:
-                client_config["api_key"] = self.api_key
-            if self.org_id:
-                client_config["org_id"] = self.org_id
-
-            self.client = MemoryClient(**client_config)
-            logger.info("Initialized mem0 memory store")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize mem0: {e}")
-            raise
-
-    async def _ensure_client(self) -> MemoryClient:
-        """Return the mem0 client, initializing it on first use.
-
-        Centralizes the None-narrowing so callers get a concrete
-        `MemoryClient` instead of the `MemoryClient | None` attribute type
-        mypy sees on `self.client`.
-        """
-        if self.client is None:
-            await self.initialize()
-        if self.client is None:
-            raise RuntimeError("mem0 client failed to initialize")
-        return self.client
-
-    async def store_memory(self, entry: MemoryEntry) -> bool:
-        """Store memory in mem0."""
-        try:
-            client = await self._ensure_client()
-
-            # Prepare metadata — 'scope' mirror + author for the schemaless backend
-            metadata = {
-                **entry.metadata,
-                "user_id": entry.user_id,
-                "organization_id": entry.organization_id,
-                "session_id": entry.session_id or "",
-                "created_at": entry.created_at.isoformat(),
-                "memory_id": entry.id,
-                "scope": entry.scope_type,
-                "author_user_id": entry.author_user_id or entry.user_id,
-            }
-
-            # mem0's API is user-keyed: org-shared entries live under a
-            # synthetic per-org user so any org member can retrieve them.
-            mem0_user = (
-                f"org-{entry.organization_id}" if entry.scope_type == "org" else str(entry.user_id)
-            )
-            client.add(entry.content, user_id=mem0_user, metadata=metadata)
-
-            logger.debug(f"Stored memory in mem0: {entry.id}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to store memory in mem0: {e}")
-            return False
-
-    async def search_memories(
-        self,
-        query: str,
-        user_id: int,
-        organization_id: int,
-        session_id: str | None = None,
-        limit: int = 10,
-        min_relevance: float = 0.7,
-        scope: str = "user",
-    ) -> list[MemoryEntry]:
-        """Search memories in mem0.
-
-        mem0's search is user-keyed, so the merged view ('all') issues two
-        queries — the caller's personal bucket and the synthetic org bucket
-        ('org-{organization_id}') — and merges by relevance score.
-        """
-        try:
-            client = await self._ensure_client()
-
-            def _convert(results: list, personal_bucket: bool) -> list[MemoryEntry]:
-                memories: list[MemoryEntry] = []
-                for result in results:
-                    metadata = result.get("metadata", {})
-                    entry_scope = metadata.get("scope", "user")
-                    if personal_bucket and entry_scope == "org":
-                        continue  # org rows come from the org bucket only
-                    if metadata.get("organization_id") != organization_id:
-                        continue
-                    if session_id and metadata.get("session_id") != session_id:
-                        continue
-                    relevance_score = result.get("score", 0.0)
-                    if relevance_score < min_relevance:
-                        continue
-                    memories.append(
-                        MemoryEntry(
-                            id=metadata.get("memory_id", result.get("id", "")),
-                            user_id=metadata.get("user_id", user_id),
-                            organization_id=organization_id,
-                            session_id=metadata.get("session_id"),
-                            content=result.get("memory", ""),
-                            metadata={
-                                k: v
-                                for k, v in metadata.items()
-                                if k
-                                not in [
-                                    "user_id",
-                                    "organization_id",
-                                    "session_id",
-                                    "created_at",
-                                    "memory_id",
-                                ]
-                            },
-                            embedding=None,
-                            created_at=datetime.fromisoformat(
-                                metadata.get("created_at", datetime.utcnow().isoformat())
-                            ),
-                            relevance_score=relevance_score,
-                            scope_type=entry_scope,
-                            author_user_id=int(
-                                metadata.get("author_user_id", metadata.get("user_id", user_id))
-                            ),
-                        )
-                    )
-                return memories
-
-            memories: list[MemoryEntry] = []
-            if scope in ("user", "all"):
-                personal = _normalize_mem0_results(
-                    client.search(query, user_id=str(user_id), limit=limit), "search"
-                )
-                memories.extend(_convert(personal, personal_bucket=True))
-            if scope in ("org", "all"):
-                org = _normalize_mem0_results(
-                    client.search(query, user_id=f"org-{organization_id}", limit=limit), "search"
-                )
-                memories.extend(_convert(org, personal_bucket=False))
-
-            memories.sort(key=lambda m: m.relevance_score, reverse=True)
-            return memories[:limit]
-
-        except Exception as e:
-            logger.error(f"Failed to search memories in mem0: {e}")
-            return []
-
-    async def get_recent_memories(
-        self,
-        user_id: int,
-        organization_id: int,
-        session_id: str | None = None,
-        hours: int = 24,
-        limit: int = 20,
-    ) -> list[MemoryEntry]:
-        """Get recent memories from mem0."""
-        try:
-            client = await self._ensure_client()
-
-            # mem0 get_all for user
-            results = _normalize_mem0_results(client.get_all(user_id=str(user_id)), "get_all")
-
-            # Filter and convert
-            cutoff = datetime.utcnow() - timedelta(hours=hours)
-            memories = []
-
-            for result in results:
-                metadata = result.get("metadata", {})
-
-                # Filter by organization and session
-                if metadata.get("organization_id") != organization_id:
-                    continue
-                if session_id and metadata.get("session_id") != session_id:
-                    continue
-
-                # Check time
-                created_at = datetime.fromisoformat(
-                    metadata.get("created_at", datetime.utcnow().isoformat())
-                )
-                if created_at < cutoff:
-                    continue
-
-                memory = MemoryEntry(
-                    id=metadata.get("memory_id", result.get("id", "")),
-                    user_id=user_id,
-                    organization_id=organization_id,
-                    session_id=metadata.get("session_id"),
-                    content=result.get("memory", ""),
-                    metadata={
-                        k: v
-                        for k, v in metadata.items()
-                        if k
-                        not in [
-                            "user_id",
-                            "organization_id",
-                            "session_id",
-                            "created_at",
-                            "memory_id",
-                        ]
-                    },
-                    embedding=None,
-                    created_at=created_at,
-                )
-                memories.append(memory)
-
-                if len(memories) >= limit:
-                    break
-
-            # Sort by created_at descending
-            memories.sort(key=lambda m: m.created_at, reverse=True)
-            return memories[:limit]
-
-        except Exception as e:
-            logger.error(f"Failed to get recent memories from mem0: {e}")
-            return []
-
-    async def delete_memory(self, memory_id: str) -> bool:
-        """Delete memory from mem0."""
-        try:
-            client = await self._ensure_client()
-
-            client.delete(memory_id)
-            logger.debug(f"Deleted memory from mem0: {memory_id}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete memory from mem0: {e}")
-            return False
-
-    async def cleanup_old_memories(self, days: int = 90) -> int:
-        """Cleanup old memories from mem0."""
-        try:
-            if not self.client:
-                await self.initialize()
-
-            # Note: mem0 may not support bulk cleanup by date
-            # This is a placeholder - adjust based on actual mem0 API
-            logger.warning("mem0 cleanup not fully implemented - may need manual cleanup")
-            return 0
-
-        except Exception as e:
-            logger.error(f"Failed to cleanup memories in mem0: {e}")
-            return 0
-
-
 class WaddleAIMemoryManager:
     """Main memory management system for WaddleAI."""
 
     def __init__(self, db, memory_store: MemoryStore):
-        """Bind the DAL handle and backing memory store (pgvector or mem0) used by this manager."""
+        """Bind the DAL handle and backing memory store (pgvector) used by this manager."""
         self.db = db
         self.memory_store = memory_store
 
@@ -893,20 +582,18 @@ def create_memory_manager(
             retrieval_cache=retrieval_cache,
         )
     elif backend == "mem0":
-        if not HAS_MEM0:
-            raise ImportError(
-                "mem0ai package not installed, required for backend='mem0'. "
-                "Install with: pip install mem0ai, or use backend='pgvector' instead."
-            )
-        memory_store = Mem0MemoryStore(api_key=api_key, org_id=org_id, config=config)
+        raise ValueError(
+            "The mem0 memory backend was removed from WaddleAI while a replacement "
+            "memory engine is evaluated. Use 'pgvector' (default) instead."
+        )
     elif backend == "chromadb":
         raise ValueError(
             "The chromadb memory backend was removed (PYSEC-2026-311, "
             "pre-authentication code injection in chromadb's server component, "
-            "no fixed release available). Use 'pgvector' (default) or 'mem0' instead."
+            "no fixed release available). Use 'pgvector' (default) instead."
         )
     else:
-        raise ValueError(f"Unknown memory backend: {backend}. Use 'pgvector' or 'mem0'")
+        raise ValueError(f"Unknown memory backend: {backend}. Use 'pgvector'")
 
     return WaddleAIMemoryManager(db or write_db, memory_store)
 

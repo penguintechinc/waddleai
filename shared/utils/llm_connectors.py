@@ -37,7 +37,9 @@ from shared.security.credential_encryption import decrypt_credential
 genai: Any | None
 
 try:
-    from google import genai  # type: ignore[attr-defined]
+    from google import genai as _genai  # type: ignore[attr-defined]
+
+    genai = _genai
 except ImportError:
     genai = None
 

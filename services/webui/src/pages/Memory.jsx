@@ -158,7 +158,7 @@ function Memory() {
       )}
 
       <div className="memory-card">
-        <h3>Conversation Memory (mem0 / pgvector)</h3>
+        <h3>Conversation Memory (pgvector)</h3>
         <div className="form-group">
           <label>
             <input

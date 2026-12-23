@@ -33,7 +33,7 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import grpc
 import psycopg
@@ -843,7 +843,7 @@ def _real_scoped_memory(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setenv("PENGUINCODE_FLAG_RAG", "1")
     config = MemoryConfig(
-        enabled=True,
+        enabled=False,
         vector_store="pgvector",
         stores=MemoryStoresConfig(
             pgvector=PGVectorStoreConfig(
@@ -852,9 +852,8 @@ def _real_scoped_memory(monkeypatch: pytest.MonkeyPatch) -> Any:
         ),
     )
     fake = _FakeMem0ForGrpcDefault()
-    with patch("penguincode_cli.tools.memory.Memory") as mock_memory_cls:
-        mock_memory_cls.from_config.return_value = fake
-        manager = MemoryManager(config, ollama_url="http://localhost:11434")
+    manager = MemoryManager(config, ollama_url="http://localhost:11434")
+    manager.memory = fake
     return create_scoped_memory_manager(manager)
 
 
