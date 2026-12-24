@@ -1,7 +1,7 @@
 ---
 name: docker-compose-development
 description: "Local development environment setup with Docker Compose"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Docker Compose Development

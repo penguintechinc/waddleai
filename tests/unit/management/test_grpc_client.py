@@ -28,7 +28,6 @@ from services.management.app.grpc import client as client_module
 from services.management.app.grpc.client import (
     AILBModuleClient,
     ModuleMetrics,
-    ModuleStatus,
     RateLimitConfig,
     RouteConfig,
     _TracingClientInterceptor,
@@ -189,46 +188,18 @@ class TestGetStatus:
         assert result is None
         assert "Not connected to AILB" in caplog.text
 
-    def test_connected_default_instance_id(self) -> None:
-        """A connected client with no instance_id returns the default id, healthy status."""
+    def test_connected_returns_unknown_not_a_fabricated_status(self, caplog) -> None:
+        """Until GetStatus is wired, a connected client reports unknown (None), never HEALTHY."""
         c = AILBModuleClient()
         c.connect()
         try:
-            status = c.get_status()
+            with caplog.at_level(logging.WARNING):
+                status = c.get_status(instance_id="ailb-east-1")
         finally:
             c.disconnect()
-        assert isinstance(status, ModuleStatus)
-        assert status.instance_id == "ailb-default"
-        assert status.health_status == "HEALTH_STATUS_HEALTHY"
-        assert status.max_connections == 10000
-
-    def test_connected_explicit_instance_id(self) -> None:
-        """Passing an explicit instance_id echoes it back on the status object."""
-        c = AILBModuleClient()
-        c.connect()
-        try:
-            status = c.get_status(instance_id="ailb-east-1")
-        finally:
-            c.disconnect()
-        assert status is not None
-        assert status.instance_id == "ailb-east-1"
-
-    def test_grpc_error_is_caught_and_returns_none(self, monkeypatch, caplog) -> None:
-        """A grpc.RpcError raised while building the response is caught, returns None."""
-        c = AILBModuleClient()
-        c.connect()
-        try:
-
-            def _boom(*args, **kwargs):
-                raise grpc.RpcError("status lookup failed")
-
-            monkeypatch.setattr(client_module, "ModuleStatus", _boom)
-            with caplog.at_level(logging.ERROR):
-                result = c.get_status()
-        finally:
-            c.disconnect()
-        assert result is None
-        assert "gRPC error getting status" in caplog.text
+        assert status is None
+        assert "status unknown" in caplog.text
+        assert "ailb-east-1" in caplog.text
 
 
 class TestReload:

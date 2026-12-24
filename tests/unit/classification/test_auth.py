@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import auth_fakes as af
 import grpc
@@ -229,9 +229,12 @@ async def test_non_unary_handlers_fail_closed() -> None:
     async def cont(details: Any) -> Any:
         return grpc.stream_stream_rpc_method_handler(lambda r, c: r)
 
-    handler = await icpt.intercept_service(
-        cont, _Details("/waddleai.classification.v1.ClassificationService/X")
+    details = cast(
+        grpc.HandlerCallDetails,
+        _Details("/waddleai.classification.v1.ClassificationService/X"),
     )
+    handler = await icpt.intercept_service(cont, details)
+    assert handler is not None
     assert handler.unary_unary is not None and handler.stream_stream is None
 
 

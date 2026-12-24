@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry.trace import SpanKind, Status, StatusCode
@@ -88,10 +89,39 @@ def reset_for_testing() -> None:
     _err_count = None
 
 
-def _record_request(method: str, status_code: int, duration_s: float) -> None:
-    """Emit RED signals for one completed request via OTel and prometheus_client."""
+UNMATCHED_ROUTE = "unmatched"
+
+
+def quart_route_template(app: Any) -> Callable[[str, str], str]:
+    """Return a resolver mapping (method, raw path) to the matched route rule template.
+
+    The template (e.g. ``/api/v1/cache-configs/<int:config_id>``) is the bounded
+    label; the raw path carries unbounded ids. Anything that matches no rule
+    (404s, 405s, scanner noise) collapses to ``UNMATCHED_ROUTE``.
+    """
+
+    def resolve(method: str, path: str) -> str:
+        url_map = getattr(app, "url_map", None)
+        if url_map is None:
+            return UNMATCHED_ROUTE
+        try:
+            rule, _args = url_map.bind("").match(path, method=method, return_rule=True)
+        except Exception:  # werkzeug NotFound / MethodNotAllowed -> not a matched route
+            return UNMATCHED_ROUTE
+        return str(rule.rule)
+
+    return resolve
+
+
+def _record_request(method: str, route: str, status_code: int, duration_s: float) -> None:
+    """Emit RED signals for one completed request via OTel and prometheus_client.
+
+    ``route`` must be the bounded route template (see ``quart_route_template``),
+    never the raw request path.
+    """
     attrs: dict[str, Any] = {
         "http.request.method": method,
+        "http.route": route,
         "http.response.status_code": status_code,
     }
     duration, count, errors = _instruments()
@@ -101,13 +131,13 @@ def _record_request(method: str, status_code: int, duration_s: float) -> None:
         errors.add(1, attrs)
 
     # Feed the existing prometheus RED collectors so /metrics is no longer dead
-    # code. Endpoint label is the bounded method here, not the raw path, to keep
-    # cardinality safe. Never let a metrics failure escape into the request.
+    # code. The endpoint label is the bounded route template, never the raw path,
+    # to keep cardinality safe. Never let a metrics failure escape into the request.
     try:
         from shared.utils.metrics import get_management_metrics
 
         get_management_metrics().record_request(
-            endpoint="", method=method, status_code=status_code, duration=duration_s
+            endpoint=route, method=method, status_code=status_code, duration=duration_s
         )
     except Exception as exc:  # pragma: no cover - metrics must never break a request
         logger.debug("prometheus RED record failed (non-fatal): %s", exc)
@@ -121,10 +151,21 @@ class OTelASGIMiddleware:
     instrumented; lifespan/websocket traffic passes straight through.
     """
 
-    def __init__(self, app: Any, tracer: Tracer | None = None) -> None:
-        """Wrap ``app``; ``tracer`` is resolved lazily from the global provider if None."""
+    def __init__(
+        self,
+        app: Any,
+        tracer: Tracer | None = None,
+        route_resolver: Callable[[str, str], str] | None = None,
+    ) -> None:
+        """Wrap ``app``; ``tracer`` is resolved lazily from the global provider if None.
+
+        ``route_resolver`` maps (method, path) to the bounded route template; the
+        default labels every request ``unmatched`` so no raw path can leak into
+        metrics.
+        """
         self._app = app
         self._tracer = tracer
+        self._route_resolver = route_resolver or (lambda _m, _p: UNMATCHED_ROUTE)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         """Instrument HTTP scopes; pass everything else through untouched."""
@@ -134,6 +175,7 @@ class OTelASGIMiddleware:
 
         method = scope.get("method", "UNKNOWN")
         path = scope.get("path", "")
+        route = self._route_resolver(method, path)
         tracer = self._tracer or get_tracer()
         start = time.perf_counter()
         status_holder = {"code": 500}
@@ -144,21 +186,21 @@ class OTelASGIMiddleware:
             await send(message)
 
         with tracer.start_as_current_span(
-            f"{method} {path}",
+            f"{method} {route}",
             kind=SpanKind.SERVER,
-            attributes={"http.request.method": method, "url.path": path},
+            attributes={"http.request.method": method, "http.route": route, "url.path": path},
         ) as span:
             try:
                 await self._app(scope, receive, _wrapped_send)
             except Exception:
                 span.set_status(Status(StatusCode.ERROR))
-                _record_request(method, 500, time.perf_counter() - start)
+                _record_request(method, route, 500, time.perf_counter() - start)
                 raise
             status = status_holder["code"]
             span.set_attribute("http.response.status_code", status)
             if status >= 500:
                 span.set_status(Status(StatusCode.ERROR))
-            _record_request(method, status, time.perf_counter() - start)
+            _record_request(method, route, status, time.perf_counter() - start)
 
 
 def instrument_sqlalchemy_engine(engine: Any, tracer: Tracer | None = None) -> bool:
@@ -297,5 +339,7 @@ def init_observability(app: Quart) -> None:
     # Wrap the ASGI app last so the span/RED middleware is outermost. Mirrors
     # the proxy's own `app.asgi_app = <Middleware>(app.asgi_app)` assignments;
     # reassigning this framework hook is the documented ASGI-middleware pattern.
-    app.asgi_app = OTelASGIMiddleware(app.asgi_app)  # type: ignore[method-assign,assignment]
+    app.asgi_app = OTelASGIMiddleware(  # type: ignore[method-assign,assignment]
+        app.asgi_app, route_resolver=quart_route_template(app)
+    )
     app.logger.info("OpenTelemetry request instrumentation applied")

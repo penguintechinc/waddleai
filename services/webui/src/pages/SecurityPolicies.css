@@ -16,3 +16,10 @@
   font-size: 0.9rem;
   color: #cbd5e1;
 }
+
+@media (max-width: 480px) {
+  .security-policies-page .tier-toggles {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

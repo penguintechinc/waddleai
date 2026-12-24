@@ -7,7 +7,7 @@
 #
 #   .venv/, node_modules/     third-party dependencies
 #   .worktrees/               a second checkout of THIS repo (double-counted 78)
-#   services/penguincode/     vendored upstream
+#   services/penguincode/{build,dist,.pytest_cache}/   build output (penguincode source is scanned)
 #   __pycache__/, *.pyc       compiled bytecode, not source
 #
 # The three test files below must contain credential-shaped strings -- that is
@@ -51,12 +51,21 @@ paths = [
   '''^\.venv/''',
   '''^\.worktrees/''',
   '''(^|/)node_modules/''',
-  '''^services/penguincode/''',
+  '''^services/penguincode/(build|dist|\.pytest_cache)/''',
   '''(^|/)__pycache__/''',
   '''\.pyc$''',
   '''^tests/unit/security/test_content_filter_redaction\.py$''',
   '''^tests/unit/test_prompt_security_merge\.py$''',
   '''^services/webui/src/test/VirtualKeys\.test\.jsx$''',
+  # penguincode test fixtures: literal credential-shaped values used as
+  # inputs to redaction/auth tests. Verified 2026-12-24: each value occurs
+  # only in these files, never in non-test code, config or docs.
+  '''^services/penguincode/tests/test_offline_cache\.py$''',
+  '''^services/penguincode/tests/test_server_interceptors\.py$''',
+  '''^services/penguincode/tests/test_server_interceptors_legacy_paths\.py$''',
+  '''^services/penguincode/tests/test_server_main_lessons_routing\.py$''',
+  '''^services/penguincode/tests/test_lessons_scrub\.py$''',
+  '''^services/penguincode/tests/test_waddleai_auth\.py$''',
 ]
 
 [[rules]]

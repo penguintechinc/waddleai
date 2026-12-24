@@ -4,7 +4,8 @@
 
 set -e
 
-CONFIG_FILE="/app/config.yaml"
+# Overridable so a read-only root filesystem can point at a writable emptyDir.
+CONFIG_FILE="${PENGUINCODE_CONFIG_FILE:-/app/config.yaml}"
 
 # Generate config.yaml from environment variables
 generate_config() {
@@ -20,18 +21,18 @@ ollama:
 
 # Model Configuration
 models:
-  planning: "${PENGUINCODE_MODEL_PLANNING:-deepseek-coder:6.7b}"
+  planning: "${PENGUINCODE_MODEL_PLANNING:-gemma4:12b}"
   orchestration: "${PENGUINCODE_MODEL_ORCHESTRATION:-gemma4:12b-it-qat}"
   research: "${PENGUINCODE_MODEL_RESEARCH:-gemma4:e4b}"
-  execution: "${PENGUINCODE_MODEL_EXECUTION:-qwen2.5-coder:7b}"
-  execution_lite: "${PENGUINCODE_MODEL_EXECUTION_LITE:-qwen2.5-coder:7b}"
+  execution: "${PENGUINCODE_MODEL_EXECUTION:-gemma4:12b}"
+  execution_lite: "${PENGUINCODE_MODEL_EXECUTION_LITE:-gemma4:12b}"
   exploration: "${PENGUINCODE_MODEL_EXPLORATION:-gemma4:12b-it-qat}"
   exploration_lite: "${PENGUINCODE_MODEL_EXPLORATION_LITE:-gemma4:12b-it-qat}"
 
 # Per-Agent Model Overrides
 agents:
   executor:
-    model: "${PENGUINCODE_AGENT_EXECUTOR:-qwen2.5-coder:7b}"
+    model: "${PENGUINCODE_AGENT_EXECUTOR:-gemma4:12b}"
     description: "Code mutations, file writes, bash execution"
   explorer:
     model: "${PENGUINCODE_AGENT_EXPLORER:-gemma4:12b-it-qat}"
@@ -40,16 +41,16 @@ agents:
     model: "${PENGUINCODE_AGENT_REVIEWER:-codellama:7b}"
     description: "Code review, quality analysis"
   planner:
-    model: "${PENGUINCODE_AGENT_PLANNER:-deepseek-coder:6.7b}"
+    model: "${PENGUINCODE_AGENT_PLANNER:-gemma4:12b}"
     description: "Implementation planning, task decomposition"
   tester:
-    model: "${PENGUINCODE_AGENT_TESTER:-qwen2.5-coder:7b}"
+    model: "${PENGUINCODE_AGENT_TESTER:-gemma4:12b}"
     description: "Test generation and execution"
   refactor:
     model: "${PENGUINCODE_AGENT_REFACTOR:-codellama:7b}"
     description: "Refactoring suggestions and improvements"
   debugger:
-    model: "${PENGUINCODE_AGENT_DEBUGGER:-deepseek-coder:6.7b}"
+    model: "${PENGUINCODE_AGENT_DEBUGGER:-gemma4:12b}"
     description: "Error analysis, debugging, fix suggestions"
   docs:
     model: "${PENGUINCODE_AGENT_DOCS:-mistral:7b}"
@@ -189,7 +190,7 @@ EOF
 # Check if user mounted their own config.yaml
 if [ -f "/app/config.yaml.mounted" ]; then
     echo "[entrypoint] Using mounted config.yaml"
-    cp /app/config.yaml.mounted /app/config.yaml
+    cp /app/config.yaml.mounted "$CONFIG_FILE"
 elif [ "${PENGUINCODE_USE_ENV_CONFIG:-true}" = "true" ]; then
     generate_config
 else

@@ -108,7 +108,7 @@ TypeScript, JavaScript, Python, Go, Rust, Java, C#, C, C++, PHP, Ruby, Swift, Ko
 - **codellama** - Best for code completion and generation
 - **llama3.1** - Great for chat and explanations
 - **mistral** - Fast and capable general purpose
-- **deepseek-coder** - Excellent for code tasks
+- **gemma4:12b** - Recommended for code tasks
 
 Pull models with:
 ```bash

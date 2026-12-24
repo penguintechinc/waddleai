@@ -1,7 +1,7 @@
 ---
 name: kubernetes-scaling
 description: "HPA, VPA, resource limits, and scaling strategies"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Kubernetes Scaling

@@ -1,0 +1,45 @@
+{{/*
+Tetragon exec allowlist, one TracingPolicyNamespaced per component (values.yaml
+tetragon.exec.components). Guarded by the values toggle AND a live capability
+check (or tetragon.forceRender for offline renders), so clusters without the
+CRD render the rest of the chart cleanly. Mirrors waddleai tetragon-exec-policy.yaml.
+*/}}
+{{- if and .Values.tetragon.enabled .Values.tetragon.exec.enabled (or .Values.tetragon.forceRender (.Capabilities.APIVersions.Has "cilium.io/v1alpha1/TracingPolicyNamespaced")) -}}
+{{- range $comp, $cfg := .Values.tetragon.exec.components }}
+{{- if $cfg.enabled }}
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: {{ include "penguincode.fullname" $ }}-exec-allowlist-{{ $comp }}
+  namespace: {{ $.Values.global.namespace }}
+  labels:
+    {{- include "penguincode.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $comp }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: {{ $comp | quote }}
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "NotIn"
+              values:
+                {{- range $cfg.allowedExecs }}
+                - {{ . | quote }}
+                {{- end }}
+          matchActions:
+            {{- if eq $cfg.mode "enforce" }}
+            - action: Sigkill
+            {{- else }}
+            - action: Post
+            {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

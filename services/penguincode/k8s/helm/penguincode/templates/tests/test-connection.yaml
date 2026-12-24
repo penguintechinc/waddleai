@@ -5,12 +5,20 @@ metadata:
   namespace: {{ .Values.global.namespace }}
   labels:
     {{- include "penguincode.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test-connection
   annotations:
     "helm.sh/hook": test
 spec:
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
   containers:
   - name: grpc-test
     image: {{ include "penguincode.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    securityContext:
+      {{- toYaml .Values.securityContext | nindent 6 }}
+    volumeMounts:
+      {{- include "penguincode.writableMounts" . | nindent 6 }}
     command: ['sh', '-c']
     args:
     - |
@@ -50,4 +58,6 @@ spec:
           print(f'Provision smoke test failed: {e}')
           sys.exit(1)
       "
+  volumes:
+    {{- include "penguincode.writableVolumes" . | nindent 4 }}
   restartPolicy: Never

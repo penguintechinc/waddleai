@@ -4,3 +4,10 @@
 .badge { background: #e0e7ff; padding: 0.1rem 0.5rem; border-radius: 999px; }
 .gpu-fleet-backend button, .gpu-fleet-backend input { color: #111827; }
 .gpu-fleet-backend section, .gpu-fleet-backend form, .gpu-fleet-backend td, .gpu-fleet-backend p { color: #e5e7eb; }
+
+@media (max-width: 480px) {
+  .gpu-fleet-backend .cost-form,
+  .gpu-fleet-backend .backend-vllm-settings {
+    grid-template-columns: 1fr;
+  }
+}

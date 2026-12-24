@@ -22,8 +22,8 @@ models:
   orchestration: "gemma4:12b-it-qat"
   research: "gemma4:e4b"
   # Execution models (code generation, file writes)
-  execution: "qwen2.5-coder:7b"       # Complex: refactoring, multi-file, features
-  execution_lite: "qwen2.5-coder:7b"  # Simple: single file edits (use 1.5b if installed)
+  execution: "gemma4:12b"       # Complex: refactoring, multi-file, features
+  execution_lite: "gemma4:12b"  # Simple: single file edits (gemma4:e4b when a lighter model is wanted)
   # Exploration models (code reading, search)
   exploration: "gemma4:12b-it-qat"    # Standard exploration
   exploration_lite: "gemma4:12b-it-qat" # Quick file reads (still code -- e4b tested poorly at coding)
@@ -31,7 +31,7 @@ models:
 # Per-agent model overrides (optimized for RTX 4060 Ti 8GB)
 agents:
   executor:
-    model: "qwen2.5-coder:7b"
+    model: "gemma4:12b"
     description: "Code mutations, file writes, bash execution"
   explorer:
     model: "gemma4:12b-it-qat"
@@ -43,7 +43,7 @@ agents:
     model: "llama3.1:8b"
     description: "Implementation planning, task decomposition"
   tester:
-    model: "qwen2.5-coder:7b"
+    model: "gemma4:12b"
     description: "Test generation and execution"
   refactor:
     model: "codellama:7b"

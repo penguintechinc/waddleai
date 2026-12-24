@@ -39,7 +39,7 @@ set +e
 "$PY" -m mypy proxy services shared scripts tests --ignore-missing-imports >"$RAW_OUT" 2>&1
 set -e
 
-SUMMARY_LINE="$(grep -E '^(Found|Success)' "$RAW_OUT" | tail -1 || true)"
+SUMMARY_LINE="$(grep -E '^(Found|Success)' "$RAW_OUT" | tail -1 || [[ $? -eq 1 ]])"
 
 if [ -z "$SUMMARY_LINE" ]; then
   echo "mypy-gate: FAIL -- mypy did not complete a run (no Found/Success summary line)" >&2
@@ -53,7 +53,7 @@ fi
 # Matching only the first meant a completely clean tree parsed as zero files
 # examined and failed the denominator check below -- the anti-fake-pass guard
 # blocking a genuine pass. Match the number preceding "source file" in either.
-CHECKED_COUNT="$(printf '%s\n' "$SUMMARY_LINE" | grep -oE '[0-9]+ source file' | grep -oE '[0-9]+' || true)"
+CHECKED_COUNT="$(printf '%s\n' "$SUMMARY_LINE" | grep -oE '[0-9]+ source file' | grep -oE '[0-9]+' || [[ $? -eq 1 ]])"
 
 if [ -z "$CHECKED_COUNT" ] || [ "$CHECKED_COUNT" -eq 0 ]; then
   echo "mypy-gate: FAIL -- mypy examined zero source files (module-path error or a broken lint-path/exclude config)" >&2
@@ -66,10 +66,13 @@ BASELINE_SORTED_FILE="$(mktemp)"
 NEW_ERRORS_FILE="$(mktemp)"
 trap 'rm -f "$RAW_OUT" "$CURRENT_ERRORS_FILE" "$BASELINE_SORTED_FILE" "$NEW_ERRORS_FILE"' EXIT
 
-grep -E ': error:' "$RAW_OUT" | sort >"$CURRENT_ERRORS_FILE" || true
-sort "$BASELINE_FILE" >"$BASELINE_SORTED_FILE"
+# Byte-wise sort (LC_ALL=C) on both sides: comm requires identical collation,
+# and a locale mismatch made comm report "not in sorted order" and mis-diff.
+# No `|| true`: a failing comm/sort must abort the gate, not read as "0 new".
+{ grep -E ': error:' "$RAW_OUT" || [[ $? -eq 1 ]]; } | LC_ALL=C sort >"$CURRENT_ERRORS_FILE"
+LC_ALL=C sort "$BASELINE_FILE" >"$BASELINE_SORTED_FILE"
 
-comm -23 "$CURRENT_ERRORS_FILE" "$BASELINE_SORTED_FILE" >"$NEW_ERRORS_FILE" || true
+LC_ALL=C comm -23 "$CURRENT_ERRORS_FILE" "$BASELINE_SORTED_FILE" >"$NEW_ERRORS_FILE"
 
 CURRENT_ERROR_COUNT="$(wc -l <"$CURRENT_ERRORS_FILE" | tr -d ' ')"
 NEW_ERROR_COUNT="$(wc -l <"$NEW_ERRORS_FILE" | tr -d ' ')"

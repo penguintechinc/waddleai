@@ -1,7 +1,7 @@
 ---
 name: building-docker-images
 description: "Multi-arch Docker builds, layer optimization, and tagging"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Building Docker Images

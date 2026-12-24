@@ -1,7 +1,7 @@
 ---
 name: deployment-rollback
 description: "Rollback procedures, canary verification, and incident recovery"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Deployment Rollback

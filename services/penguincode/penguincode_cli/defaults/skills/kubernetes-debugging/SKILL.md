@@ -1,7 +1,7 @@
 ---
 name: kubernetes-debugging
 description: "Pod logs, describe, events, exec for Kubernetes troubleshooting"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Kubernetes Debugging

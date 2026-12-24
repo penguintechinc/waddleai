@@ -57,6 +57,12 @@ spec:
     - fromEntities:
         - world
         - cluster
+      toPorts:
+        - ports:
+            {{- range $.Values.cilium.networkPolicy.gatewayListenerPorts }}
+            - port: {{ . | quote }}
+              protocol: TCP
+            {{- end }}
 {{- end }}
 ---
 apiVersion: cilium.io/v2

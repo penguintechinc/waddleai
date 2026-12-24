@@ -1,7 +1,7 @@
 ---
 name: helm-chart-management
 description: "Helm chart creation, values management, and upgrade workflows"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Helm Chart Management

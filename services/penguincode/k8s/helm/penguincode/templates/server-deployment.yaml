@@ -81,6 +81,17 @@ spec:
         # outside this PR); default below matches today's hardcoded value.
         - name: PENGUINCODE_GRPC_MAX_WORKERS
           value: {{ .Values.server.grpcMaxWorkers | default 10 | quote }}
+        # Read-only rootfs: the entrypoint writes the generated config under
+        # /run/penguincode (emptyDir), and the data/docs cache lives in the
+        # docs-cache emptyDir. HOME points at the writable /tmp.
+        - name: PENGUINCODE_CONFIG_FILE
+          value: /run/penguincode/config.yaml
+        - name: PENGUINCODE_DATA_DIR
+          value: /app/.penguincode
+        - name: PENGUINCODE_DOCS_CACHE_DIR
+          value: /app/.penguincode/docs
+        - name: HOME
+          value: /tmp
         envFrom:
         {{- if .Values.configMap.enabled }}
         - configMapRef:
@@ -168,6 +179,20 @@ spec:
         {{- end }}
         resources:
           {{- toYaml .Values.server.resources | nindent 12 }}
+        volumeMounts:
+          {{- include "penguincode.writableMounts" . | nindent 10 }}
+        args:
+          - python
+          - -m
+          - penguincode_cli.server
+          - --host
+          - 0.0.0.0
+          - --port
+          - {{ .Values.server.service.port | quote }}
+          - --config
+          - /run/penguincode/config.yaml
+      volumes:
+        {{- include "penguincode.writableVolumes" . | nindent 8 }}
       {{- with .Values.server.terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ . }}
       {{- end }}

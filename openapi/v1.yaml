@@ -745,6 +745,12 @@ components:
         description:
           title: Description
           type: string
+        erasure:
+          title: Erasure
+          type: string
+        export:
+          title: Export
+          type: string
         reference:
           title: Reference
           type: string
@@ -756,6 +762,8 @@ components:
       - description
       - contains_pii
       - reference
+      - erasure
+      - export
       title: DataHoldingManifestEntry
       type: object
     DecisionSummary:
@@ -15129,6 +15137,14 @@ paths:
                 description: Response body for GET /api/v1/users/<user_id>/export
                   (right of access).
                 properties:
+                  content:
+                    additionalProperties:
+                      items:
+                        additionalProperties: true
+                        type: object
+                      type: array
+                    title: Content
+                    type: object
                   generated_at:
                     title: Generated At
                     type: string
@@ -15150,6 +15166,7 @@ paths:
                 - generated_at
                 - identity
                 - manifest
+                - content
                 - notice
                 title: UserDataExportResponse
                 type: object

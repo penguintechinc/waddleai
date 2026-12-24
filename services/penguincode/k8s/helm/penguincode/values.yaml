@@ -7,14 +7,15 @@
 global:
   namespace: penguincode
 
-# Image configuration. `tag: latest` is the Helm-implicit-default placeholder
-# only -- every real environment values file (alpha.yml/beta.yml/gamma.yml/
-# production.yml) overrides this with its own pinned reference (tier tag or
-# SHA256 digest; see critical-rules.md Dependency Pinning).
+# Image configuration. `tag: ""` falls back to Chart.AppVersion (a fixed
+# version, never a mutable tag). Every real environment values file
+# (alpha.yml/beta.yml/gamma.yml/production.yml) overrides this with its own
+# pinned reference (tier tag or SHA256 digest; see critical-rules.md
+# Dependency Pinning).
 image:
   repository: penguincode/server
   pullPolicy: IfNotPresent
-  tag: latest
+  tag: ""
   # Immutable SHA256 digest (e.g. "sha256:<digest>") -- takes precedence over
   # `tag` when set (see templates/_helpers.tpl penguincode.image). Required
   # in production (critical-rules.md Dependency Pinning); left empty
@@ -120,9 +121,9 @@ server:
     PENGUINCODE_AUTH_ENABLED: "false"
 
     # Model configuration
-    PENGUINCODE_MODEL_PLANNING: "deepseek-coder:6.7b"
+    PENGUINCODE_MODEL_PLANNING: "gemma4:12b"
     PENGUINCODE_MODEL_ORCHESTRATION: "gemma4:12b-it-qat"
-    PENGUINCODE_MODEL_EXECUTION: "qwen2.5-coder:7b"
+    PENGUINCODE_MODEL_EXECUTION: "gemma4:12b"
     PENGUINCODE_MODEL_EXPLORATION: "gemma4:12b-it-qat"
     PENGUINCODE_MODEL_RESEARCH: "gemma4:e4b"
 
@@ -311,11 +312,9 @@ cilium:
       - matchName: license.penguintech.io
         port: 443
 
-# Optional Ollama service (disabled by default in production). `tag: latest`
-# is the Helm-implicit-default placeholder only -- see the `image:` block
-# above; no environment values file should ever enable this with a mutable
-# tag (external image -- SHA256 digest required in every environment per
-# critical-rules.md Dependency Pinning once enabled).
+# Optional Ollama service (disabled by default in production). No template
+# consumes this block yet. Before enabling, set `digest` to a SHA256 pin
+# (critical-rules.md Dependency Pinning); a mutable tag is never allowed.
 ollama:
   enabled: false
   name: ollama
@@ -324,7 +323,8 @@ ollama:
   image:
     repository: ollama/ollama
     pullPolicy: IfNotPresent
-    tag: latest
+    tag: ""
+    digest: ""
 
   service:
     type: ClusterIP
@@ -373,17 +373,85 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Security context (PenguinTech baseline). readOnlyRootFilesystem is left
-# false: docker-entrypoint.sh writes /app/config.yaml at container start and
-# the docs-RAG page cache defaults under /app/.penguincode (PENGUINCODE_DOCS_CACHE_DIR) --
-# flipping this to true needs an emptyDir mount for both paths first
-# (tracked as a follow-up, out of T15 scope).
+# Security context (PenguinTech baseline). The root filesystem is read-only;
+# every path a pod writes to is an explicit emptyDir below (writableVolumes).
 securityContext:
   runAsNonRoot: true
   allowPrivilegeEscalation: false
-  readOnlyRootFilesystem: false
+  readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+
+# Writable emptyDir mounts shared by every penguincode pod (server, migration,
+# role-bootstrap, test-connection). Each entry is mounted at mountPath.
+#   tmp         -- /tmp (debug logs, interpreter temp files)
+#   runtime     -- /run/penguincode: the server's generated config.yaml
+#                  (docker-entrypoint.sh writes it via PENGUINCODE_CONFIG_FILE)
+#   docs-cache  -- /app/.penguincode: docs-RAG page cache + config.db
+#                  (PENGUINCODE_DATA_DIR / PENGUINCODE_DOCS_CACHE_DIR)
+writableVolumes:
+  - name: tmp
+    mountPath: /tmp
+    sizeLimit: 512Mi
+  - name: runtime
+    mountPath: /run/penguincode
+    sizeLimit: 64Mi
+  - name: docs-cache
+    mountPath: /app/.penguincode
+    sizeLimit: 1Gi
+
+# Tetragon exec allowlist (PenguinTech baseline; house mandate is enforced
+# allowlist, never observe-only). One TracingPolicyNamespaced per component,
+# selected by app.kubernetes.io/component. Mirrors the waddleai chart's
+# tetragon.exec pattern (k8s/helm/waddleai/values.yaml).
+tetragon:
+  enabled: true
+  forceRender: false
+  exec:
+    enabled: true
+    components:
+      server:
+        enabled: true
+        mode: enforce
+        allowedExecs:
+          - /usr/local/bin/python
+          - /usr/local/bin/python3
+          - /usr/local/bin/docker-entrypoint.sh
+          - /bin/sh
+          - /bin/bash
+          - /bin/sleep
+          - /usr/bin/sleep
+          - /bin/date
+          - /usr/bin/date
+          - /bin/cat
+          - /usr/bin/cat
+          - /bin/cp
+          - /usr/bin/cp
+      migration:
+        enabled: true
+        mode: enforce
+        allowedExecs:
+          - /usr/local/bin/python3
+      role-bootstrap:
+        enabled: true
+        mode: enforce
+        allowedExecs:
+          - /usr/local/bin/python3
+      test-connection:
+        enabled: true
+        mode: enforce
+        allowedExecs:
+          - /usr/local/bin/python
+          - /usr/local/bin/python3
+          - /bin/sh
+
+# Pod Security Admission labels on the namespace (waddleai namespace.yaml
+# pattern). `restricted` is satisfied by the securityContext baseline above.
+podSecurityAdmission:
+  enabled: true
+  enforce: restricted
+  audit: restricted
+  warn: restricted
 
 # Node selector
 nodeSelector: {}

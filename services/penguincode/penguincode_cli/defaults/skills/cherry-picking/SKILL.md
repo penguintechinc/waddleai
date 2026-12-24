@@ -1,7 +1,7 @@
 ---
 name: cherry-picking
 description: "Cherry-pick workflow with conflict handling and verification"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Cherry-Picking Commits

@@ -1,7 +1,7 @@
 ---
 name: troubleshooting-build-failures
 description: "Build debugging, dependency resolution, and compilation error fixing"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Troubleshooting Build Failures

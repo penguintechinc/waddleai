@@ -289,29 +289,23 @@ class AILBModuleClient:
     # Lifecycle Management
 
     def get_status(self, instance_id: str = "") -> ModuleStatus | None:
-        """Get current status of AILB module instance."""
+        """Get AILB module status. The GetStatus RPC is not wired yet, so this returns None.
+
+        Never fabricates a status: callers get ``None`` ("unknown") plus a warning
+        until the proto stubs and the real RPC land.
+        """
         if not self._connected:
             logger.warning("Not connected to AILB")
             return None
 
-        try:
-            # TODO: Implement actual gRPC call when proto stubs are generated
-            # request = GetStatusRequest(instance_id=instance_id)
-            # response = self._stub.GetStatus(request, timeout=self.timeout)
-
-            # Mock response for now
-            return ModuleStatus(
-                instance_id=instance_id or "ailb-default",
-                health_status="HEALTH_STATUS_HEALTHY",
-                message="AILB module is running",
-                version="1.0.0",
-                current_connections=0,
-                max_connections=10000,
-                traffic_weight=100,
-            )
-        except grpc.RpcError as e:
-            logger.error(f"gRPC error getting status: {e}")
-            return None
+        # TODO: Implement actual gRPC call when proto stubs are generated
+        # request = GetStatusRequest(instance_id=instance_id)
+        # response = self._stub.GetStatus(request, timeout=self.timeout)
+        logger.warning(
+            "AILB GetStatus not implemented; status unknown (instance_id=%s)",
+            instance_id or "default",
+        )
+        return None
 
     def reload(
         self, instance_id: str = "", graceful: bool = True, timeout_seconds: int = 30

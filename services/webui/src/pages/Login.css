@@ -94,9 +94,8 @@
 }
 
 .form-group input:focus {
-  outline: none;
   border-color: #ffd700;
-  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.1);
+  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.3);
 }
 
 .form-group input:disabled {

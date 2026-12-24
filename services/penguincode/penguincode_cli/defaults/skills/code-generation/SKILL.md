@@ -1,7 +1,7 @@
 ---
 name: code-generation
 description: "Scaffolding, boilerplate generation, and template-based code creation"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Code Generation

@@ -14,3 +14,24 @@
 .gpu-fleet-deployments button, .gpu-fleet-deployments input, .gpu-fleet-deployments select { color: #111827; }
 .gpu-fleet-deployments a.btn-primary { color: #fff; padding: 0.5rem 1rem; }
 .gpu-fleet-deployments .modal-content { color: #111827; background: #fff; }
+
+@media (max-width: 480px) {
+  .gpu-fleet-deployments .filters {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .gpu-fleet-deployments .row-actions {
+    flex-wrap: wrap;
+  }
+
+  .gpu-fleet-deployments .timeline-drawer {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .gpu-fleet-deployments table {
+    display: block;
+    overflow-x: auto;
+  }
+}

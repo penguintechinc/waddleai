@@ -87,7 +87,7 @@ class PlannerAgent:
     def __init__(
         self,
         ollama_client: OllamaClient,
-        model: str = "deepseek-coder:6.7b",
+        model: str = "gemma4:12b",
     ):
         self.client = ollama_client
         self.model = model

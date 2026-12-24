@@ -172,6 +172,10 @@ spec:
               print("penguincode role-bootstrap: OK", file=sys.stderr)
           resources:
             {{- toYaml .Values.postgres.bootstrapRole.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "penguincode.writableMounts" . | nindent 12 }}
+      volumes:
+        {{- include "penguincode.writableVolumes" . | nindent 8 }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

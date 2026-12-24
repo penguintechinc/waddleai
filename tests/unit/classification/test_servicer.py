@@ -152,7 +152,7 @@ async def test_unknown_api_version_unimplemented(env: Env, version: str) -> None
     """Unknown/missing api_version is UNIMPLEMENTED and does no work."""
     err = await code_of(env, req(api_version=version))
     assert err.code() == grpc.StatusCode.UNIMPLEMENTED
-    assert f"api_version {version} not supported" in err.details()
+    assert f"api_version {version} not supported" in (err.details() or "")
     assert env.engine.calls == 0
 
 

@@ -22,3 +22,22 @@
 .seg.active { color: #fff; }
 .seg { padding: 0.4rem 0.8rem; border: 1px solid #9ca3af; background: #e5e7eb; cursor: pointer; color: #111827; }
 .savings-card select { color: #111827; }
+
+@media (max-width: 480px) {
+  .gpu-fleet-overview .node-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .gpu-fleet-overview .savings-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .gpu-fleet-overview .gpu-row {
+    flex-wrap: wrap;
+  }
+
+  .gpu-fleet-overview .gpu-subnav {
+    flex-wrap: wrap;
+  }
+}

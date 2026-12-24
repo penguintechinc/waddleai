@@ -1,7 +1,7 @@
 ---
 name: monitoring-and-logging
 description: "Observability setup, structured logging, and alerting"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Monitoring and Logging

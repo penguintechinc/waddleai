@@ -6,7 +6,11 @@
 # is visible in review rather than implied by silence.
 #
 # Usage: check-dockerfile-rootless.sh <Dockerfile>...   (invoked by pre-commit)
-set -uo pipefail
+set -euo pipefail
+
+# grep exits 1 on "no match", which is a normal outcome here, not a failure.
+# Accept only that code so a real grep error (exit 2) still aborts the hook.
+match_lines() { grep "$@" || [[ $? -eq 1 ]]; }
 
 status=0
 
@@ -27,7 +31,7 @@ for file in "$@"; do
     # Requiring the trailing colon plus a non-empty reason means an exception
     # has to be written deliberately, and heredoc payloads do not match by
     # accident. A bypass is also never silent — see the notice below.
-    exception="$(grep -nE '^[[:space:]]*#[[:space:]]*ROOT EXCEPTION \(approved\):[[:space:]]*[^[:space:]]' "$file" | head -1)"
+    exception="$(match_lines -nE '^[[:space:]]*#[[:space:]]*ROOT EXCEPTION \(approved\):[[:space:]]*[^[:space:]]' "$file" | head -1)"
     if [[ -n "$exception" ]]; then
         echo "$file: rootless check BYPASSED by approved exception"
         echo "  ${exception}"
@@ -45,7 +49,7 @@ for file in "$@"; do
 
     # The effective user is whatever the last USER instruction sets. Strip any
     # group suffix ("appuser:appgroup") before deciding.
-    last_user="$(grep -iE '^[[:space:]]*USER[[:space:]]+' "$file" | tail -1 | awk '{print $2}')"
+    last_user="$(match_lines -iE '^[[:space:]]*USER[[:space:]]+' "$file" | tail -1 | awk '{print $2}')"
     last_user="${last_user%%:*}"
 
     if [[ -z "$last_user" ]]; then

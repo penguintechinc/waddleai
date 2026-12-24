@@ -59,9 +59,8 @@
 .form-group input:focus,
 .form-group select:focus,
 .form-group textarea:focus {
-  outline: none;
   border-color: #3b82f6;
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.3);
 }
 
 .form-group small {
@@ -155,4 +154,23 @@
   cursor: pointer;
   color: inherit;
   padding: 0 0.5rem;
+}
+
+@media (max-width: 480px) {
+  .routing .routing-card {
+    padding: 1rem 0.75rem;
+  }
+
+  .routing .page-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .routing .form-actions {
+    flex-direction: column;
+  }
+
+  .routing .form-actions > * {
+    width: 100%;
+  }
 }

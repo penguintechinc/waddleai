@@ -1,5 +1,44 @@
 # WaddleAI Release Notes
 
+## v0.5.X — In progress (not yet tagged)
+
+Source: `git log --first-parent v0.2.0..HEAD` and the merged PRs listed below. Items already described under "Unreleased" are not repeated here.
+
+### Added — Management API v1 parity across WebUI, CLI and MCP (#406)
+
+- The Hub WebUI, `waddleai-cli` and hub-MCP now cover Management API v1. Stub tool and page paths are replaced with real service adapters.
+- New WebUI management pages: users, orgs/teams, quotas, security, knowledge, and cache/manifests.
+- `waddleai-cli` gains full Management API v1 coverage for routing, hooks, quotas and keys. Its wiremock suite enforces a 90% coverage gate.
+- hub-MCP bandit findings are annotated as false positives where the SQL fragments are static and parameterized (B608).
+
+### Fixed — Kubernetes and Helm security baseline (#404, gh-302)
+
+- Default-deny CiliumNetworkPolicy corrected. Chart images are pinned to explicit tags.
+- Pod Security Admission and Tetragon hardening applied to the chart. Ray probes added.
+- The Helm test duration check now uses a linear parser instead of a regex, which resolves a CodeQL ReDoS finding.
+
+### Fixed — v0.5.X app blockers, stubs and telemetry (#402)
+
+- Resolves the v0.5.X no-stubs findings, the telemetry gate, and output validation. Closes #33, #334, #347 and #350.
+- `openapi/v1.yaml` regenerated. Memory-store tests updated for fail-loud behavior.
+
+### Added — AA Foundation v0.8 `svc-assistant` dataplane and WASM bundles (#418)
+
+- Merges the AA Foundation v0.8 `svc-assistant` dataplane, the `svc-assistant-wasm-host` crate, and the `wit/penguin-aa/v1` WIT interfaces.
+- Adds `aa-protocol` tests and vendored `protoc` for CI runners that have no system protoc.
+- Rollout gating and default state: TODO — confirm with the owning engineer before publishing.
+
+### Fixed — quota conversion-rate keying (#420, gh-337)
+
+- Conversion-rate lookup now resolves in order: link, then type, then heuristic (hybrid keying), forward-ported to the v0.5 line.
+
+### Security — dependency and CI remediation (within #402, #404, #406)
+
+- `cargo audit`/`cargo deny` and npm audit high-severity advisories resolved. Yanked and vulnerable Rust and Python dependencies updated. `orjson` replaced with stdlib `json` (PYSEC-2026-4403..4406).
+- The proxy's `hub` CI image and vLLM-Ray apt packages are pinned.
+
+---
+
 ## Unreleased
 
 ### Added — llama.cpp multi-node serving over RPC (vLLM-on-Ray fleet plan F)

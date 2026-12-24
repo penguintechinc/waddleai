@@ -169,9 +169,9 @@ class JwtAuthInterceptor(grpc.aio.ServerInterceptor):  # type: ignore[misc]  # g
 
     async def intercept_service(
         self,
-        continuation: Callable[[grpc.HandlerCallDetails], Awaitable[grpc.RpcMethodHandler]],
+        continuation: Callable[[grpc.HandlerCallDetails], Awaitable[grpc.RpcMethodHandler | None]],
         handler_call_details: grpc.HandlerCallDetails,
-    ) -> grpc.RpcMethodHandler:
+    ) -> grpc.RpcMethodHandler | None:
         """Wrap the resolved unary handler so auth runs before the servicer."""
         handler = await continuation(handler_call_details)
         if handler is None or handler_call_details.method.startswith(HEALTH_METHOD_PREFIX):
@@ -193,7 +193,13 @@ class JwtAuthInterceptor(grpc.aio.ServerInterceptor):  # type: ignore[misc]  # g
                 await context.abort(decision.code, decision.reason)
             return await behavior(request, context)
 
-        return handler._replace(unary_unary=guarded)
+        # Rebuild the unary handler with the resolved (de)serializers rather than
+        # NamedTuple._replace, which the RpcMethodHandler type does not expose.
+        return grpc.unary_unary_rpc_method_handler(
+            guarded,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
 
     async def authenticate(self, context: Any) -> AuthDecision:
         """Authorize via allow-listed SPIFFE mTLS peer, else a bearer JWT with the scope."""

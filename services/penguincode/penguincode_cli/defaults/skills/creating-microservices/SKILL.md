@@ -1,7 +1,7 @@
 ---
 name: creating-microservices
 description: "Service scaffolding, Dockerfile, Docker Compose, and CI template generation"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Creating Microservices

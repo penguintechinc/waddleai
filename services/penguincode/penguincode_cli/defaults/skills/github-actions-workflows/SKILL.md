@@ -1,7 +1,7 @@
 ---
 name: github-actions-workflows
 description: "GitHub Actions workflow creation, debugging, and secrets management"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # GitHub Actions Workflows

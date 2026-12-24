@@ -1,7 +1,7 @@
 ---
 name: ssl-certificate-management
 description: "SSL/TLS certificate creation, renewal, and Let's Encrypt setup"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # SSL Certificate Management
