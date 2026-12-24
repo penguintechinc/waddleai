@@ -1,7 +1,7 @@
 ---
 name: resolving-merge-conflicts
 description: "Systematic merge conflict resolution workflow"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Resolving Merge Conflicts

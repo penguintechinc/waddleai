@@ -32,7 +32,7 @@ console = Console()
 DEFAULT_MODELS = [
     "gemma4:e4b",
     "gemma4:12b-it-qat",
-    "qwen2.5-coder:7b",
+    "gemma4:12b",
     "nomic-embed-text",  # Required for docs RAG
 ]
 

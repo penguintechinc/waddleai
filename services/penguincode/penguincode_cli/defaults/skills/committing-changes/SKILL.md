@@ -1,7 +1,7 @@
 ---
 name: committing-changes
 description: "Pre-commit checks, security scanning, and conventional commit message formatting"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Committing Changes

@@ -280,6 +280,28 @@ def _org_for_key_scope_ref(scope_ref: str | None) -> int | None:
     return row.organization_id if row else None
 
 
+async def _in_caller_tenant(row: Any, can_admin: bool, user_org_id: int | None) -> bool:
+    """True when a write target is inside the caller's tenant (else the route answers 404).
+
+    Same ownership model as the read path (`_row_visible_to`) plus key-scoped
+    rows, whose owning org is resolved from the virtual key. Global rows are
+    "in tenant" (readable by everyone) so a non-admin write to them is still
+    refused by `_authorize_scope_write` with 403, not hidden as 404.
+    """
+    if can_admin or row.scope_type == "global":
+        return True
+    if user_org_id is None:
+        return False
+    if row.scope_type == "org":
+        return str(row.scope_ref) == str(user_org_id)
+    if row.scope_type == "key":
+        key_org_id = await asyncio.to_thread(_org_for_key_scope_ref, row.scope_ref)
+        return key_org_id is not None and key_org_id == user_org_id
+    # Unrecognized scope types fall through to _authorize_scope_write, which
+    # refuses them with 403 for every non-admin caller.
+    return True
+
+
 async def _authorize_scope_write(scope_type: str, scope_ref: str | None, verb: str) -> tuple | None:
     """Return a (jsonify, 403) tuple if the caller may not write/delete this scope, else None.
 
@@ -452,6 +474,12 @@ async def update_cache_config(config_id: int, data: CacheConfigUpdateRequest) ->
     )
     if not existing:
         return jsonify({"status": "error", "error": "Cache config not found"}), 404
+    # Outside the caller's tenant is reported as absent (404), matching GET,
+    # so PUT cannot be used to probe other organizations' config ids.
+    if not await _in_caller_tenant(
+        existing, _has_scope(Permission.CACHE_CONFIG_ADMIN), g.user.get("organization_id")
+    ):
+        return jsonify({"status": "error", "error": "Cache config not found"}), 404
 
     error = _validate_payload(payload, partial=True)
     if error:
@@ -494,6 +522,10 @@ async def delete_cache_config(config_id: int) -> tuple:
         lambda: _db()(_db().cache_configs.id == config_id).select().first()
     )
     if not existing:
+        return jsonify({"status": "error", "error": "Cache config not found"}), 404
+    if not await _in_caller_tenant(
+        existing, _has_scope(Permission.CACHE_CONFIG_ADMIN), g.user.get("organization_id")
+    ):
         return jsonify({"status": "error", "error": "Cache config not found"}), 404
 
     scope_type = existing.scope_type

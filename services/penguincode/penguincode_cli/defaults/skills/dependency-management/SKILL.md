@@ -1,7 +1,7 @@
 ---
 name: dependency-management
 description: "Updating, auditing, and pinning dependencies across languages"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Dependency Management

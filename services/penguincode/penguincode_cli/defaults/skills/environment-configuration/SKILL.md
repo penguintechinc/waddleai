@@ -1,7 +1,7 @@
 ---
 name: environment-configuration
 description: "Environment variables, .env files, and secrets management"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Environment Configuration

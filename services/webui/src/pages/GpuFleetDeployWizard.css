@@ -9,3 +9,23 @@
 .gpu-fleet-wizard button, .gpu-fleet-wizard input, .gpu-fleet-wizard select { color: #111827; }
 .gpu-fleet-wizard input[type='radio'], .gpu-fleet-wizard input[type='checkbox'] { margin-right: 0.5rem; }
 .gpu-fleet-wizard fieldset { border: 1px solid #334155; padding: 0.75rem; }
+
+@media (max-width: 480px) {
+  .gpu-fleet-wizard .wizard-stepper {
+    flex-wrap: wrap;
+    overflow-x: auto;
+  }
+
+  .gpu-fleet-wizard .layout-choices {
+    grid-template-columns: 1fr;
+  }
+
+  .gpu-fleet-wizard .wizard-nav {
+    flex-direction: column-reverse;
+    gap: 0.5rem;
+  }
+
+  .gpu-fleet-wizard .wizard-nav > * {
+    width: 100%;
+  }
+}

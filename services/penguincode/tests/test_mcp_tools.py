@@ -475,7 +475,7 @@ class TestOrgConfigClient:
             mock_get.side_effect = [
                 [{"name": "srv1"}],  # mcp_servers
                 [{"name": "skill1"}],  # skills
-                [{"role": "execution", "model": "qwen"}],  # models
+                [{"role": "execution", "model": "gemma4:12b"}],  # models
             ]
 
             result = await client.fetch_all()

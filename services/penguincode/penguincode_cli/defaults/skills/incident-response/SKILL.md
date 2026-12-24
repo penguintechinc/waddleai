@@ -1,7 +1,7 @@
 ---
 name: incident-response
 description: "Production incident handling, diagnosis, and postmortem process"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Incident Response

@@ -1,7 +1,7 @@
 ---
 name: performance-testing
 description: "Load testing, benchmarking, and performance profiling"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Performance Testing

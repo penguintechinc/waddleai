@@ -137,3 +137,26 @@ values.yaml otel.headers.*).
 {{- define "penguincode.otelHeadersSecretName" -}}
 {{- default (printf "%s-secrets" (include "penguincode.fullname" .)) .Values.otel.headers.existingSecret -}}
 {{- end }}
+
+{{/*
+Writable emptyDir volumes (readOnlyRootFilesystem baseline). Rendered under a
+pod's spec.volumes. Source of truth: .Values.writableVolumes.
+*/}}
+{{- define "penguincode.writableVolumes" -}}
+{{- range .Values.writableVolumes }}
+- name: {{ .name }}
+  emptyDir:
+    sizeLimit: {{ .sizeLimit | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Writable volume mounts for a container. Rendered under a container's
+volumeMounts. Source of truth: .Values.writableVolumes.
+*/}}
+{{- define "penguincode.writableMounts" -}}
+{{- range .Values.writableVolumes }}
+- name: {{ .name }}
+  mountPath: {{ .mountPath }}
+{{- end }}
+{{- end }}

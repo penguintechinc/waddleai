@@ -461,7 +461,7 @@ class TestWriteScopeAuthorizationIsExhaustive:
 
         resp = await client.delete("/api/v1/cache-configs/4", headers=rm_auth_headers)
 
-        assert resp.status_code == 403
+        assert resp.status_code == 404
         app_mock_db.return_value.delete.assert_not_called()
 
     async def test_non_admin_cannot_update_another_orgs_key_config(
@@ -477,7 +477,7 @@ class TestWriteScopeAuthorizationIsExhaustive:
             "/api/v1/cache-configs/4", headers=rm_auth_headers, json={"ttl_seconds": 60}
         )
 
-        assert resp.status_code == 403
+        assert resp.status_code == 404
         app_mock_db.return_value.update.assert_not_called()
 
     async def test_unrecognized_scope_type_is_denied_not_allowed(
@@ -666,3 +666,70 @@ class TestCacheConfigAdminScopeReconciliation:
         app_mock_db.return_value.select.return_value = make_select_result([row])
         resp = await client.get("/api/v1/cache-configs/4", headers=divergent_headers([]))
         assert resp.status_code == 404
+
+
+class TestWriteTenantIsolation:
+    """PUT/DELETE on a config outside the caller's tenant must answer 404 like GET.
+
+    regression: cross-tenant id enumeration -- a 403 on PUT/DELETE confirmed
+    that another organization's config id exists; 404 does not.
+    """
+
+    async def test_put_other_orgs_row_is_not_found(
+        self, client, app_mock_db: MagicMock, rm_org2_auth_headers: dict
+    ) -> None:
+        """An org-2 caller updating org 1's row gets 404 and nothing is written."""
+        app_mock_db.return_value.select.return_value = make_select_result(
+            [make_mock_cache_config(2, "org", "1")]
+        )
+
+        resp = await client.put(
+            "/api/v1/cache-configs/2", headers=rm_org2_auth_headers, json={"ttl_seconds": 60}
+        )
+
+        assert resp.status_code == 404
+        app_mock_db.return_value.update.assert_not_called()
+
+    async def test_delete_other_orgs_row_is_not_found(
+        self, client, app_mock_db: MagicMock, rm_org2_auth_headers: dict
+    ) -> None:
+        """An org-2 caller deleting org 1's row gets 404 and nothing is deleted."""
+        app_mock_db.return_value.select.return_value = make_select_result(
+            [make_mock_cache_config(2, "org", "1")]
+        )
+
+        resp = await client.delete("/api/v1/cache-configs/2", headers=rm_org2_auth_headers)
+
+        assert resp.status_code == 404
+        app_mock_db.return_value.delete.assert_not_called()
+
+    async def test_put_own_org_row_still_succeeds(
+        self, client, app_mock_db: MagicMock, rm_org2_auth_headers: dict
+    ) -> None:
+        """The caller's own org row remains writable after the tenant check."""
+        app_mock_db.return_value.select.side_effect = [
+            make_select_result([make_mock_cache_config(3, "org", "2")]),
+            make_select_result([make_mock_cache_config(3, "org", "2", ttl_seconds=60)]),
+        ]
+
+        with patch("services.management.app.api.v1.cache_configs.redis_client", MagicMock()):
+            resp = await client.put(
+                "/api/v1/cache-configs/3", headers=rm_org2_auth_headers, json={"ttl_seconds": 60}
+            )
+
+        assert resp.status_code == 200
+        app_mock_db.return_value.update.assert_called_once()
+
+    async def test_delete_own_org_row_still_succeeds(
+        self, client, app_mock_db: MagicMock, rm_org2_auth_headers: dict
+    ) -> None:
+        """The caller's own org row remains deletable after the tenant check."""
+        app_mock_db.return_value.select.side_effect = [
+            make_select_result([make_mock_cache_config(3, "org", "2")]),
+        ]
+
+        with patch("services.management.app.api.v1.cache_configs.redis_client", MagicMock()):
+            resp = await client.delete("/api/v1/cache-configs/3", headers=rm_org2_auth_headers)
+
+        assert resp.status_code == 200
+        app_mock_db.return_value.delete.assert_called_once()

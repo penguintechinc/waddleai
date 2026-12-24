@@ -1,7 +1,7 @@
 ---
 name: pushing-to-github
 description: "Push workflow with branch verification, PR creation using gh CLI"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Pushing to GitHub

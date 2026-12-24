@@ -1,7 +1,7 @@
 ---
 name: linting-and-formatting
 description: "Language-specific linters, auto-formatting, and code style enforcement"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Linting and Formatting

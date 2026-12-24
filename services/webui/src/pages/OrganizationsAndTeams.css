@@ -96,3 +96,20 @@
   padding-top: 1rem;
   border-top: 1px solid #1e293b;
 }
+
+@media (max-width: 480px) {
+  .orgs-teams-page .stats-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .orgs-teams-page .inline-form,
+  .orgs-teams-page .transfer-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .orgs-teams-page .members-table {
+    display: block;
+    overflow-x: auto;
+  }
+}

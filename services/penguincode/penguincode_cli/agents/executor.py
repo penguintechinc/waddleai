@@ -193,7 +193,7 @@ class ExecutorAgent(BaseAgent):
         self,
         ollama_client: OllamaClient,
         working_dir: str | None = None,
-        model: str = "qwen2.5-coder:7b",
+        model: str = "gemma4:12b",
         config: AgentConfig | None = None,
         mcp_tools: tuple[dict, list] | None = None,
     ):
@@ -203,7 +203,7 @@ class ExecutorAgent(BaseAgent):
         Args:
             ollama_client: Ollama client instance
             working_dir: Working directory for file operations
-            model: Model to use (default: qwen2.5-coder:7b)
+            model: Model to use (default: gemma4:12b)
             config: Optional custom config
             mcp_tools: Optional (tools_dict, tool_defs) from MCPToolManager
         """

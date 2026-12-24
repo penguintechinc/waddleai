@@ -1,7 +1,7 @@
 ---
 name: container-security
 description: "Image scanning, non-root users, secrets management for containers"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Container Security

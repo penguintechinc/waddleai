@@ -105,8 +105,8 @@ markdownify>=0.13.1
 # Manual knowledge ingestion (app/api/v1/knowledge.py, lazy import in
 # _extract_text): PDF -> text extraction (BSD-3). The AGPL-licensed fitz
 # binding is banned -- never substitute it here.
-# First fixed release for the pypdf 6.16.1 advisories.
-pypdf>=6.21.1
+# First fixed release for the pypdf 6.21.4 advisory (CVE-2026-150312).
+pypdf>=7.2.0
 
 # YAML for config generation
 pyyaml>=6.0.1

@@ -1,7 +1,7 @@
 ---
 name: security-scanning
 description: "SAST, dependency audit, secret detection, and OWASP checks"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Security Scanning

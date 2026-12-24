@@ -40,7 +40,7 @@ cryptography>=50.0.0
 passlib>=1.7.4
 # Token Processing and AI
 tiktoken>=0.5.2
-transformers>=5.5.0
+transformers>=5.25.0
 torch>=2.13.0
 # Memory and Vector Databases
 # chromadb removed: PYSEC-2026-311, pre-auth code injection in its server
@@ -101,7 +101,7 @@ mypy>=1.8.0
 # bound requires migrating to the 2.x server API first.
 mcp>=1.30.0,<2.0
 # Performance
-ujson>=5.13.0
+ujson>=6.0.0
 # Build backend for packages compiled from sdist (no wheel for this
 # platform/Python combo). uv pulls this in automatically today but does
 # not attribute it to any package ("# via" is blank in requirements.txt),

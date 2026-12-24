@@ -262,3 +262,17 @@
   padding: 2rem;
   text-align: center;
 }
+
+@media (max-width: 480px) {
+  .users-page .admin-table-card {
+    overflow-x: auto;
+  }
+
+  .users-page .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .users-page .actions-cell {
+    flex-wrap: wrap;
+  }
+}

@@ -1,0 +1,13 @@
+{{- if .Values.podSecurityAdmission.enabled }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.global.namespace }}
+  labels:
+    {{- include "penguincode.labels" . | nindent 4 }}
+    name: {{ .Values.global.namespace }}
+    # Pod Security Admission baseline (waddleai namespace.yaml pattern).
+    pod-security.kubernetes.io/enforce: {{ .Values.podSecurityAdmission.enforce }}
+    pod-security.kubernetes.io/audit: {{ .Values.podSecurityAdmission.audit }}
+    pod-security.kubernetes.io/warn: {{ .Values.podSecurityAdmission.warn }}
+{{- end }}

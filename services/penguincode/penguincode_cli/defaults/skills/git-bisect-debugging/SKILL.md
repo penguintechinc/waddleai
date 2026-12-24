@@ -1,7 +1,7 @@
 ---
 name: git-bisect-debugging
 description: "Using git bisect for systematic regression hunting"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Git Bisect Debugging

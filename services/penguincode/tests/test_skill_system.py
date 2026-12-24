@@ -306,9 +306,9 @@ class TestSkillFrontmatter:
         assert model is None
 
     def test_parse_model_field(self):
-        content = '---\nname: test\ndescription: "desc"\nmodel: qwen2.5-coder:7b\n---\n# Content'
+        content = '---\nname: test\ndescription: "desc"\nmodel: gemma4:12b\n---\n# Content'
         name, desc, model = SkillLoader._parse_frontmatter(content)
-        assert model == "qwen2.5-coder:7b"
+        assert model == "gemma4:12b"
 
     def test_parse_model_quoted(self):
         content = '---\nname: test\ndescription: "desc"\nmodel: "llama3.2:3b"\n---\n# Content'
@@ -353,8 +353,8 @@ class TestSkillModelOverride:
             skill = loader.get(name)
             assert skill is not None, f"Skill '{name}' not found"
             assert (
-                skill.model == "qwen2.5-coder:7b"
-            ), f"Skill '{name}' should have model qwen2.5-coder:7b, got {skill.model}"
+                skill.model == "gemma4:12b"
+            ), f"Skill '{name}' should have model gemma4:12b, got {skill.model}"
 
     def test_advisory_skills_no_model(self, loader):
         """Advisory/planning skills should use default model."""
@@ -472,9 +472,9 @@ class TestChatAgentModelSwap:
         agent = self._make_chat_agent(mock_ollama_client)
         original_model = agent.model
 
-        agent.activate_skill("test", "content", model="qwen2.5-coder:7b")
+        agent.activate_skill("test", "content", model="gemma4:12b")
 
-        assert agent.model == "qwen2.5-coder:7b"
+        assert agent.model == "gemma4:12b"
         assert agent._saved_model == original_model
         assert agent.active_skill == "test"
 
@@ -482,7 +482,7 @@ class TestChatAgentModelSwap:
         agent = self._make_chat_agent(mock_ollama_client)
         original_model = agent.model
 
-        agent.activate_skill("test", "content", model="qwen2.5-coder:7b")
+        agent.activate_skill("test", "content", model="gemma4:12b")
         agent.deactivate_skill()
 
         assert agent.model == original_model
@@ -667,7 +667,7 @@ class TestConfigUtilities:
 
     def test_get_config_value_nested(self, default_settings):
         val = get_config_value(default_settings, "models.execution")
-        assert val == "qwen2.5-coder:7b"
+        assert val == "gemma4:12b"
 
     def test_get_config_value_deep(self, default_settings):
         val = get_config_value(default_settings, "defaults.context_window")
@@ -685,7 +685,7 @@ class TestConfigUtilities:
 
     def test_set_config_value_str(self, default_settings):
         old, new = set_config_value(default_settings, "models.execution", "llama3.2:3b")
-        assert old == "qwen2.5-coder:7b"
+        assert old == "gemma4:12b"
         assert new == "llama3.2:3b"
 
     def test_set_config_value_bool(self, default_settings):
@@ -707,7 +707,7 @@ class TestConfigUtilities:
         assert isinstance(d, dict)
         assert "ollama" in d
         assert "models" in d
-        assert d["models"]["execution"] == "qwen2.5-coder:7b"
+        assert d["models"]["execution"] == "gemma4:12b"
 
     def test_save_settings(self, default_settings, tmp_path):
         path = save_settings(default_settings, str(tmp_path / "test_settings.yaml"))
@@ -717,7 +717,7 @@ class TestConfigUtilities:
 
         with open(path) as f:
             data = yaml.safe_load(f)
-        assert data["models"]["execution"] == "qwen2.5-coder:7b"
+        assert data["models"]["execution"] == "gemma4:12b"
         assert data["defaults"]["context_window"] == 8192
 
     def test_save_settings_default_path(self, default_settings, tmp_path, monkeypatch):

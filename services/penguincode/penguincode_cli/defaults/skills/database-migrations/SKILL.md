@@ -1,7 +1,7 @@
 ---
 name: database-migrations
 description: "Schema changes, rollback procedures, and data integrity during migrations"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Database Migrations

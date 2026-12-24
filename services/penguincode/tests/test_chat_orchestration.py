@@ -30,12 +30,12 @@ class MockSettings:
     @dataclass
     class Models:
         orchestration: str = "gemma4:12b-it-qat"
-        execution: str = "qwen2.5-coder:7b"
-        planning: str = "deepseek-coder:6.7b"
+        execution: str = "gemma4:12b"
+        planning: str = "gemma4:12b"
         research: str = "gemma4:e4b"
         exploration: str = "gemma4:12b-it-qat"
         exploration_lite: str = "gemma4:12b-it-qat"
-        execution_lite: str = "qwen2.5-coder:1.5b"
+        execution_lite: str = "gemma4:e4b"
 
     @dataclass
     class Regulators:

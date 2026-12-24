@@ -1,7 +1,7 @@
 ---
 name: smoke-testing
 description: "Quick build, run, and API verification in under 2 minutes"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Smoke Testing

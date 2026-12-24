@@ -15,10 +15,35 @@ Properties proven here:
     no licence/tier gate anywhere on the path.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from services.management.app import dsar
 from tests.unit.management.route_conftest import make_mock_user
+
+
+def _mock_erase(db: MagicMock, user_id: int) -> dict[str, int]:
+    """Route-level stand-in for ``dsar.erase_user_records``.
+
+    The real helper runs Core statements in one transaction and is proven
+    against a real database in ``test_dsar_content_erasure.py``. Here the mock
+    DB only needs to see the identity tombstone update the route is responsible
+    for triggering.
+    """
+    db(db.users.id == user_id).update(**dsar.anonymized_values(user_id))
+    return {"users": 1}
+
+
+@pytest.fixture(autouse=True)
+def _stub_dsar_io():
+    """Route tests use the mock DB; the Core-level helpers are exercised separately."""
+    with (
+        patch.object(dsar, "erase_user_records", side_effect=_mock_erase),
+        patch.object(dsar, "export_content", return_value={}),
+    ):
+        yield
+
 
 # ---------------------------------------------------------------------------
 # GET /api/v1/users/<id>/export  (right of access)
@@ -136,6 +161,7 @@ class TestExportUserData:
             "generated_at",
             "identity",
             "manifest",
+            "content",
             "notice",
         }
         assert set(data["identity"].keys()) == {
@@ -206,8 +232,6 @@ class TestEraseUserData:
         assert kwargs["last_login_ip"] is None
         assert kwargs["current_login_ip"] is None
         assert kwargs["enabled"] is False
-        app_mock_db.return_value.commit.assert_not_called()  # closure commits on db, not query
-        app_mock_db.commit.assert_called_once()
 
     async def test_erase_no_auth(self, client) -> None:
         """Missing auth returns 401.

@@ -1,7 +1,7 @@
 ---
 name: refactoring-safely
 description: "Incremental refactoring with test coverage and verification"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Refactoring Safely

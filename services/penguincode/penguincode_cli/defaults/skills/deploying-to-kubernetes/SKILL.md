@@ -1,7 +1,7 @@
 ---
 name: deploying-to-kubernetes
 description: "kubectl apply, rollout strategy, and deployment verification"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Deploying to Kubernetes

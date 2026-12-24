@@ -1,7 +1,7 @@
 ---
 name: release-management
 description: "Version bumping, changelog generation, and release tagging"
-model: qwen2.5-coder:7b
+model: gemma4:12b
 ---
 
 # Release Management

@@ -110,7 +110,9 @@ async def test_asgi_middleware_emits_a_server_span(span_exporter) -> None:
     spans = span_exporter.get_finished_spans()
     assert len(spans) >= 1
     span = spans[-1]
-    assert span.name == "GET /api/v1/widgets"
+    # Span name uses the bounded route label, not the raw path (no default resolver here).
+    assert span.name == "GET unmatched"
+    assert span.attributes["url.path"] == "/api/v1/widgets"
     assert span.attributes["http.request.method"] == "GET"
     assert span.attributes["http.response.status_code"] == 204
 
@@ -131,7 +133,7 @@ async def test_asgi_middleware_records_red_metrics(metric_reader, span_exporter)
 
 
 async def test_red_metrics_labels_are_bounded(metric_reader, span_exporter) -> None:
-    """RED attributes are method + status only -- never the raw path (cardinality)."""
+    """RED attributes are method + route template + status -- never the raw path."""
     tracer = span_exporter._provider.get_tracer("test")
 
     async def inner(scope, receive, send):
@@ -143,7 +145,7 @@ async def test_red_metrics_labels_are_bounded(metric_reader, span_exporter) -> N
 
     for p in _points(metric_reader, "http.server.requests"):
         keys = set(p.attributes)
-        assert keys == {"http.request.method", "http.response.status_code"}
+        assert keys == {"http.request.method", "http.route", "http.response.status_code"}
         assert "12345" not in str(p.attributes)
 
 
@@ -244,3 +246,57 @@ async def test_all_three_signals_present(metric_reader, span_exporter) -> None:
     assert len(span_exporter.get_finished_spans()) >= 1
     assert _points(metric_reader, "http.server.requests")
     assert len(log_exporter.get_finished_logs()) >= 1
+
+
+def _template_app():
+    """A real Quart app with one parameterized route, to exercise route matching."""
+    from quart import Quart
+
+    app = Quart("route-template-test")
+
+    @app.get("/api/v1/users/<int:uid>")
+    async def _user(uid: int) -> str:
+        return ""
+
+    return app
+
+
+def test_quart_route_template_returns_rule_not_raw_path() -> None:
+    """Matched requests are labelled with the rule template; ids never leak into it."""
+    resolve = mgmt_obs.quart_route_template(_template_app())
+
+    assert resolve("GET", "/api/v1/users/12345") == "/api/v1/users/<int:uid>"
+    assert "12345" not in resolve("GET", "/api/v1/users/12345")
+
+
+def test_quart_route_template_collapses_unmatched_paths() -> None:
+    """Paths that match no rule (404, wrong method, scanner noise) share one bounded label."""
+    resolve = mgmt_obs.quart_route_template(_template_app())
+
+    assert resolve("GET", "/no/such/route/abc") == mgmt_obs.UNMATCHED_ROUTE
+    assert resolve("POST", "/api/v1/users/12345") == mgmt_obs.UNMATCHED_ROUTE
+
+
+async def test_metrics_endpoint_label_is_route_template(span_exporter) -> None:
+    """The prometheus RED collector is fed the route template as its endpoint label."""
+    from unittest.mock import MagicMock, patch
+
+    tracer = span_exporter._provider.get_tracer("test")
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    mw = mgmt_obs.OTelASGIMiddleware(
+        inner,
+        tracer=tracer,
+        route_resolver=mgmt_obs.quart_route_template(_template_app()),
+    )
+    fake_metrics = MagicMock()
+    with patch("shared.utils.metrics.get_management_metrics", return_value=fake_metrics):
+        await _drive_request(mw, {"type": "http", "method": "GET", "path": "/api/v1/users/12345"})
+
+    kwargs = fake_metrics.record_request.call_args.kwargs
+    assert kwargs["endpoint"] == "/api/v1/users/<int:uid>"
+    assert kwargs["method"] == "GET"
+    assert "12345" not in str(kwargs)

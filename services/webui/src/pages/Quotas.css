@@ -37,3 +37,16 @@
 .reservation-form {
   margin-top: 1rem;
 }
+
+@media (max-width: 480px) {
+  .quotas-page .reservation-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .quotas-page table,
+  .quotas-page .sub-table {
+    display: block;
+    overflow-x: auto;
+  }
+}

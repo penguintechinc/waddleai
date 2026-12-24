@@ -815,6 +815,11 @@ cilium:
     create: true # ClusterRole/Binding granting the Management SA cilium.io CRD access
   networkPolicy:
     enabled: true # bootstrap default-deny + topology-flow CiliumNetworkPolicy
+    # Gateway listener ports admitted from world/cluster by
+    # allow-client-to-gateway (cilium-network-policy.yaml). Cilium Gateway
+    # API's standard HTTP and HTTPS listeners. Kept out of cilium.topology so
+    # the CILIUM_TOPOLOGY JSON shape the Python reconciler consumes is unchanged.
+    gatewayListenerPorts: [80, 443]
   rateLimit:
     enabled: true # reconciler manages the per-org CiliumEnvoyConfig (also needs the native_rate_limit flag ON)
   # Selector labels + serving ports consumed by the Python reconciler (via the

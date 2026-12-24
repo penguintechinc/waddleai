@@ -218,6 +218,8 @@ class DataHoldingManifestEntry:
     description: str
     contains_pii: bool
     reference: str
+    erasure: str
+    export: str
 
 
 @dataclass(slots=True)
@@ -228,6 +230,7 @@ class UserDataExportResponse:
     generated_at: str
     identity: ExportedIdentity
     manifest: list[DataHoldingManifestEntry]
+    content: dict[str, list[dict]]
     notice: str
 
 
@@ -560,14 +563,20 @@ async def export_user_data(user_id):
     if denied is not None:
         return denied
 
+    content = await asyncio.to_thread(dsar.export_content, db, user.id)
+
     return {
         "subject_user_id": user.id,
         "generated_at": datetime.utcnow().isoformat(),
         "identity": dsar.export_identity(user),
         "manifest": dsar.data_holding_manifest(),
+        "content": content,
         "notice": (
-            "This export lists the personal data held about you in the identity "
-            "table plus the other tables that reference your account by id only. "
+            "This export lists the personal data held about you: the identity "
+            "record, the per-user content stores (memory, scratchpad, content-filter "
+            "and security-log excerpts, IP addresses) and the manifest of other tables "
+            "that reference your account by id only. Items marked NOT HANDLED in the "
+            "manifest are not covered by this export or by erasure. "
             "Use POST /api/v1/users/{id}/erase to exercise your right to erasure."
         ),
     }
@@ -599,13 +608,8 @@ async def erase_user_data(user_id):
     if not is_self and not _has_scope(Permission.USER_CREATE) and user.role == "admin":
         return jsonify({"error": "Cannot erase admin user"}), 403
 
-    updates = dsar.anonymized_values(user.id)
-
-    def _erase():
-        db(db.users.id == user.id).update(**updates)
-        db.commit()
-
-    await asyncio.to_thread(_erase)
+    # Identity tombstone and all per-user content scrubs run in one transaction.
+    await asyncio.to_thread(dsar.erase_user_records, db, user.id)
 
     return {
         "message": "User data erased successfully",

@@ -31,3 +31,55 @@ code {
   padding: 2rem;
   width: 100%;
 }
+
+/* Keyboard focus: one visible ring for every interactive element.
+   Page rules must not set outline: none; use the :focus-visible ring. */
+:focus-visible {
+  outline: 3px solid #2563eb;
+  outline-offset: 2px;
+}
+
+/* Respect OS "reduce motion" preference globally. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Small screens (phones): shared management-page layout. */
+@media (max-width: 480px) {
+  .main-content {
+    padding: 1rem 0.75rem;
+  }
+
+  .page-header,
+  .section-toolbar,
+  .header-actions,
+  .tab-buttons {
+    flex-direction: column;
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+
+  .header-actions > *,
+  .section-toolbar > *,
+  .form-actions > * {
+    width: 100%;
+  }
+
+  .modal-card {
+    width: calc(100% - 1rem);
+    max-width: none;
+  }
+
+  table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}

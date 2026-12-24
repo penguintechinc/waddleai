@@ -64,7 +64,7 @@ class DebuggerAgent(BaseAgent):
         self,
         ollama_client: OllamaClient,
         working_dir: str | None = None,
-        model: str = "deepseek-coder:6.7b",
+        model: str = "gemma4:12b",
         config: AgentConfig | None = None,
     ):
         """
@@ -73,7 +73,7 @@ class DebuggerAgent(BaseAgent):
         Args:
             ollama_client: Ollama client instance
             working_dir: Working directory for file operations
-            model: Model to use (default: deepseek-coder:6.7b)
+            model: Model to use (default: gemma4:12b)
             config: Optional custom config
         """
         if config is None:
