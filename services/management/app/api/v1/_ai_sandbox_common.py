@@ -91,21 +91,6 @@ _INVALID_FIELD = "Invalid request field"
 
 GLOBAL_SCOPE_KEY = "global"
 
-#: Dotted name of each settable policy field, with its attribute on ``SandboxPolicy``.
-_FIELD_PATHS: tuple[tuple[str, str], ...] = (
-    ("network.endpoints", "endpoints"),
-    ("filesystem.read_only", "read_only"),
-    ("filesystem.read_write", "read_write"),
-    ("filesystem.deny", "deny"),
-    ("env.pass_through", "env_pass_through"),
-    ("credentials", "credentials"),
-    ("mcp_servers", "mcp_servers"),
-    ("resources.cpus", "cpus"),
-    ("resources.mem_mib", "mem_mib"),
-    ("resources.pids_max", "pids_max"),
-    ("resources.nofile", "nofile"),
-)
-
 
 def org_scope_key(org_id: int) -> str:
     """The scope key of an organisation's policy, ``org:<id>``."""
@@ -305,27 +290,6 @@ def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
         " <- ".join(frames),
     )
     return status, message
-
-
-def _is_unset(value: object, attr: str) -> bool:
-    """True when a layer does not set a field. An empty ``deny`` tuple is the unset default."""
-    if attr == "deny":
-        return not value
-    return value is None
-
-
-def unset_fields(layers: list[SandboxPolicy]) -> list[str]:
-    """Sorted dotted names of the fields that none of ``layers`` sets.
-
-    Callers pass the global and org layers only, so a field that only a team layer sets is
-    still reported as unset at the org level.
-    """
-    names = [
-        dotted
-        for dotted, attr in _FIELD_PATHS
-        if all(_is_unset(getattr(layer, attr), attr) for layer in layers)
-    ]
-    return sorted(names)
 
 
 #: Characters a stored text value may not carry: C0 and DEL controls, and lone surrogates. A JSON

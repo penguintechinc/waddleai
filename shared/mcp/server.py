@@ -102,6 +102,11 @@ ADMIN_READ_TOOL_NAMES: frozenset[str] = frozenset(
         "get_cilium_status",
         "get_usage_breakdown",
         "get_pooled_quota",
+        "list_ai_sandbox_policies",
+        "get_ai_sandbox_effective_policy",
+        "list_ai_sandbox_machines",
+        "list_ai_sandboxes",
+        "search_ai_sandbox_audit",
     }
 )
 
@@ -129,6 +134,9 @@ ADMIN_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_ollama_deployment",
         "reconcile_cilium",
         "apply_manifest",
+        "manage_ai_sandbox_policy",
+        "revoke_ai_sandbox_machine",
+        "stop_ai_sandbox",
     }
 )
 

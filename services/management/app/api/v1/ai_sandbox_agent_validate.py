@@ -5,10 +5,11 @@ Nothing here touches the database or the request. Structured fields are strict: 
 cleaned instead, so odd values never reject a batch. ``TooLargeError`` marks a list over its cap.
 """
 
-import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from shared.ai_sandbox.ids import sandbox_id_ok
 
 from ._ai_sandbox_common import BadFieldError, scrub_unsafe, strict_text
 
@@ -23,7 +24,6 @@ _MAX_INT32 = 2**31 - 1
 #: Timestamps may run this far ahead of the server clock, to allow for machine clock skew.
 MAX_AHEAD = timedelta(hours=24)
 
-_SANDBOX_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 _STATES = frozenset({"running", "stopped"})
 _MAX_LAST_ERROR = 500
 _MAX_ETAG = 255
@@ -68,11 +68,6 @@ def _canonical_uuid(name: str, value: object) -> str:
     if canonical != value:
         raise BadFieldError(name)
     return canonical
-
-
-def sandbox_id_ok(value: object) -> bool:
-    """True when ``value`` is a well-formed sandbox id: lowercase, dotted or dashed, path-safe."""
-    return type(value) is str and _SANDBOX_ID_RE.fullmatch(value) is not None
 
 
 def _sandbox_id(name: str, value: object) -> str:

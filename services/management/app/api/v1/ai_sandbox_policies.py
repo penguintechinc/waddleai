@@ -31,6 +31,7 @@ from shared.ai_sandbox import (
     parse_policy,
     policy_etag,
 )
+from shared.ai_sandbox.layers import unset_fields
 from shared.auth.permissions import Permission
 
 from ...extensions import db
@@ -59,7 +60,6 @@ from ._ai_sandbox_common import (
     strict_int,
     team_in_org,
     team_scope_key,
-    unset_fields,
 )
 from ._pagination import PageRequest
 from .auth import require_auth, require_scope

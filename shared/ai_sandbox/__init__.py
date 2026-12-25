@@ -12,6 +12,7 @@ from shared.ai_sandbox.document import (
     parse_policy,
     policy_etag,
 )
+from shared.ai_sandbox.layers import unset_fields
 from shared.ai_sandbox.merge import merge_policies
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     "effective_document",
     "merge_policies",
     "parse_policy",
+    "unset_fields",
     "policy_etag",
 ]
