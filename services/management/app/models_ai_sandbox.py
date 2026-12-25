@@ -55,8 +55,9 @@ class AISandboxPolicy(Base):
 class AISandboxPolicyRevision(Base):
     """One immutable revision of a policy document.
 
-    ``policy_id`` has no foreign key on purpose: the history outlives a deleted policy.
-    A deletion is recorded as a revision with ``deleted`` set.
+    ``policy_id``, ``organization_id`` and ``scope_key`` have no foreign keys on purpose: the
+    history outlives a deleted policy and its organisation. ``organization_id`` is NULL for the
+    global policy. A deletion is recorded as a revision with ``deleted`` set.
     """
 
     __tablename__ = "ai_sandbox_policy_revisions"
@@ -64,10 +65,13 @@ class AISandboxPolicyRevision(Base):
         UniqueConstraint(
             "policy_id", "revision", name="uq_ai_sandbox_policy_revisions_policy_revision"
         ),
-    )
+        Index("ix_ai_sandbox_policy_revisions_organization_id", "organization_id"),
+    )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     policy_id = Column(Integer, nullable=False)  # deliberately no ForeignKey
+    organization_id = Column(Integer, nullable=True)  # deliberately no ForeignKey; NULL = global
+    scope_key = Column(String(255), nullable=False)  # global | org:<id> | team:<id> at the time
     revision = Column(Integer, nullable=False)
     document = Column(JSON, nullable=True)
     deleted = Column(Boolean, nullable=False, default=False)

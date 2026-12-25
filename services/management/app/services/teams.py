@@ -189,6 +189,8 @@ def _unbind_sandbox_for_team(conn: Any, team_id: int, changed_by: int | None) ->
     conn.execute(
         insert(revisions).values(
             policy_id=policy["id"],
+            organization_id=policy["organization_id"],
+            scope_key=policy["scope_key"],
             revision=policy["revision"] + 1,
             document=policy["document"],
             deleted=True,

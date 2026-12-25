@@ -170,6 +170,7 @@ _LOOKUP_INDEXES = (
     ("ai_sandbox_enrollment_tokens", ("team_id",)),
     ("ai_sandbox_machines", ("organization_id",)),
     ("ai_sandbox_machines", ("team_id",)),
+    ("ai_sandbox_policy_revisions", ("organization_id",)),
 )
 
 

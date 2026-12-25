@@ -71,11 +71,13 @@ def _create_policies() -> None:
 
 
 def _create_revisions() -> None:
-    """Create ``ai_sandbox_policy_revisions`` with no FK to policies (history outlives them)."""
+    """Create ``ai_sandbox_policy_revisions``; no FKs, so history outlives its policy and org."""
     op.create_table(
         _REVISIONS,
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("policy_id", sa.Integer(), nullable=False),
+        sa.Column("organization_id", sa.Integer(), nullable=True),
+        sa.Column("scope_key", sa.String(255), nullable=False),
         sa.Column("revision", sa.Integer(), nullable=False),
         sa.Column("document", sa.JSON(), nullable=True),
         sa.Column("deleted", sa.Boolean(), nullable=False),
@@ -85,6 +87,7 @@ def _create_revisions() -> None:
             "policy_id", "revision", name="uq_ai_sandbox_policy_revisions_policy_revision"
         ),
     )
+    _index(_REVISIONS, "organization_id")
 
 
 def _create_tokens() -> None:
