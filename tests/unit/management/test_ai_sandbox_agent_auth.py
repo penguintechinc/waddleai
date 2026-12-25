@@ -135,6 +135,7 @@ async def test_bad_body_is_400_and_leaves_token_unused(
         {"name": "a", "platform": "b", "module_version": "c" * 256},
         {"name": True, "platform": "b", "module_version": "c"},
         {"name": "a\x00", "platform": "b", "module_version": "c"},
+        {"name": "bad\ud800", "platform": "b", "module_version": "c"},
     ],
 )
 async def test_enroll_body_is_validated(real_db_client, rm_headers, body) -> None:
@@ -276,10 +277,10 @@ async def test_rotating_twice_replaces_the_pending_credential(
     assert (await _rotate(real_db_client, cred3)).status_code == 200
 
 
-async def test_promotion_sets_hash_clears_pending_and_resets_expiry(
+async def test_promotion_sets_hash_and_resets_expiry(
     real_db_client, rm_headers, team_world
 ) -> None:
-    """Using the pending credential promotes it: pending clears, expiry moves to now + 90 days."""
+    """Rotating with the pending credential promotes it: expiry moves to now + 90 days."""
     w = team_world
     token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
     machine_id, cred1, _ = await _enrolled(real_db_client, token)
@@ -289,42 +290,13 @@ async def test_promotion_sets_hash_clears_pending_and_resets_expiry(
         "UPDATE ai_sandbox_machines SET credential_expires_at = :t",
         t=datetime.utcnow() + timedelta(days=1),
     )
-    assert (await _rotate(real_db_client, cred2)).status_code == 200
+    cred3 = (await (await _rotate(real_db_client, cred2)).get_json())["data"]["credential"]
     row = _machine(w, machine_id)
     assert row["credential_hash"] == _sha(cred2)
-    assert row["pending_credential_hash"] is None
+    assert row["pending_credential_hash"] == _sha(cred3)
     assert abs((row["credential_expires_at"] - datetime.utcnow()) - _NINETY_DAYS) < timedelta(
         minutes=5
     )
-
-
-async def test_concurrent_promotion_both_succeed(
-    real_db_client, rm_headers, team_world, flask_app
-) -> None:
-    """Two requests that race to promote the same pending credential both succeed."""
-    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
-    _, cred1, _ = await _enrolled(real_db_client, token)
-    pending = (await (await _rotate(real_db_client, cred1)).get_json())["data"]["credential"]
-    barrier = threading.Barrier(2)
-    statuses: list[int] = []
-    lock = threading.Lock()
-
-    def _attempt() -> None:
-        async def _go() -> int:
-            async with flask_app.test_client() as client:
-                return (await _rotate(client, pending)).status_code
-
-        barrier.wait()
-        status = asyncio.run(_go())
-        with lock:
-            statuses.append(status)
-
-    threads = [threading.Thread(target=_attempt) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=60)
-    assert statuses == [200, 200]
 
 
 async def test_pending_credential_refused_after_its_expiry(
@@ -443,7 +415,7 @@ async def test_require_machine_sets_plain_machine_context_only(
 
     @probe.route("/probe", methods=["GET"])
     @require_machine
-    async def _probe():
+    async def _probe(presented_hash):
         return jsonify({"machine": dict(g.machine), "has_user": hasattr(g, "user")})
 
     async with probe.test_client() as client:

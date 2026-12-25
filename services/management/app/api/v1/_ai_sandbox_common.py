@@ -12,10 +12,11 @@ import re
 import traceback
 from collections.abc import Callable
 from functools import wraps
-from typing import Any
+from typing import Any, cast
 
 from penguin_dal.db import DB
 from quart import g, jsonify, request
+from sqlalchemy import Table
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
@@ -327,6 +328,10 @@ def strict_text(name: str, value: object, max_len: int) -> str:
     trimmed = value.strip()
     if not trimmed or len(trimmed) > max_len or _CONTROL_CHARS_RE.search(trimmed):
         raise BadFieldError(name)
+    try:
+        trimmed.encode("utf-8")
+    except UnicodeEncodeError as exc:  # a lone surrogate from a JSON \ud800 escape
+        raise BadFieldError(name) from exc
     return trimmed
 
 
@@ -354,11 +359,47 @@ def team_in_org(database: DB, team_id: int, org_id: int) -> bool:
     return team is not None and team.organization_id == org_id
 
 
+def team_visible(database: DB, team_id: int, org_id: int | None) -> bool:
+    """True when the team exists and is in ``org_id``. A platform admin (``None``) sees any team."""
+    if org_id is None:
+        return database(database.teams.id == team_id).select().first() is not None
+    return team_in_org(database, team_id, org_id)
+
+
+def require_db(handle: DB | None) -> DB:
+    """Narrow the process-wide penguin-dal handle away from ``None``.
+
+    ``extensions.db`` starts unset before ``init_db()`` runs at startup. Every route runs after
+    that point. Callers pass their module's ``db`` at call time so that tests can repoint it.
+    """
+    if handle is None:
+        raise RuntimeError("database not initialized")
+    return handle
+
+
+def model_table(model: type) -> Table:
+    """The SQLAlchemy ``Table`` behind a model, typed for Core ``insert``/``update``/``select``."""
+    return cast(Table, model.__table__)  # type: ignore[attr-defined]
+
+
 _MACHINE_DB_MESSAGES = {
     409: "Request conflicts with stored state; retry",
     503: "Machine store unavailable",
     500: "Machine store error",
 }
+
+
+def machine_db_errors(f: Callable[..., Any]) -> Callable[..., Any]:
+    """Answer a database failure on a machine route with the fixed ``machine_db_error`` body."""
+
+    @wraps(f)
+    async def decorated_function(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await f(*args, **kwargs)
+        except SQLAlchemyError as exc:
+            return machine_db_error(exc, f.__name__)
+
+    return decorated_function
 
 
 def machine_db_error(exc: SQLAlchemyError, action: str) -> tuple[Any, int]:

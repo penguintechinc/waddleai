@@ -82,7 +82,7 @@ def _corrupt_stored_document(w, scope_key: str, raw: str) -> None:
         )
 
 
-_AGENT = "/agent"
+_AGENT = f"{_BASE}/agent"
 
 
 async def _issue_enrollment_token(client, headers, team_id=None, **body) -> str:

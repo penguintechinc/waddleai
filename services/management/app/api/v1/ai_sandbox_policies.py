@@ -21,7 +21,7 @@ from typing import Any, cast
 from penguin_dal.db import DB
 from quart import Blueprint, jsonify
 from quart_schema import validate_request
-from sqlalchemy import Table, delete, insert, select, update
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.ai_sandbox import (
@@ -42,17 +42,22 @@ from ._ai_sandbox_common import (
     BadFieldError,
     NoOrganisationError,
     StoredPolicyError,
+    bad_field,
     caller_id,
     classify_db_error,
     is_platform_admin,
     limit_policy_body,
     load_keyed_layers,
+    model_table,
+    org_exists,
     org_filter,
     org_scope_key,
     query_int,
     require_ai_sandbox_enabled,
+    require_db,
     row_document,
     strict_int,
+    team_in_org,
     team_scope_key,
     unset_fields,
 )
@@ -63,7 +68,6 @@ logger = logging.getLogger(__name__)
 
 _NOT_FOUND = ({"error": "Not found"}, 404)
 _SCOPE_TYPES = ("global", "org", "team")
-_INVALID_FIELD = "Invalid request field"
 
 ai_sandbox_bp = Blueprint("ai_sandbox", __name__, url_prefix="/api/v1/ai-sandbox")
 
@@ -83,23 +87,6 @@ async def _stored_policy_invalid(_exc: StoredPolicyError) -> tuple:
 def _forbidden() -> tuple[dict[str, str], int]:
     """A 403 for a caller who lacks the platform-wide right the route needs."""
     return {"error": "Forbidden"}, 403
-
-
-def _bad_field(name: str) -> tuple:
-    """A fixed 400 naming one refused field. The submitted value is never echoed."""
-    return jsonify({"error": _INVALID_FIELD, "field": name}), 400
-
-
-def _db() -> DB:
-    """Return the process-wide penguin-dal handle, narrowed away from ``None``.
-
-    ``extensions.db`` is declared ``DB | None`` because it starts unset before ``init_db()``
-    runs at startup. Every route below runs after that point (same pattern as
-    ``security_policies``).
-    """
-    if db is None:
-        raise RuntimeError("database not initialized")
-    return db
 
 
 @dataclass(slots=True)
@@ -155,12 +142,6 @@ def _revision_out(row: Any) -> dict[str, Any]:
     }
 
 
-def _team_in_org(database: DB, team_id: int, org_id: int) -> bool:
-    """True when ``team_id`` exists and belongs to ``org_id``."""
-    team = database(database.teams.id == team_id).select().first()
-    return team is not None and team.organization_id == org_id
-
-
 def _scope_mismatch(scope_type: str, body_org: int | None, body_team: int | None) -> str | None:
     """The name of the scope field that disagrees with ``scope_type``, or None when they agree.
 
@@ -177,11 +158,6 @@ def _scope_mismatch(scope_type: str, body_org: int | None, body_team: int | None
     elif body_team is None:
         return "team_id"
     return None
-
-
-def _org_exists(database: DB, org_id: int) -> bool:
-    """True when the organisation row exists."""
-    return database(database.organizations.id == org_id).select().first() is not None
 
 
 class _RowView:
@@ -213,8 +189,8 @@ def _write_policy(
     expected revision is stale, or a concurrent writer got there first). A failed write rolls
     back fully, so the policy and its history never disagree. Synchronous: run it in a thread.
     """
-    policies = _table(AISandboxPolicy)
-    revisions = _table(AISandboxPolicyRevision)
+    policies = model_table(AISandboxPolicy)
+    revisions = model_table(AISandboxPolicyRevision)
     now = datetime.utcnow()
     with database.engine.begin() as conn:
         existing = (
@@ -277,8 +253,8 @@ def _delete_policy(database: DB, row: Any, actor: int | None) -> bool:
     The delete is conditional on the revision just read. Returns False when that revision
     moved on, so the caller can answer 409. Synchronous: run it in a thread.
     """
-    policies = _table(AISandboxPolicy)
-    revisions = _table(AISandboxPolicyRevision)
+    policies = model_table(AISandboxPolicy)
+    revisions = model_table(AISandboxPolicyRevision)
     with database.engine.begin() as conn:
         result = conn.execute(
             delete(policies).where(policies.c.id == row.id, policies.c.revision == row.revision)
@@ -300,11 +276,6 @@ def _delete_policy(database: DB, row: Any, actor: int | None) -> bool:
     return True
 
 
-def _table(model: type) -> Table:
-    """The SQLAlchemy ``Table`` behind a model, typed for Core statements."""
-    return cast(Table, model.__table__)  # type: ignore[attr-defined]
-
-
 def _scoped_policy_query(database: DB, org_id: int) -> Any:
     """Query for the policies a non-admin in ``org_id`` may read: their org's, plus global."""
     table = database.ai_sandbox_policies
@@ -317,7 +288,7 @@ def _scoped_policy_query(database: DB, org_id: int) -> Any:
 @require_ai_sandbox_enabled
 async def list_policies() -> tuple:
     """List the policies the caller may read, paginated. Admins see every organisation."""
-    database = _db()
+    database = require_db(db)
     org_id = org_filter()
     table = database.ai_sandbox_policies
     query = table.id > 0 if org_id is None else _scoped_policy_query(database, org_id)
@@ -353,7 +324,7 @@ async def list_policies() -> tuple:
 @validate_request(PolicyWriteRequest)
 async def put_policy(data: PolicyWriteRequest) -> tuple:
     """Create or update the policy at one scope. 201 on create, 200 on update, 409 when stale."""
-    database = _db()
+    database = require_db(db)
     if data.scope_type not in _SCOPE_TYPES:
         return jsonify(
             {"error": "scope_type must be global, org or team", "field": "scope_type"}
@@ -363,12 +334,12 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
         body_team = strict_int("team_id", data.team_id, 1)
         expected_revision = strict_int("expected_revision", data.expected_revision, 0)
     except BadFieldError as exc:
-        return _bad_field(exc.name)
+        return bad_field(exc.name)
 
     # Scope fields must match the scope type. A mismatch is refused, never silently applied.
     mismatch = _scope_mismatch(data.scope_type, body_org, body_team)
     if mismatch is not None:
-        return _bad_field(mismatch)
+        return bad_field(mismatch)
 
     try:
         await asyncio.to_thread(parse_policy, data.document)
@@ -397,14 +368,14 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
             return jsonify({"error": "organization_id is required"}), 400
         if data.scope_type == "org":
             scope_key = org_scope_key(org_id)
-            exists = await asyncio.to_thread(_org_exists, database, org_id)
+            exists = await asyncio.to_thread(org_exists, database, org_id)
             if not exists:
                 return _NOT_FOUND
         else:
             # _scope_mismatch already refused a team scope without team_id, so this id is set.
             team_id = cast(int, body_team)
             scope_key = team_scope_key(team_id)
-            in_org = await asyncio.to_thread(_team_in_org, database, team_id, org_id)
+            in_org = await asyncio.to_thread(team_in_org, database, team_id, org_id)
             if not in_org:
                 return _NOT_FOUND
 
@@ -445,7 +416,7 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
 @require_ai_sandbox_enabled
 async def delete_policy(policy_id: int) -> tuple:
     """Delete one policy, keeping its history. Missing and foreign policies both answer 404."""
-    database = _db()
+    database = require_db(db)
     if not 1 <= policy_id <= MAX_INT32:
         return _NOT_FOUND
     admin = is_platform_admin()
@@ -489,7 +460,7 @@ async def list_revisions(policy_id: int) -> tuple:
     rows. Other callers see their organisation's rows and the global rows. An unknown or
     forbidden id answers the same 404.
     """
-    database = _db()
+    database = require_db(db)
     if not 1 <= policy_id <= MAX_INT32:
         return _NOT_FOUND
     org_id = org_filter()
@@ -536,7 +507,7 @@ async def effective_policy() -> tuple:
     ``organization_id``. ``unset_fields`` lists the fields that neither the global nor the org
     layer sets.
     """
-    database = _db()
+    database = require_db(db)
     admin = is_platform_admin()
     try:
         team_id = query_int("team_id", 1)
@@ -547,16 +518,16 @@ async def effective_policy() -> tuple:
         else:
             org_id = org_filter()
     except BadFieldError as exc:
-        return _bad_field(exc.name)
+        return bad_field(exc.name)
     if org_id is None:
         return jsonify({"error": "organization_id is required"}), 400
     org: int = org_id
 
     def _build() -> dict[str, Any] | None:
         """Resolve tenancy, then parse, merge and hash. Runs off the event loop."""
-        if admin and not _org_exists(database, org):
+        if admin and not org_exists(database, org):
             return None
-        if team_id is not None and not _team_in_org(database, team_id, org):
+        if team_id is not None and not team_in_org(database, team_id, org):
             return None
         keyed = load_keyed_layers(database, org, team_id)
         layers = [policy for _, policy in keyed]

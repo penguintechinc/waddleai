@@ -5,24 +5,24 @@ authenticate every call with their machine credential, ``wasm_<public_id>.<secre
 
 Rotation is two-phase. ``POST /agent/credential/rotate`` authenticated with the current
 credential stores a new credential as *pending* and returns it once. The current credential keeps
-working. The first request made with the pending credential promotes it atomically. A rotate
-call made with the pending credential is that confirmation, so it answers with the new expiry
-and issues no further pending credential.
+working. The first request made with the pending credential promotes it atomically, and a rotate
+call made with it then issues the next pending credential like any other rotate.
 
 Every route here answers 503 ``feature_disabled`` while the AI sandbox flag is off, before any
-credential is read.
+credential is read, and again for the machine's organisation after authentication, before any
+write.
 """
 
 import asyncio
 import hmac
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import wraps
-from typing import Any, cast
+from typing import Any
 
-from penguin_dal.db import DB
 from quart import Blueprint, g, jsonify, request
-from sqlalchemy import Table, insert, or_, select, update
+from sqlalchemy import insert, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.ai_sandbox.credentials import (
@@ -40,6 +40,8 @@ from ._ai_sandbox_common import (
     BadFieldError,
     bad_field,
     machine_db_error,
+    model_table,
+    require_db,
     strict_text,
 )
 
@@ -52,16 +54,10 @@ CREDENTIAL_LIFETIME = timedelta(days=90)
 #: cause a write on every request.
 LAST_SEEN_INTERVAL = timedelta(minutes=1)
 
-#: Distinct id for the flag check. The agent routes have no organisation until they authenticate.
+#: Distinct id for the flag check before authentication. The agent has no organisation yet.
 _AGENT_FLAG_DISTINCT_ID = "ai-sandbox-agent"
 
-
-def _table(model: type) -> Table:
-    """The SQLAlchemy ``Table`` behind a model, typed for Core statements."""
-    return cast(Table, model.__table__)  # type: ignore[attr-defined]
-
-
-ai_sandbox_agent_bp = Blueprint("ai_sandbox_agent", __name__, url_prefix="/agent")
+ai_sandbox_agent_bp = Blueprint("ai_sandbox_agent", __name__, url_prefix="/api/v1/ai-sandbox/agent")
 
 
 class _RefusedError(Exception):
@@ -74,11 +70,18 @@ class _RefusedError(Exception):
         self.message = message
 
 
-def _db() -> DB:
-    """Return the process-wide penguin-dal handle, narrowed away from ``None``."""
-    if db is None:
-        raise RuntimeError("database not initialized")
-    return db
+@dataclass(slots=True, frozen=True)
+class _Lookup:
+    """A machine row as read for authentication. It holds the hashes, so it stays in this module."""
+
+    id: int
+    public_id: str
+    organization_id: int
+    team_id: int | None
+    credential_hash: str
+    pending_credential_hash: str | None
+    credential_expires_at: datetime
+    revoked_at: datetime | None
 
 
 def _new_public_id() -> str:
@@ -109,6 +112,11 @@ def _invalid_credential() -> tuple[Any, int]:
     return jsonify({"error": "Invalid machine credential"}), 401
 
 
+def _machine_revoked() -> tuple[Any, int]:
+    """The 410 for a correct credential whose machine has been revoked."""
+    return jsonify({"error": "Machine revoked"}), 410
+
+
 def _bearer() -> str | None:
     """The bearer value of the Authorization header, or None when it is absent or not bearer."""
     scheme, _, value = request.headers.get("Authorization", "").partition(" ")
@@ -117,30 +125,39 @@ def _bearer() -> str | None:
     return value.strip()
 
 
+async def _flag_enabled(distinct_id: str) -> bool:
+    """The AI sandbox flag for one distinct id. Off is the default."""
+    return await asyncio.to_thread(
+        is_feature_enabled,
+        AI_SANDBOX_FLAG,
+        distinct_id=distinct_id,
+        default=False,
+    )
+
+
+def _feature_disabled() -> tuple[Any, int]:
+    """The 503 every agent route answers while the flag is off."""
+    return jsonify({"error": "feature_disabled"}), 503
+
+
 def _agent_enabled(f: Any) -> Any:
     """Answer 503 ``feature_disabled`` while the flag is off, before any credential is read."""
 
     @wraps(f)
     async def decorated_function(*args: Any, **kwargs: Any) -> Any:
-        enabled = await asyncio.to_thread(
-            is_feature_enabled,
-            AI_SANDBOX_FLAG,
-            distinct_id=_AGENT_FLAG_DISTINCT_ID,
-            default=False,
-        )
-        if not enabled:
-            return jsonify({"error": "feature_disabled"}), 503
+        if not await _flag_enabled(_AGENT_FLAG_DISTINCT_ID):
+            return _feature_disabled()
         return await f(*args, **kwargs)
 
     return decorated_function
 
 
-def _promote(database: DB, machine_id: int, presented_hash: str, now: datetime) -> bool:
+def _promote(database: Any, machine_id: int, presented_hash: str, now: datetime) -> bool:
     """Make the pending credential current in one conditional write.
 
     The WHERE clause names the pending hash, so of two racing requests only one can change the row.
     """
-    table = _table(AISandboxMachine)
+    table = model_table(AISandboxMachine)
     with database.engine.begin() as conn:
         result = conn.execute(
             update(table)
@@ -158,9 +175,9 @@ def _promote(database: DB, machine_id: int, presented_hash: str, now: datetime) 
     return result.rowcount == 1
 
 
-def _touch_last_seen(database: DB, machine_id: int, now: datetime) -> None:
+def _touch_last_seen(database: Any, machine_id: int, now: datetime) -> None:
     """Write ``last_seen_at`` only when it is missing or older than ``LAST_SEEN_INTERVAL``."""
-    table = _table(AISandboxMachine)
+    table = model_table(AISandboxMachine)
     with database.engine.begin() as conn:
         conn.execute(
             update(table)
@@ -175,55 +192,84 @@ def _touch_last_seen(database: DB, machine_id: int, now: datetime) -> None:
         )
 
 
-def _authenticate(database: DB, public_id: str, presented_hash: str) -> dict[str, Any] | str:
-    """Check a presented credential against a machine row.
+def _lookup(database: Any, public_id: str, presented_hash: str) -> tuple[str, _Lookup | None]:
+    """Read-only first step of authentication.
 
-    Returns the machine context on success, or ``"unauthorized"`` or ``"revoked"``. A correct
-    credential for a revoked machine is ``"revoked"``. A wrong secret is always ``"unauthorized"``.
+    Returns ``("unauthorized", None)`` for a wrong or unknown secret or an expired credential,
+    ``("revoked", row)`` for a correct secret on a revoked machine, and ``("ok", row)`` otherwise.
+    A wrong secret is always ``unauthorized``, even on a revoked machine. Nothing is written.
     Synchronous: call it through ``asyncio.to_thread``.
     """
-    row = database(database.ai_sandbox_machines.public_id == public_id).select().first()
-    if row is None:
-        return "unauthorized"
-    current_match = hmac.compare_digest(presented_hash, row.credential_hash)
-    pending = row.pending_credential_hash
-    pending_match = pending is not None and hmac.compare_digest(presented_hash, pending)
-    if not (current_match or pending_match):
-        return "unauthorized"
+    raw = database(database.ai_sandbox_machines.public_id == public_id).select().first()
+    if raw is None:
+        return "unauthorized", None
+    row = _Lookup(
+        id=int(raw.id),
+        public_id=raw.public_id,
+        organization_id=int(raw.organization_id),
+        team_id=None if raw.team_id is None else int(raw.team_id),
+        credential_hash=raw.credential_hash,
+        pending_credential_hash=raw.pending_credential_hash,
+        credential_expires_at=raw.credential_expires_at,
+        revoked_at=raw.revoked_at,
+    )
+    matches_current = hmac.compare_digest(presented_hash, row.credential_hash)
+    matches_pending = row.pending_credential_hash is not None and hmac.compare_digest(
+        presented_hash, row.pending_credential_hash
+    )
+    if not (matches_current or matches_pending):
+        return "unauthorized", None
     if row.revoked_at is not None:
-        return "revoked"
+        return "revoked", row
+    if row.credential_expires_at <= datetime.utcnow():
+        return "unauthorized", None
+    return "ok", row
+
+
+def _commit_auth(database: Any, row: _Lookup, presented_hash: str) -> dict[str, Any] | str:
+    """Second step of authentication: promote if needed, then re-check the fresh row.
+
+    Re-reading after any promotion makes the result depend only on what is stored now, so a
+    racing winner, a revoke that lands in between, or a superseded credential each give the
+    right answer. Returns the machine context, or ``"unauthorized"`` or ``"revoked"``.
+    """
     now = datetime.utcnow()
-    if row.credential_expires_at <= now:
+    via_pending = row.pending_credential_hash is not None and hmac.compare_digest(
+        presented_hash, row.pending_credential_hash
+    )
+    if via_pending and not hmac.compare_digest(presented_hash, row.credential_hash):
+        _promote(database, row.id, presented_hash, now)
+    fresh = database(database.ai_sandbox_machines.id == row.id).select().first()
+    if fresh is None:
         return "unauthorized"
-    expires_at = row.credential_expires_at
-    via_pending = pending_match and not current_match
-    if via_pending:
-        if _promote(database, int(row.id), presented_hash, now):
-            expires_at = now + CREDENTIAL_LIFETIME
-        else:
-            # Lost the race: another request promoted this credential. Accept only if it did.
-            fresh = database(database.ai_sandbox_machines.id == row.id).select().first()
-            if fresh is None or not hmac.compare_digest(presented_hash, fresh.credential_hash):
-                return "unauthorized"
-            if fresh.revoked_at is not None:
-                return "revoked"
-            expires_at = fresh.credential_expires_at
-    _touch_last_seen(database, int(row.id), now)
+    matches_current = hmac.compare_digest(presented_hash, fresh.credential_hash)
+    matches_pending = fresh.pending_credential_hash is not None and hmac.compare_digest(
+        presented_hash, fresh.pending_credential_hash
+    )
+    if not (matches_current or matches_pending):
+        return "unauthorized"
+    if fresh.revoked_at is not None:
+        return "revoked"
+    if fresh.credential_expires_at <= now:
+        return "unauthorized"
+    _touch_last_seen(database, row.id, now)
     return {
-        "id": int(row.id),
-        "public_id": row.public_id,
-        "organization_id": int(row.organization_id),
-        "team_id": None if row.team_id is None else int(row.team_id),
-        "via_pending": via_pending,
-        "credential_expires_at": expires_at.isoformat(),
+        "id": int(fresh.id),
+        "public_id": fresh.public_id,
+        "organization_id": int(fresh.organization_id),
+        "team_id": None if fresh.team_id is None else int(fresh.team_id),
+        "credential_expires_at": fresh.credential_expires_at.isoformat(),
     }
 
 
 def require_machine(f: Any) -> Any:
-    """Authenticate a machine by its credential and set ``g.machine``.
+    """Authenticate a machine by its credential, then set ``g.machine``.
 
     ``g.machine`` is a plain mapping of the machine's identity. It never holds a hash, and this
-    decorator never sets ``g.user``. Flag off is 503 before anything else.
+    decorator never sets ``g.user``. The presented credential hash is passed to the route as the
+    ``presented_hash`` keyword, so the route can require the same credential at its write.
+    Order: flag (global), credential, revoked check, flag for the machine's organisation, then
+    any write.
     """
 
     @wraps(f)
@@ -232,22 +278,33 @@ def require_machine(f: Any) -> Any:
         if parsed is None:
             return _invalid_credential()
         public_id, presented_hash = parsed
+        database = require_db(db)
         try:
-            outcome = await asyncio.to_thread(_authenticate, _db(), public_id, presented_hash)
+            outcome, row = await asyncio.to_thread(_lookup, database, public_id, presented_hash)
         except SQLAlchemyError as exc:
             return machine_db_error(exc, "machine auth")
-        if outcome == "revoked":
-            return jsonify({"error": "Machine revoked"}), 410
-        if outcome == "unauthorized":
+        if outcome == "unauthorized" or row is None:
             return _invalid_credential()
-        g.machine = outcome
-        return await f(*args, **kwargs)
+        if outcome == "revoked":
+            return _machine_revoked()
+        if not await _flag_enabled(str(row.organization_id)):
+            return _feature_disabled()
+        try:
+            machine = await asyncio.to_thread(_commit_auth, database, row, presented_hash)
+        except SQLAlchemyError as exc:
+            return machine_db_error(exc, "machine auth")
+        if machine == "revoked":
+            return _machine_revoked()
+        if machine == "unauthorized":
+            return _invalid_credential()
+        g.machine = machine
+        return await f(*args, presented_hash=presented_hash, **kwargs)
 
     return _agent_enabled(decorated_function)
 
 
 def _claim_and_enroll(
-    database: DB,
+    database: Any,
     token_hash: str,
     fields: dict[str, str],
     now: datetime,
@@ -257,8 +314,8 @@ def _claim_and_enroll(
     Returns None when the token is not usable. Any failure after the claim rolls the claim back,
     so the token stays unused. The machine takes the token's organisation and team.
     """
-    tokens = _table(AISandboxEnrollmentToken)
-    machines = _table(AISandboxMachine)
+    tokens = model_table(AISandboxEnrollmentToken)
+    machines = model_table(AISandboxMachine)
     teams = database.metadata.tables["teams"]
     with database.engine.begin() as conn:
         claim = conn.execute(
@@ -335,7 +392,7 @@ async def enroll() -> tuple:
         return _invalid_enrollment()
     try:
         result = await asyncio.to_thread(
-            _claim_and_enroll, _db(), token_hash, fields, datetime.utcnow()
+            _claim_and_enroll, require_db(db), token_hash, fields, datetime.utcnow()
         )
     except _RefusedError as exc:
         return jsonify({"error": exc.message}), exc.status
@@ -348,32 +405,59 @@ async def enroll() -> tuple:
 
 @ai_sandbox_agent_bp.route("/credential/rotate", methods=["POST"])
 @require_machine
-async def rotate_credential() -> tuple:
-    """Issue a pending credential, or confirm a promotion when the caller used the pending one."""
+async def rotate_credential(presented_hash: str) -> tuple:
+    """Issue a pending credential. The presented credential is the one that must still be current.
+
+    A caller that presented its pending credential has just promoted it, so this call stores the
+    next pending credential as well. ``activate_by`` is the current credential's expiry, after
+    which an unused pending credential is refused.
+    """
     machine = g.machine
-    if machine["via_pending"]:
-        return _secret_response(
-            {"expires_at": machine["credential_expires_at"], "promoted": True}, 200
-        )
     credential, credential_hash = new_machine_credential(machine["public_id"])
-    database = _db()
     try:
-        stored = await asyncio.to_thread(_store_pending, database, machine["id"], credential_hash)
+        stored = await asyncio.to_thread(
+            _store_pending, require_db(db), machine["id"], presented_hash, credential_hash
+        )
     except SQLAlchemyError as exc:
         return machine_db_error(exc, "credential rotate")
-    if not stored:
-        return jsonify({"error": "Machine revoked"}), 410
+    if stored == "revoked":
+        return _machine_revoked()
+    if stored == "superseded":
+        return _invalid_credential()
     expires_at = datetime.utcnow() + CREDENTIAL_LIFETIME
-    return _secret_response({"credential": credential, "expires_at": expires_at.isoformat()}, 200)
+    return _secret_response(
+        {
+            "credential": credential,
+            "expires_at": expires_at.isoformat(),
+            "activate_by": machine["credential_expires_at"],
+        },
+        200,
+    )
 
 
-def _store_pending(database: DB, machine_id: int, credential_hash: str) -> bool:
-    """Record a new pending credential hash for a machine that is not revoked."""
-    table = _table(AISandboxMachine)
+def _store_pending(
+    database: Any, machine_id: int, presented_hash: str, credential_hash: str
+) -> str:
+    """Record a pending credential hash, only while the presented credential is still current.
+
+    Returns ``"stored"``, ``"revoked"`` or ``"superseded"``. The WHERE clause names the presented
+    hash, so a credential that a promotion has replaced cannot mint a new pending one. The
+    re-read runs in the same transaction, so the answer matches the state that refused the write.
+    """
+    table = model_table(AISandboxMachine)
     with database.engine.begin() as conn:
         result = conn.execute(
             update(table)
-            .where(table.c.id == machine_id, table.c.revoked_at.is_(None))
+            .where(
+                table.c.id == machine_id,
+                table.c.revoked_at.is_(None),
+                table.c.credential_hash == presented_hash,
+            )
             .values(pending_credential_hash=credential_hash)
         )
-    return result.rowcount == 1
+        if result.rowcount == 1:
+            return "stored"
+        state = conn.execute(select(table.c.revoked_at).where(table.c.id == machine_id)).first()
+    if state is not None and state.revoked_at is not None:
+        return "revoked"
+    return "superseded"

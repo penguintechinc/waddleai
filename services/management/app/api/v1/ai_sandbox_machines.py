@@ -14,12 +14,11 @@ import asyncio
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 from penguin_dal.db import DB
 from quart import jsonify, request
-from sqlalchemy import Table, insert, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import insert, update
 
 from shared.ai_sandbox.credentials import new_enrollment_token
 from shared.auth.permissions import Permission
@@ -31,15 +30,18 @@ from ._ai_sandbox_common import (
     bad_field,
     caller_id,
     is_platform_admin,
-    machine_db_error,
+    machine_db_errors,
+    model_table,
     org_exists,
     org_filter,
     query_int,
     require_ai_sandbox_enabled,
+    require_db,
     strict_int,
     strict_int_range,
     strict_text,
     team_in_org,
+    team_visible,
 )
 from ._pagination import PageRequest
 from .ai_sandbox_policies import ai_sandbox_bp
@@ -51,18 +53,6 @@ _MAX_TOKEN_HOURS = 168
 #: A machine with no contact for this long is stale. Active means seen within the window.
 STALE_AFTER = timedelta(minutes=15)
 _MACHINE_STATUSES = ("active", "stale", "revoked")
-
-
-def _table(model: type) -> Table:
-    """The SQLAlchemy ``Table`` behind a model, typed for Core statements."""
-    return cast(Table, model.__table__)  # type: ignore[attr-defined]
-
-
-def _db() -> DB:
-    """Return the process-wide penguin-dal handle, narrowed away from ``None``."""
-    if db is None:
-        raise RuntimeError("database not initialized")
-    return db
 
 
 def _ok(data: Any, status: int = 200, meta: dict[str, Any] | None = None) -> tuple[Any, int]:
@@ -131,7 +121,7 @@ def _insert_token(
     values: dict[str, Any],
 ) -> int:
     """Insert one enrollment token row and return its id."""
-    table = _table(AISandboxEnrollmentToken)
+    table = model_table(AISandboxEnrollmentToken)
     with database.engine.begin() as conn:
         result = conn.execute(insert(table).values(**values))
         return int(result.inserted_primary_key[0])
@@ -141,6 +131,7 @@ def _insert_token(
 @require_auth
 @require_scope(Permission.AI_SANDBOX_MACHINE_WRITE)
 @require_ai_sandbox_enabled
+@machine_db_errors
 async def create_enrollment_token() -> tuple:
     """Issue a single-use enrollment token. The token is shown in this response only."""
     body = await request.get_json(silent=True)
@@ -155,18 +146,18 @@ async def create_enrollment_token() -> tuple:
         body_org = strict_int("organization_id", body.get("organization_id"), 1)
     except BadFieldError as exc:
         return bad_field(exc.name)
+    # Same rule as the policy routes: a non-admin's body organisation is ignored, and a platform
+    # admin who omits it is refused with the policy route's 400 body.
+    org_id: int | None
     if is_platform_admin():
         if body_org is None:
-            return bad_field("organization_id")
+            return jsonify({"error": "organization_id is required"}), 400
         org_id = body_org
     else:
-        scope_org = org_filter()
-        if scope_org is None:
+        org_id = org_filter()
+        if org_id is None:
             return _NOT_FOUND
-        if body_org is not None and body_org != scope_org:
-            return _NOT_FOUND
-        org_id = scope_org
-    database = _db()
+    database = require_db(db)
     if not await asyncio.to_thread(org_exists, database, org_id):
         return _NOT_FOUND
     if team_id is not None and not await asyncio.to_thread(team_in_org, database, team_id, org_id):
@@ -186,21 +177,21 @@ async def create_enrollment_token() -> tuple:
         "revoked_at": None,
         "created_at": now,
     }
-    try:
-        token_id = await asyncio.to_thread(_insert_token, database, values)
-    except SQLAlchemyError as exc:
-        return machine_db_error(exc, "enrollment token create")
+    token_id = await asyncio.to_thread(_insert_token, database, values)
     data = _token_out(SimpleNamespace(**values, id=token_id), now) | {"token": token}
-    return _ok(data, 201)
+    response, status = _ok(data, 201)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
 
 
 @ai_sandbox_bp.route("/enrollment-tokens", methods=["GET"])
 @require_auth
 @require_scope(Permission.AI_SANDBOX_MACHINE_WRITE)
 @require_ai_sandbox_enabled
+@machine_db_errors
 async def list_enrollment_tokens() -> tuple:
     """List enrollment tokens, paginated. Never a token or a hash."""
-    database = _db()
+    database = require_db(db)
     org_id = org_filter()
     table = database.ai_sandbox_enrollment_tokens
     query = table.id > 0 if org_id is None else table.organization_id == org_id
@@ -223,9 +214,10 @@ async def list_enrollment_tokens() -> tuple:
 @require_auth
 @require_scope(Permission.AI_SANDBOX_MACHINE_WRITE)
 @require_ai_sandbox_enabled
+@machine_db_errors
 async def revoke_enrollment_token(token_id: int) -> tuple:
     """Revoke an enrollment token. Repeating the call is harmless."""
-    database = _db()
+    database = require_db(db)
     org_id = org_filter()
     found = await asyncio.to_thread(_revoke_token, database, token_id, org_id)
     if not found:
@@ -241,7 +233,7 @@ def _revoke_token(database: DB, token_id: int, org_id: int | None) -> bool:
         scope = scope & (table.organization_id == org_id)
     if database(scope).select().first() is None:
         return False
-    core = _table(AISandboxEnrollmentToken)
+    core = model_table(AISandboxEnrollmentToken)
     with database.engine.begin() as conn:
         conn.execute(
             update(core)
@@ -294,6 +286,7 @@ def _machine_filter(
 @require_auth
 @require_scope(Permission.AI_SANDBOX_READ)
 @require_ai_sandbox_enabled
+@machine_db_errors
 async def list_machines() -> tuple:
     """List machines, paginated, filtered by ``team_id`` and ``status``."""
     try:
@@ -301,8 +294,10 @@ async def list_machines() -> tuple:
         status = _status_arg()
     except BadFieldError as exc:
         return bad_field(exc.name)
-    database = _db()
+    database = require_db(db)
     org_id = org_filter()
+    if team_id is not None and not await asyncio.to_thread(team_visible, database, team_id, org_id):
+        return _NOT_FOUND
     now = datetime.utcnow()
     query = _machine_filter(database, org_id, team_id, status, now)
     page = PageRequest.from_request()
@@ -320,10 +315,11 @@ async def list_machines() -> tuple:
 @require_auth
 @require_scope(Permission.AI_SANDBOX_MACHINE_WRITE)
 @require_ai_sandbox_enabled
+@machine_db_errors
 async def revoke_machine(machine_id: uuid.UUID) -> tuple:
     """Revoke a machine. Its credentials stop working at once, with 410. Idempotent."""
     public_id = str(machine_id)
-    database = _db()
+    database = require_db(db)
     org_id = org_filter()
     found = await asyncio.to_thread(_revoke_machine, database, public_id, org_id)
     if not found:
@@ -340,7 +336,7 @@ def _revoke_machine(database: DB, public_id: str, org_id: int | None) -> bool:
     row = database(scope).select().first()
     if row is None:
         return False
-    core = _table(AISandboxMachine)
+    core = model_table(AISandboxMachine)
     with database.engine.begin() as conn:
         conn.execute(
             update(core)

@@ -138,21 +138,73 @@ async def test_admin_names_the_organisation(real_db_client, team_headers, team_w
     admin = team_headers("boss")
     missing = await _create_token(real_db_client, admin, {"label": "x"})
     assert missing.status_code == 400
+    assert await missing.get_json() == {"error": "organization_id is required"}
     ok = await _create_token(real_db_client, admin, {"label": "x", "organization_id": w.org["b"]})
     assert ok.status_code == 201
     assert (await ok.get_json())["data"]["organization_id"] == w.org["b"]
 
 
-async def test_non_admin_foreign_organisation_is_404(
+async def test_non_admin_body_organisation_is_ignored(
     real_db_client, rm_headers, team_world
 ) -> None:
-    """A non-admin naming another organisation gets the 404 used for foreign ids."""
+    """A non-admin's body organisation is ignored: the token takes the caller's own org."""
     w = team_world
     resp = await _create_token(
         real_db_client, rm_headers(org="a"), {"label": "x", "organization_id": w.org["b"]}
     )
-    assert resp.status_code == 404
-    assert _rows(w, "ai_sandbox_enrollment_tokens") == []
+    assert resp.status_code == 201
+    assert (await resp.get_json())["data"]["organization_id"] == w.org["a"]
+    rows = _rows(w, "ai_sandbox_enrollment_tokens")
+    assert [r["organization_id"] for r in rows] == [w.org["a"]]
+
+
+async def test_token_response_is_not_cached(real_db_client, rm_headers, team_world) -> None:
+    """The response that carries an enrollment token is marked no-store."""
+    resp = await _create_token(real_db_client, rm_headers(org="a"), {"label": "x"})
+    assert resp.status_code == 201
+    assert resp.headers["Cache-Control"] == "no-store"
+
+
+async def test_machine_list_foreign_or_unknown_team_is_404(
+    real_db_client, rm_headers, team_world
+) -> None:
+    """A team filter naming a foreign or unknown team is 404, the same body for both."""
+    w = team_world
+    foreign = await real_db_client.get(
+        f"{_MACHINES}?team_id={w.t['b1']}", headers=rm_headers(org="a")
+    )
+    unknown = await real_db_client.get(f"{_MACHINES}?team_id=99999", headers=rm_headers(org="a"))
+    admin_unknown = await real_db_client.get(f"{_MACHINES}?team_id=99999", headers=rm_headers())
+    assert foreign.status_code == unknown.status_code == admin_unknown.status_code == 404
+    assert await foreign.get_data() == await unknown.get_data() == await admin_unknown.get_data()
+    own = await real_db_client.get(f"{_MACHINES}?team_id={w.t['a1']}", headers=rm_headers(org="a"))
+    assert own.status_code == 200
+
+
+async def test_database_errors_on_machine_routes_map_to_the_envelope(
+    real_db_client, rm_headers, team_world, monkeypatch
+) -> None:
+    """A driver failure on a machine route answers the fixed 503 body, with no driver text."""
+    from sqlalchemy.exc import OperationalError
+
+    from services.management.app.api.v1 import ai_sandbox_machines as machines
+
+    def _boom(*_args, **_kwargs):
+        raise OperationalError("SELECT secret_sql", {}, Exception("driver says secret"))
+
+    monkeypatch.setattr(machines, "_revoke_machine", _boom)
+    monkeypatch.setattr(machines, "_revoke_token", _boom)
+    monkeypatch.setattr(machines, "team_in_org", _boom)
+    headers = rm_headers(org="a")
+    revoke_machine = await real_db_client.post(
+        f"{_MACHINES}/{_UNKNOWN_UUID}/revoke", headers=headers
+    )
+    revoke_token = await real_db_client.delete(f"{_TOKENS}/1", headers=headers)
+    create = await _create_token(real_db_client, headers, {"label": "x", "team_id": 1})
+    for resp in (revoke_machine, revoke_token, create):
+        assert resp.status_code == 503
+        body = await resp.get_data()
+        assert b"secret" not in body
 
 
 async def test_token_list_is_tenant_scoped(real_db_client, rm_headers, team_headers) -> None:
