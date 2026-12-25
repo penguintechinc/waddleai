@@ -9,12 +9,14 @@ import asyncio
 import json
 import logging
 import re
+import traceback
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
 from penguin_dal.db import DB
 from quart import g, jsonify, request
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
 from shared.auth.permissions import Permission
@@ -201,29 +203,82 @@ def org_filter() -> int | None:
     return org_id
 
 
-def load_layers(database: DB, org_id: int, team_id: int | None) -> list[SandboxPolicy]:
-    """Parse the stored policies that apply to a scope, most general first.
+def load_keyed_layers(
+    database: DB, org_id: int, team_id: int | None
+) -> list[tuple[str, SandboxPolicy]]:
+    """Parse the stored policies that apply to a scope, most general first, keyed by scope key.
 
-    Returns the parsed policies for the global, org and (when ``team_id`` is given) team scopes
-    that have a row. A scope without a row is left out, so its fields stay unset. A row that no
-    longer parses raises ``StoredPolicyError``; the layer is never skipped. Synchronous: call it
-    through ``asyncio.to_thread``.
+    Each row is read exactly once. A scope without a row is left out, so its fields stay unset.
+    A row that no longer parses raises ``StoredPolicyError``; the layer is never skipped.
+    Synchronous: call it through ``asyncio.to_thread``.
     """
     keys = [GLOBAL_SCOPE_KEY, org_scope_key(org_id)]
     if team_id is not None:
         keys.append(team_scope_key(team_id))
-    layers: list[SandboxPolicy] = []
+    layers: list[tuple[str, SandboxPolicy]] = []
     for key in keys:
         row = find_policy(database, key)
         if row is None:
             continue
         try:
-            layers.append(parse_policy(row_document(row)))
+            layers.append((key, parse_policy(row_document(row))))
         except (PolicyError, ValueError) as exc:
             path = getattr(exc, "path", "") or "document"
             logger.error("stored ai sandbox policy invalid: scope_key=%s field=%s", key, path)
             raise StoredPolicyError(key, path) from None
     return layers
+
+
+def load_layers(database: DB, org_id: int, team_id: int | None) -> list[SandboxPolicy]:
+    """The parsed policies from ``load_keyed_layers``, without their scope keys."""
+    return [policy for _, policy in load_keyed_layers(database, org_id, team_id)]
+
+
+_EXPECTED_CONFLICT_SQLSTATES = frozenset({"23505", "23503"})  # unique_violation, foreign_key
+_EXPECTED_CONFLICT_TEXT = ("UNIQUE constraint failed", "FOREIGN KEY constraint failed")
+
+
+def _is_expected_conflict(exc: IntegrityError) -> bool:
+    """True for the unique or foreign-key conflicts a write can legitimately hit.
+
+    The driver's text is matched but never logged or returned.
+    """
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if code in _EXPECTED_CONFLICT_SQLSTATES:
+        return True
+    text = str(orig) if orig is not None else ""
+    return any(marker in text for marker in _EXPECTED_CONFLICT_TEXT)
+
+
+def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
+    """Map a database failure to ``(status, fixed message)`` for a policy write or delete.
+
+    409 only for an expected unique or foreign-key conflict. 503 for an operational outage.
+    Anything else, including an unexpected integrity failure, is 500. The message is fixed.
+
+    The log line carries the action, the status, the exception class and the last three stack
+    frames as file:line:function. It never carries the exception text: SQLAlchemy embeds the
+    bound parameters, which include the submitted document.
+    """
+    if isinstance(exc, IntegrityError) and _is_expected_conflict(exc):
+        status, message = 409, "Revision conflict; reload the policy and retry"
+    elif isinstance(exc, OperationalError):
+        status, message = 503, "Policy store unavailable"
+    else:
+        status, message = 500, "Policy store error"
+    frames = [
+        f"{fs.filename}:{fs.lineno}:{fs.name}"
+        for fs in traceback.extract_tb(exc.__traceback__)[-3:]
+    ]
+    logger.error(
+        "ai_sandbox %s failed: status=%d class=%s frames=%s",
+        action,
+        status,
+        type(exc).__name__,
+        " <- ".join(frames),
+    )
+    return status, message
 
 
 def _is_unset(value: object, attr: str) -> bool:

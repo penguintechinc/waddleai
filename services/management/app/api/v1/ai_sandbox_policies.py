@@ -22,7 +22,7 @@ from penguin_dal.db import DB
 from quart import Blueprint, jsonify
 from quart_schema import validate_request
 from sqlalchemy import Table, delete, insert, select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from shared.ai_sandbox import (
     PolicyError,
@@ -43,9 +43,10 @@ from ._ai_sandbox_common import (
     NoOrganisationError,
     StoredPolicyError,
     caller_id,
+    classify_db_error,
     is_platform_admin,
     limit_policy_body,
-    load_layers,
+    load_keyed_layers,
     org_filter,
     org_scope_key,
     query_int,
@@ -158,6 +159,24 @@ def _team_in_org(database: DB, team_id: int, org_id: int) -> bool:
     """True when ``team_id`` exists and belongs to ``org_id``."""
     team = database(database.teams.id == team_id).select().first()
     return team is not None and team.organization_id == org_id
+
+
+def _scope_mismatch(scope_type: str, body_org: int | None, body_team: int | None) -> str | None:
+    """The name of the scope field that disagrees with ``scope_type``, or None when they agree.
+
+    A global policy takes neither id, an org policy takes no team, and a team policy needs one.
+    """
+    if scope_type == "global":
+        if body_org is not None:
+            return "organization_id"
+        if body_team is not None:
+            return "team_id"
+    elif scope_type == "org":
+        if body_team is not None:
+            return "team_id"
+    elif body_team is None:
+        return "team_id"
+    return None
 
 
 def _org_exists(database: DB, org_id: int) -> bool:
@@ -347,13 +366,9 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
         return _bad_field(exc.name)
 
     # Scope fields must match the scope type. A mismatch is refused, never silently applied.
-    fields_match = {
-        "global": body_org is None and body_team is None,
-        "org": body_team is None,
-        "team": body_team is not None,
-    }[data.scope_type]
-    if not fields_match:
-        return _bad_field("scope_type")
+    mismatch = _scope_mismatch(data.scope_type, body_org, body_team)
+    if mismatch is not None:
+        return _bad_field(mismatch)
 
     try:
         await asyncio.to_thread(parse_policy, data.document)
@@ -386,9 +401,8 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
             if not exists:
                 return _NOT_FOUND
         else:
-            if body_team is None:
-                return _bad_field("team_id")
-            team_id = body_team
+            # _scope_mismatch already refused a team scope without team_id, so this id is set.
+            team_id = cast(int, body_team)
             scope_key = team_scope_key(team_id)
             in_org = await asyncio.to_thread(_team_in_org, database, team_id, org_id)
             if not in_org:
@@ -406,11 +420,9 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
             expected_revision=expected_revision,
             actor=caller_id(),
         )
-    except IntegrityError:
-        return jsonify({"error": "Revision conflict; reload the policy and retry"}), 409
     except SQLAlchemyError as exc:
-        logger.error("ai_sandbox policy write failed: %s", type(exc).__name__)
-        return jsonify({"error": "Policy store unavailable"}), 503
+        status, message = classify_db_error(exc, "policy write")
+        return jsonify({"error": message}), status
 
     if status == 409 or policy is None:
         return jsonify({"error": "Revision conflict; reload the policy and retry"}), 409
@@ -450,8 +462,8 @@ async def delete_policy(policy_id: int) -> tuple:
     try:
         deleted = await asyncio.to_thread(_delete_policy, database, row, caller_id())
     except SQLAlchemyError as exc:
-        logger.error("ai_sandbox policy delete failed: %s", type(exc).__name__)
-        return jsonify({"error": "Policy store unavailable"}), 503
+        status, message = classify_db_error(exc, "policy delete")
+        return jsonify({"error": message}), status
     if not deleted:
         return jsonify({"error": "Revision conflict; reload the policy and retry"}), 409
     return (
@@ -546,8 +558,10 @@ async def effective_policy() -> tuple:
             return None
         if team_id is not None and not _team_in_org(database, team_id, org):
             return None
-        layers = load_layers(database, org, team_id)
-        org_layers = layers if team_id is None else load_layers(database, org, None)
+        keyed = load_keyed_layers(database, org, team_id)
+        layers = [policy for _, policy in keyed]
+        org_keys = {GLOBAL_SCOPE_KEY, org_scope_key(org)}
+        org_layers = [policy for key, policy in keyed if key in org_keys]
         document = effective_document(merge_policies(layers))
         return {
             "document": document,
