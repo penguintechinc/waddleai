@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from shared.ai_sandbox.document import (
@@ -13,17 +15,17 @@ from shared.ai_sandbox.document import (
 from shared.ai_sandbox.merge import merge_policies
 
 
-def ep(host: str, *bins: str, port: int = 443, private: bool = False) -> dict[str, object]:
+def ep(host: str, *bins: str, port: int = 443, private: bool = False) -> dict[str, Any]:
     """Build a raw endpoint dict for a layer."""
     return {"host": host, "port": port, "binaries": list(bins), "allow_private": private}
 
 
-def merged(*docs: dict[str, object]) -> dict[str, object]:
+def merged(*docs: dict[str, object]) -> dict[str, Any]:
     """Merge the given layers and return the effective document."""
     return effective_document(merge_policies([parse_policy({"version": 1, **d}) for d in docs]))
 
 
-def net(*eps: dict[str, object]) -> dict[str, object]:
+def net(*eps: dict[str, object]) -> dict[str, Any]:
     """Wrap endpoints in a network section."""
     return {"network": {"endpoints": list(eps)}}
 
@@ -191,7 +193,7 @@ def test_policy_etag_ignores_key_order() -> None:
 
 def test_merge_is_associative() -> None:
     """Merging three layers flat equals merging them pairwise."""
-    docs = [
+    docs: list[dict[str, Any]] = [
         {"credentials": ["x", "y"], "resources": {"cpus": 4}},
         {"network": {"endpoints": [ep("*.a.com"), ep("b.com", "/usr/bin/git")]}},
         {"network": {"endpoints": [ep("api.a.com", private=True)]}, "credentials": ["x"]},
@@ -202,7 +204,7 @@ def test_merge_is_associative() -> None:
     assert flat == nested
 
 
-def _doc(**sections: object) -> dict[str, object]:
+def _doc(**sections: object) -> dict[str, Any]:
     """Build a version-1 document with the given sections."""
     return {"version": 1, **sections}
 

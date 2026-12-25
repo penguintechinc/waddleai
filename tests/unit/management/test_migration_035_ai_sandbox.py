@@ -123,7 +123,7 @@ def _type_key(col_type: sa.types.TypeEngine) -> tuple[str, int | None]:
 def _model_columns(table: str) -> dict[str, tuple[bool, tuple[str, int | None]]]:
     """Map column name to (expected nullable, normalised type) from the ORM model."""
     return {
-        c.name: (c.nullable and not c.primary_key, _type_key(c.type))
+        c.name: (bool(c.nullable) and not c.primary_key, _type_key(c.type))
         for c in Base.metadata.tables[table].columns
     }
 
@@ -193,8 +193,8 @@ def test_binary_path_is_1024_characters_in_model_and_migration(scratch) -> None:
     got_type = {
         c["name"]: c["type"] for c in sa.inspect(_fresh(url)).get_columns("ai_sandbox_audit_events")
     }["binary_path"]
-    assert model_type.length == 1024
-    assert got_type.length == 1024
+    assert isinstance(model_type, sa.String) and model_type.length == 1024
+    assert isinstance(got_type, sa.String) and got_type.length == 1024
 
 
 @pytest.mark.parametrize("table", _TABLES)

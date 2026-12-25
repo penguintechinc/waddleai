@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
@@ -25,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 
 def guard_driver_errors[**P, T](
-    method: Callable[P, Awaitable[T]],
-) -> Callable[P, Awaitable[T]]:
+    method: Callable[P, Coroutine[Any, Any, T]],
+) -> Callable[P, Coroutine[Any, Any, T]]:
     """Turn a driver failure in a public adapter method into a fixed, safe error.
 
     The driver's text and the SQL never leave the process: they can quote row values. Only the

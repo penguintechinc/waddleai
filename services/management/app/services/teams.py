@@ -142,7 +142,10 @@ def update_team(database: DB, team: Any, *, name: object | None, enabled: bool |
 
 def _live_machine_count(conn: Any, team_id: int) -> int:
     """Count ``team_id``'s machines that are not revoked, on the caller's connection."""
-    machines = AISandboxMachine.__table__
+    # Local import: the API package's __init__ imports the route modules, which import this one.
+    from ..api.v1._ai_sandbox_common import model_table
+
+    machines = model_table(AISandboxMachine)
     query = select(func.count()).select_from(machines).where(
         machines.c.team_id == team_id, machines.c.revoked_at.is_(None)
     )  # fmt: skip
@@ -172,20 +175,23 @@ def _unbind_sandbox_for_team(conn: Any, team_id: int, changed_by: int | None) ->
     Core rather than the DAL.
     """
     _refuse_while_machines_live(conn, team_id)
-    tokens = AISandboxEnrollmentToken.__table__
+    # Local import: the API package's __init__ imports the route modules, which import this one.
+    from ..api.v1._ai_sandbox_common import model_table
+
+    tokens = model_table(AISandboxEnrollmentToken)
     conn.execute(delete(tokens).where(tokens.c.team_id == team_id))
     _refuse_while_machines_live(conn, team_id)
-    machines = AISandboxMachine.__table__
+    machines = model_table(AISandboxMachine)
     conn.execute(
         update(machines)
         .where(machines.c.team_id == team_id, machines.c.revoked_at.is_not(None))
         .values(team_id=None)
     )
-    policies = AISandboxPolicy.__table__
+    policies = model_table(AISandboxPolicy)
     policy = conn.execute(select(policies).where(policies.c.team_id == team_id)).mappings().first()
     if policy is None:
         return
-    revisions = AISandboxPolicyRevision.__table__
+    revisions = model_table(AISandboxPolicyRevision)
     conn.execute(
         insert(revisions).values(
             policy_id=policy["id"],
