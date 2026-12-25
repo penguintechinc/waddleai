@@ -297,7 +297,11 @@ def strict_text(name: str, value: object, max_len: int) -> str:
     if type(value) is not str:
         raise BadFieldError(name)
     trimmed = value.strip()
-    if not trimmed or len(trimmed) > max_len or UNSAFE_CHARS_RE.search(trimmed):
+    if (
+        not trimmed.strip("\u200c\u200d")
+        or len(trimmed) > max_len
+        or UNSAFE_CHARS_RE.search(trimmed)
+    ):
         raise BadFieldError(name)
     try:
         trimmed.encode("utf-8")

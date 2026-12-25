@@ -461,6 +461,16 @@ async def enroll() -> tuple:
         return _feature_disabled()
     if token_hash is None or org_id is None:
         return _enroll_failure()
+    # Decided before the body is read, so no body (bad or over-cap) from a spent, expired or
+    # revoked token escapes the limit.
+    try:
+        claimable = await asyncio.to_thread(
+            _token_claimable, database, token_hash, datetime.utcnow()
+        )
+    except SQLAlchemyError as exc:
+        return machine_db_error(exc, "enrollment")
+    if not claimable:
+        return _enroll_failure()
     body, refusal = await _read_json_object()
     fields: dict[str, str] = {}
     if body is not None:
@@ -473,15 +483,7 @@ async def enroll() -> tuple:
         except BadFieldError as exc:
             refusal = bad_field(exc.name)
     if refusal is not None:
-        # A bad body names its field only for a token that could still be claimed. Otherwise it
-        # is a failed claim, so it spends the same bucket as a bad token.
-        try:
-            claimable = await asyncio.to_thread(
-                _token_claimable, database, token_hash, datetime.utcnow()
-            )
-        except SQLAlchemyError as exc:
-            return machine_db_error(exc, "enrollment")
-        return refusal if claimable else _enroll_failure()
+        return refusal
     try:
         result = await asyncio.to_thread(
             _claim_and_enroll, database, token_hash, fields, datetime.utcnow()

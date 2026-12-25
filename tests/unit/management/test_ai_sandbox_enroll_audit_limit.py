@@ -135,3 +135,17 @@ async def test_unusable_token_with_bad_body_is_limited(
         (await _enroll_with(real_db_client, token, _bad_body())).status_code for _ in range(3)
     ]
     assert statuses == [401, 401, 429]
+
+
+@pytest.mark.parametrize("state", ["used", "expired", "revoked"])
+async def test_unusable_token_with_oversized_body_is_limited(
+    real_db_client, rm_headers, team_world, state
+) -> None:
+    """A token that cannot be claimed never gets its body read: 401, then 429, not 413."""
+    reset_enroll_rate_limiter(_tight_limiter())
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    _set_token_state(team_world, token, state)
+    statuses = [
+        (await _enroll_with(real_db_client, token, _oversized_body())).status_code for _ in range(3)
+    ]
+    assert statuses == [401, 401, 429]

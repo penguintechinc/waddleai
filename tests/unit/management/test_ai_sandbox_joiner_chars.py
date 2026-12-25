@@ -116,3 +116,13 @@ async def test_enrollment_label_with_joiner_is_accepted(
     """An enrollment token label with a ZWJ is accepted when the token is created."""
     token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"), label="ਪੰਜਾਬੀ\u200dਸ")
     assert token
+
+
+async def test_enroll_name_of_only_joiners_is_refused(
+    real_db_client, rm_headers, team_world
+) -> None:
+    """A name made only of joiners would display blank, so it is refused, naming the field."""
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    resp = await _enroll(real_db_client, token, name="\u200c\u200d")
+    assert resp.status_code == 400
+    assert (await resp.get_json())["field"] == "name"
