@@ -56,6 +56,11 @@ team documents in that order. Merging only tightens:
 - A field that is **unset** at a scope means that scope sets no limit for the field. It does not
   block anything. Unset is the identity value for the merge.
 
+Filesystem paths: `deny` always wins. Between `read_only` and `read_write`, the deepest matching
+path wins, and `read_only` wins for the same path. A scope that sets only `read_only` does not stop
+a lower scope from adding `read_write` below or beside it. To set a read-only ceiling, also set
+`read_write` (`[]` is valid).
+
 Network endpoint rules have one special case. An endpoint rule with an **empty `binaries`
 list** matches any program. When one side of an endpoint merge has an empty `binaries` list, the
 other side's list is used. When both sides name programs, only the programs in both lists remain.
