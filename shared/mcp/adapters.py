@@ -1324,12 +1324,31 @@ class DbHubAdminService(_DbHelperMixin):
         if referenced:
             raise ValueError(_AI_SANDBOX_DELETE_REFUSED.format(what=what))
 
-    async def _execute_delete(self, sql: str, params: dict[str, Any], what: str) -> int:
-        """Run a delete. A key conflict becomes a plain refusal, never driver text."""
+    async def _execute_delete(
+        self,
+        sql: str,
+        params: dict[str, Any],
+        what: str,
+        *,
+        org_id: int | None = None,
+        team_id: int | None = None,
+    ) -> int:
+        """Run a delete. A key conflict becomes a plain refusal, never driver text.
+
+        The AI sandbox message is used only when the guard really finds rows. Any other conflict
+        is a generic refusal, so the message never claims sandbox rows that were not found.
+        """
         try:
             return await self._execute(sql, params)
         except IntegrityError:
-            raise ValueError(_AI_SANDBOX_DELETE_REFUSED.format(what=what)) from None
+            referenced = await asyncio.to_thread(
+                ai_sandbox_refs_exist, self._engine, org_id=org_id, team_id=team_id
+            )
+            if referenced:
+                raise ValueError(_AI_SANDBOX_DELETE_REFUSED.format(what=what)) from None
+            raise ValueError(
+                f"{what} is still referenced by other records; nothing was deleted"
+            ) from None
 
     async def manage_organization(
         self,
@@ -1371,6 +1390,7 @@ class DbHubAdminService(_DbHelperMixin):
                     "DELETE FROM organizations WHERE id = :org_id",
                     {"org_id": org_id},
                     "organization",
+                    org_id=org_id,
                 )
             return {"status": action, "org_id": org_id, "affected": count}
         if action == "update":
@@ -1425,7 +1445,7 @@ class DbHubAdminService(_DbHelperMixin):
         if action == "delete":
             await self._guard_ai_sandbox_delete("team", team_id=team_id)
             count = await self._execute_delete(
-                "DELETE FROM teams WHERE id = :tid", {"tid": team_id}, "team"
+                "DELETE FROM teams WHERE id = :tid", {"tid": team_id}, "team", team_id=team_id
             )
             return {"status": "deleted", "team_id": team_id, "affected": count}
         if action == "update":

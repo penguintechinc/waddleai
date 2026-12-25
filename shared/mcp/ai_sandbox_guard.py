@@ -6,13 +6,45 @@ install that never migrated them, so a missing table simply has no references.
 
 from __future__ import annotations
 
-import sqlalchemy as sa
+import functools
+import logging
+from collections.abc import Awaitable, Callable
 
+import sqlalchemy as sa
+from sqlalchemy.exc import SQLAlchemyError
+
+from shared.ai_sandbox import is_expected_conflict
+from shared.mcp.ai_sandbox_errors import AiSandboxConflictError
 from shared.mcp.ai_sandbox_tables import (
     ai_sandbox_enrollment_tokens,
     ai_sandbox_machines,
     ai_sandbox_policies,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def guard_driver_errors[**P, T](
+    method: Callable[P, Awaitable[T]],
+) -> Callable[P, Awaitable[T]]:
+    """Turn a driver failure in a public adapter method into a fixed, safe error.
+
+    The driver's text and the SQL never leave the process: they can quote row values. Only the
+    exception class name is logged. An expected unique or foreign-key conflict becomes a conflict
+    error. Anything else becomes a generic store error.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return await method(*args, **kwargs)
+        except SQLAlchemyError as exc:
+            logger.error("ai sandbox %s failed: %s", method.__name__, type(exc).__name__)
+            if is_expected_conflict(exc):
+                raise AiSandboxConflictError("request conflicts with stored data") from None
+            raise RuntimeError("ai sandbox store unavailable") from None
+
+    return wrapper
 
 
 def ai_sandbox_refs_exist(

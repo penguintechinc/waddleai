@@ -4,6 +4,7 @@ Stage 1 covers the policy document and the tighten-only merge. The package has n
 dependency on hook code.
 """
 
+from shared.ai_sandbox.conflicts import is_expected_conflict
 from shared.ai_sandbox.document import (
     Endpoint,
     PolicyError,
@@ -13,13 +14,16 @@ from shared.ai_sandbox.document import (
     policy_etag,
 )
 from shared.ai_sandbox.layers import unset_fields
+from shared.ai_sandbox.limits import MAX_ERROR_FIELD_CHARS
 from shared.ai_sandbox.merge import merge_policies
 
 __all__ = [
+    "MAX_ERROR_FIELD_CHARS",
     "Endpoint",
     "PolicyError",
     "SandboxPolicy",
     "effective_document",
+    "is_expected_conflict",
     "merge_policies",
     "parse_policy",
     "unset_fields",

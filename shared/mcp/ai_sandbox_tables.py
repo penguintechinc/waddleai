@@ -107,3 +107,18 @@ ai_sandbox_audit_events = sa.Table(
     sa.Column("reason", sa.String(500)),
     sa.Column("received_at", sa.DateTime, nullable=False),
 )
+
+#: The HTTP audit log, written by the MCP write tools in the same transaction as the change.
+#: Mirrors ``services/management/app/models_sqlalchemy.py`` ``AuditLog``; no document content.
+audit_log = sa.Table(
+    "audit_log",
+    metadata,
+    sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), primary_key=True),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("user_id", sa.Integer),
+    sa.Column("organization_id", sa.Integer),
+    sa.Column("method", sa.String(10), nullable=False),
+    sa.Column("path", sa.String(512), nullable=False),
+    sa.Column("resource_id", sa.String(255)),
+    sa.Column("status_code", sa.Integer, nullable=False),
+)

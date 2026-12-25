@@ -21,7 +21,13 @@ from quart import g, jsonify, request
 from sqlalchemy import Table, select
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
-from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
+from shared.ai_sandbox import (
+    MAX_ERROR_FIELD_CHARS,
+    PolicyError,
+    SandboxPolicy,
+    is_expected_conflict,
+    parse_policy,
+)
 from shared.auth.permissions import Permission
 from shared.utils.feature_flags import is_feature_enabled
 
@@ -83,9 +89,6 @@ def query_int(name: str, low: int) -> int | None:
 
 #: Largest accepted policy request body. Checked before validation, so an oversized body is 413.
 MAX_POLICY_BODY_BYTES = 300 * 1024
-
-#: The longest ``field`` a validation error may return, so no path can be echoed unbounded.
-MAX_ERROR_FIELD_CHARS = 200
 
 _INVALID_FIELD = "Invalid request field"
 
@@ -235,33 +238,6 @@ def load_layers(database: DB, org_id: int, team_id: int | None) -> list[SandboxP
     return [policy for _, policy in load_keyed_layers(database, org_id, team_id)]
 
 
-_EXPECTED_CONFLICT_SQLSTATES = frozenset({"23505", "23503"})  # unique_violation, foreign_key
-_EXPECTED_MYSQL_ERRNOS = frozenset({1062, 1451, 1452})  # duplicate entry, foreign key parent/child
-_SQLITE_CONFLICT_TEXT = ("UNIQUE constraint failed", "FOREIGN KEY constraint failed")
-
-
-def _is_expected_conflict(exc: IntegrityError) -> bool:
-    """True for the unique or foreign-key conflicts a write can legitimately hit.
-
-    The driver's code decides: a PyMySQL errno first, then a PostgreSQL SQLSTATE. Message
-    text is read only when there is no code at all (SQLite). PostgreSQL error detail can quote
-    row values, so text must never upgrade a coded error to a 409.
-
-    The errno must be checked before the SQLSTATE. PyMySQL gives duplicate entry, foreign key
-    and NOT NULL failures the same SQLSTATE, "23000", so only the errno tells them apart. The
-    driver's text is never logged or returned.
-    """
-    orig = getattr(exc, "orig", None)
-    args = getattr(orig, "args", ())
-    if args and type(args[0]) is int:  # PyMySQL: errno is the first argument
-        return args[0] in _EXPECTED_MYSQL_ERRNOS
-    sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
-    if isinstance(sqlstate, str):
-        return sqlstate in _EXPECTED_CONFLICT_SQLSTATES
-    text = str(orig) if orig is not None else ""
-    return any(marker in text for marker in _SQLITE_CONFLICT_TEXT)
-
-
 def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
     """Map a database failure to ``(status, fixed message)`` for a policy write or delete.
 
@@ -272,7 +248,7 @@ def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
     frames as file:line:function. It never carries the exception text: SQLAlchemy embeds the
     bound parameters, which include the submitted document.
     """
-    if isinstance(exc, IntegrityError) and _is_expected_conflict(exc):
+    if isinstance(exc, IntegrityError) and is_expected_conflict(exc):
         status, message = 409, "Revision conflict; reload the policy and retry"
     elif isinstance(exc, OperationalError):
         status, message = 503, "Policy store unavailable"

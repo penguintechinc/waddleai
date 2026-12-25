@@ -194,7 +194,7 @@ async def test_stop_locks_the_machine_row_before_any_read(service, world) -> Non
 
 async def test_revoke_is_idempotent_and_keeps_the_first_timestamp(service, world) -> None:
     """Revoke is idempotent and keeps the first timestamp."""
-    first = await service.revoke_machine(machine_id=world.machine_b)
+    first = await service.revoke_machine(machine_id=world.machine_b, actor=7)
     assert first["machine_id"] == world.machine_b
     m = _tbl("ai_sandbox_machines")
 
@@ -205,7 +205,7 @@ async def test_revoke_is_idempotent_and_keeps_the_first_timestamp(service, world
             ).scalar_one()
 
     before = stamp()
-    again = await service.revoke_machine(machine_id=world.machine_b)
+    again = await service.revoke_machine(machine_id=world.machine_b, actor=7)
     assert again["machine_id"] == world.machine_b
     assert stamp() == before
 
@@ -213,12 +213,12 @@ async def test_revoke_is_idempotent_and_keeps_the_first_timestamp(service, world
 async def test_revoke_unknown_machine_is_not_found(service) -> None:
     """Revoke unknown machine is not found."""
     with pytest.raises(AiSandboxNotFoundError):
-        await service.revoke_machine(machine_id="44444444-4444-4444-8444-444444444444")
+        await service.revoke_machine(machine_id="44444444-4444-4444-8444-444444444444", actor=7)
 
 
 async def test_stop_on_revoked_machine_is_a_conflict(service, world) -> None:
     """Stop on revoked machine is a conflict."""
-    await service.revoke_machine(machine_id=world.machine_a)
+    await service.revoke_machine(machine_id=world.machine_a, actor=7)
     with pytest.raises(AiSandboxConflictError):
         await service.stop_sandbox(machine_id=world.machine_a, sandbox_id="sbx-1", actor=7)
 

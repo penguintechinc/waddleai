@@ -106,7 +106,8 @@ async def test_real_foreign_key_error_becomes_plain_refusal(fk_world, monkeypatc
     monkeypatch.setattr(adapters, "ai_sandbox_refs_exist", lambda *a, **k: False)
     with pytest.raises(ValueError) as info:
         await DbHubAdminService(fk_world.db).manage_team(action="delete", team_id=fk_world.team_a1)
-    assert REFUSED in str(info.value)
+    assert "still referenced by other records; nothing was deleted" in str(info.value)
+    assert REFUSED not in str(info.value)
     assert "FOREIGN KEY" not in str(info.value)
     assert info.value.__cause__ is None
     assert _count(fk_world.db.engine, "teams", id=fk_world.team_a1) == 1

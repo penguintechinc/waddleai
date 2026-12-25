@@ -1773,7 +1773,7 @@ class AuditLog(Base):
 
     __tablename__ = "audit_log"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     # server_default is load-bearing: the middleware inserts through PyDAL
     # against get_db()'s reflected Table, where the Python-side default never
     # fires (same rationale as ContentFilterAuditLog.timestamp, gh-207).
