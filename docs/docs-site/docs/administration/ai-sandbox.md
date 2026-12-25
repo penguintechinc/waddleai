@@ -70,7 +70,8 @@ Sync responses, the effective policy route and the MCP effective view all return
 document in full form. A field that no scope sets is rendered as follows:
 
 - Lists render empty, which allows nothing: network endpoints, `read_only`, `read_write`,
-  `deny`, environment `pass_through`, `credentials` and `mcp_servers`.
+  environment `pass_through`, `credentials` and `mcp_servers`. An empty `deny` list denies
+  nothing extra.
 - Resources render as their defaults: 4 CPUs, 4096 MiB memory, 1024 processes and 65536 open files.
 - The gVisor switches `enforce_tls_sni`, `enforce_binary_identity` and `guest_landlock` are always
   `true`, and `filesystem.protect_git_hooks` is always `true`. No scope can turn them off.
@@ -130,9 +131,6 @@ not restart at 1.
 Read the current revision from `GET /api/v1/ai-sandbox/policies` before a write, and handle `409`
 by reloading and reviewing the change.
 
-A policy write body over 300 KiB returns `413` with `{"error": "Request body too large"}`. This
-response has no `max_bytes` field.
-
 ## Identifiers and formats
 
 - **Sandbox IDs** match `[a-z0-9][a-z0-9._-]{0,127}`: lowercase letters, digits, dot, underscore or
@@ -157,10 +155,11 @@ response has no `max_bytes` field.
 3. The machine then holds a credential with a 90-day lifetime. It rotates the credential with
    `POST /api/v1/ai-sandbox/agent/credential/rotate` before it expires.
 
-Each enrollment token is single-use. `GET /api/v1/ai-sandbox/enrollment-tokens` lists all tokens
-for the caller's organization, including used and revoked ones, with pagination.
-`DELETE /api/v1/ai-sandbox/enrollment-tokens/{token_id}` revokes an unused token. It keeps the row,
-so the token still appears in the list, now as revoked.
+Each enrollment token is single-use. `GET /api/v1/ai-sandbox/enrollment-tokens` is paginated and
+lists used and revoked tokens too. An administrator's list covers all organizations. Other roles
+see the tokens of their own organization.
+`DELETE /api/v1/ai-sandbox/enrollment-tokens/{token_id}` revokes a token, whether or not it has
+been used. It keeps the row, so the token still appears in the list, now with status `revoked`.
 
 ### Enrollment rate limit
 
@@ -217,15 +216,16 @@ Machines send two kinds of report.
 
 Audit event IDs are deduplicated, so resending an accepted event is safe.
 
-Oversized requests return one of two shapes:
+Oversized requests return one of three shapes:
 
-- Status and audit routes return `413` with
+- Machine routes, including enrollment, return `413` with
   `{"error": "Request body too large", "max_bytes": <limit>}`.
-- Other routes return `413` with `{"error": "Payload Too Large", "message": ...}`, which states the
-  maximum body size in bytes. The application-wide limit (`MANAGEMENT_MAX_BODY_BYTES`) defaults
-  to 2 MiB.
+- A policy write over 300 KiB returns `413` with `{"error": "Request body too large"}`. It has no
+  `max_bytes` field.
+- Other bodies over the application limit (`MANAGEMENT_MAX_BODY_BYTES`, default 2 MiB) return
+  `413` with `{"error": "Payload Too Large", "message": ...}`.
 
-Audit events are pruned when the machine that wrote them uploads again. At that point, WaddleAI
+Audit events are pruned when the machine that wrote them uploads audit events again. At that point, WaddleAI
 deletes that machine's events whose `received_at` is older than `AI_SANDBOX_AUDIT_RETENTION_DAYS`
 days (default 30, maximum 3650). Events from a machine that never uploads again are not pruned.
 
@@ -246,7 +246,7 @@ All lists are paginated.
 A machine that cannot reach WaddleAI keeps the last good policy it received. This behaviour belongs
 to the `penguin-ai-sandbox` module. It is not enforced by the WaddleAI API.
 
-- Within `max_stale_s` (default 7 days, configurable in the module) the machine keeps enforcing the
+- Within `max_stale_s` (7 days, advertised by the sync response) the machine keeps enforcing the
   last good policy.
 - After that limit, the machine refuses to start **new** sandboxes. Sandboxes that are already
   running continue.
@@ -256,7 +256,7 @@ to the `penguin-ai-sandbox` module. It is not enforced by the WaddleAI API.
 
 `POST /api/v1/ai-sandbox/machines/{machine_id}/revoke` sets `revoked_at`. The call is idempotent.
 From that moment, every call the machine makes with its credential returns `410` with
-`Machine revoked`. An expired credential returns `401`. The machine list keeps the last reported
+`Machine revoked`. An expired credential returns `401`. The sandbox list keeps the last reported
 state of each sandbox.
 
 Revoking does **not** stamp stop requests on running sandboxes, and a revoked machine cannot fetch
@@ -276,9 +276,10 @@ To confirm that a sandbox has stopped before revoking, do the following in order
 - **Audit writes for MCP tools.** Only the sandbox MCP write tools record an audit row, and they do
   so in the same database transaction as the write. The database role used by the proxy needs
   `INSERT` on the `audit_log` table. If the insert fails, the write is rolled back.
-- **Audit writes for HTTP routes.** HTTP writes record an audit row after the request. If that row
-  cannot be written, the request still succeeds and a warning is logged, so the change is not
-  recorded in the audit log.
+- **Audit writes for HTTP routes.** Administrator writes, enrollment and credential rotation record
+  an audit row after the request. Machine sync, status and audit uploads do not. If an audit row
+  for an audited request cannot be written, the request still succeeds and a warning is logged, so
+  that change is not recorded in the audit log.
 - **SQLite and migration 021.** The `audit_log` table created by migration 021 declares its `id`
   column as `BIGINT` with no integer-primary-key autoincrement on SQLite. An insert that does not
   supply `id` fails with `NOT NULL constraint failed: audit_log.id`. On a SQLite database built by

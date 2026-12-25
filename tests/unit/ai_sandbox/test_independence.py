@@ -13,8 +13,10 @@ Accepted edge: ``models_sqlalchemy.py`` registers all ORM models, so ``api/v1/ho
 ``models_ai_sandbox`` through it. The static checks do not follow that edge because
 ``models_sqlalchemy`` is not a sandbox file, and the fresh-interpreter probe does not load it.
 
-``shared/mcp/adapters.py`` and ``shared/mcp/tools.py`` are excluded explicitly: each holds
-code for both features (tool registration and gates), so an edge there is by design.
+``shared/mcp/adapters.py`` and ``shared/mcp/tools.py`` are not classified as either side (neither
+path has ``ai_sandbox`` or a hooks name), so the static checks do not read them. ``adapters.py``
+imports ``shared.mcp.ai_sandbox_guard`` for its org/team delete guard (line 26). That is a
+sandbox-side import and reaches no hooks module.
 
 The last tests run the real HTTP routes and the MCP sandbox read with only one feature flag on.
 """
@@ -23,7 +25,6 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import subprocess
 import sys
 import time
@@ -53,12 +54,6 @@ from tests.unit.management.team_fixtures import (  # noqa: F401 -- registers fix
 
 _REPO = Path(__file__).resolve().parents[3]
 _SOURCE_ROOTS = ("shared", "services", "proxy")
-
-#: Files that hold code for both features. Each is excluded from the edge checks with its reason.
-_EXCLUDED = {
-    "shared/mcp/adapters.py": "holds tool registration for both features",
-    "shared/mcp/tools.py": "holds the sandbox and hooks tool gates for both features",
-}
 
 #: Each prefix must match at least one discovered sandbox file, and the same for hooks.
 _SANDBOX_GROUPS = (
@@ -94,7 +89,7 @@ def _all_sources() -> list[Path]:
     found: list[Path] = []
     for root in _SOURCE_ROOTS:
         for path in sorted((_REPO / root).rglob("*.py")):
-            if "__pycache__" not in path.parts and _rel(path) not in _EXCLUDED:
+            if "__pycache__" not in path.parts:
                 found.append(path)
     return found
 
@@ -200,32 +195,60 @@ def test_shared_package_inits_do_not_reexport_hooks() -> None:
 
 
 _PROBE = """
-import json, sys
+import importlib, json, sys
 sys.path.insert(0, sys.argv[1])
-import shared.ai_sandbox  # noqa: F401
-import shared.mcp.ai_sandbox_adapter  # noqa: F401
+# Offline tokenizer shim, present only in the local test setup; CI has real tiktoken.
+try:
+    import fake_tiktoken_plugin  # noqa: F401
+except ImportError:
+    pass
 hook_modules = json.loads(sys.argv[2])
+sandbox_modules = json.loads(sys.argv[3])
+for name in ("shared.ai_sandbox", "shared.mcp.ai_sandbox_adapter", *sandbox_modules):
+    importlib.import_module(name)
 loaded = sorted(
     m for m in sys.modules
-    if "hook" in m or any(m == h or m.startswith(h + ".") for h in hook_modules)
+    if m in hook_modules or any(m.startswith(h + ".") for h in hook_modules)
 )
 print(json.dumps(loaded))
 """
 
 
 def test_fresh_interpreter_loads_no_hook_module() -> None:
-    """A clean process importing the sandbox package and MCP adapter loads no hook module."""
-    hook_modules = sorted({_module_name(p) for p in _hook_files()})
+    """A clean process that imports every sandbox module loads no discovered hook module.
+
+    The probe imports the sandbox package, the MCP sandbox adapter and every sandbox source file
+    under services, including the ``api/v1/ai_sandbox_*`` route modules. The route modules are
+    imported through the application package, so the check covers any hook import that a
+    sandbox route reaches through a neutral helper. Parent-package initialisation loads no
+    hooks module today, so no baseline subtraction is needed. If a future change makes package
+    initialisation load one, compare against a parent-package-only baseline instead.
+    The subprocess inherits the environment, so the tokenizer shim on PYTHONPATH applies.
+    """
+    hook_modules = sorted(_module_name(p) for p in _hook_files())
+    sandbox_modules = sorted(
+        _module_name(p)
+        for p in _sandbox_files()
+        if "alembic" not in p.parts
+        and all(part.isidentifier() for part in _module_name(p).split("."))
+    )
+    assert any(".api.v1.ai_sandbox_" in m for m in sandbox_modules), "no route modules found"
     result = subprocess.run(  # noqa: S603 -- fixed argv, the running interpreter, no shell
-        [sys.executable, "-I", "-c", _PROBE, str(_REPO), json.dumps(hook_modules)],
+        [
+            sys.executable,
+            "-c",
+            _PROBE,
+            str(_REPO),
+            json.dumps(hook_modules),
+            json.dumps(sandbox_modules),
+        ],
         capture_output=True,
         text=True,
         cwd=str(_REPO),
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         check=False,
-        timeout=120,
+        timeout=300,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stderr[-2000:]
     assert json.loads(result.stdout.strip().splitlines()[-1]) == []
 
 
