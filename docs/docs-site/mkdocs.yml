@@ -53,6 +53,7 @@ nav:
     - llama.cpp Multi-Node (RPC): administration/llamacpp-rpc.md
     - AI Security Recommendations: administration/ai-security-recommendations.md
     - AI Sandbox: administration/ai-sandbox.md
+    - AI Sandbox machine API: administration/ai-sandbox-machine-api.md
   - Operations:
     - Monitoring: operations/MONITORING.md
     - Service Level Objectives: operations/SLOS.md
