@@ -78,6 +78,8 @@ export default function MachinesTab({ isAdmin, organizationId }) {
             <thead>
               <tr>
                 <th scope="col">Name</th>
+                <th scope="col">Organization</th>
+                <th scope="col">Team</th>
                 <th scope="col">Platform</th>
                 <th scope="col">Status</th>
                 <th scope="col">Last seen</th>
@@ -90,6 +92,8 @@ export default function MachinesTab({ isAdmin, organizationId }) {
               {machines.map((machine) => (
                 <tr key={machine.machine_id}>
                   <td className="ai-wrap">{machine.name}</td>
+                  <td>{machine.organization_id}</td>
+                  <td>{machine.team_id ?? '\u2014'}</td>
                   <td className="ai-wrap">{machine.platform}</td>
                   <td><StatusText status={machine.status} /></td>
                   <td><Time value={machine.last_seen_at} /></td>

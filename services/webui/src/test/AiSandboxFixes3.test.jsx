@@ -110,7 +110,7 @@ describe('use revision N adopts the recreated policy id', () => {
     expect(config.params.expected_revision).toBe(7);
   });
 
-  it('sends the next Delete to id 9 after "Save my draft as revision 7"', async () => {
+  it('sends the next Delete to id 9 after "Save my draft over revision 7"', async () => {
     const { setList } = recreatedAs9({
       [`PUT ${BASE}/policies`]: ok(okBody(policyRow({ id: 9, revision: 8 }))),
     });
@@ -119,7 +119,7 @@ describe('use revision N adopts the recreated policy id', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete policy' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete policy' }));
     fireEvent.change(await screen.findByLabelText('Policy document (JSON)'), { target: { value: '{"version": 5}' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save my draft as revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save my draft over revision 7' }));
     await waitFor(() => expect(axios.put).toHaveBeenCalledTimes(1));
     expect(axios.put.mock.calls[0][1].expected_revision).toBe(7);
     // The save invalidates the policy list; the saved policy is now revision 8.
@@ -188,7 +188,7 @@ describe('a delete conflict says nothing was deleted and hides a save that chang
     fireEvent.click(screen.getByRole('button', { name: 'Delete policy' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete policy' }));
     expect(await screen.findByText(/Not deleted/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save my draft as revision 5' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save my draft over revision 5' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Discard my draft and use revision 5' })).toBeInTheDocument();
   });
 
@@ -199,6 +199,6 @@ describe('a delete conflict says nothing was deleted and hides a save that chang
     fireEvent.click(screen.getByRole('button', { name: 'Delete policy' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete policy' }));
     expect(await screen.findByText(/Not deleted/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Save my draft as revision 5' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save my draft over revision 5' })).toBeInTheDocument();
   });
 });

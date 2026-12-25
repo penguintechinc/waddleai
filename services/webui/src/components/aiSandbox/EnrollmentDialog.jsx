@@ -1,26 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
 import { createEnrollmentToken } from '../../api/aiSandbox';
 import Dialog from './Dialog';
-import { errorText } from './format';
+import { errorText, isId } from './format';
 
 const HOUR_CHOICES = [1, 24, 72, 168];
+const SERVER_FIELDS = ['label', 'expires_in_hours', 'organization_id', 'team_id'];
 
 /**
  * Creates an enrollment token and shows it once. The token lives only in this component's state:
  * it is never stored in a query cache, the URL, web storage or a log line.
- * ``sendOrganization`` is true for a platform admin; others get their own organisation server-side.
+ * ``sendOrganization`` is true for a platform admin, who names the organisation (defaulting to their
+ * own). Others get their own organisation server-side. A team is optional; without one no team policy
+ * applies to the machine, and a team cannot be assigned later.
  */
 export default function EnrollmentDialog({ organizationId, sendOrganization, onClose }) {
   const [label, setLabel] = useState('');
   const [hours, setHours] = useState(24);
+  const [orgInput, setOrgInput] = useState(organizationId != null ? String(organizationId) : '');
+  const [teamInput, setTeamInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
   const [token, setToken] = useState('');
   const [copyNote, setCopyNote] = useState('');
   const tokenInput = useRef(null);
 
-  const orgLine = organizationId != null
-    ? `Machines that enroll with this token join organization ${organizationId}.`
+  const shownOrg = sendOrganization ? orgInput.trim() : organizationId;
+  const orgLine = shownOrg
+    ? `Machines that enroll with this token join organization ${shownOrg}.`
     : 'Machines that enroll with this token join your organization.';
 
   useEffect(() => {
@@ -30,23 +37,36 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
     }
   }, [token]);
 
+  function validate() {
+    const errors = {};
+    if (!label.trim()) errors.label = 'Enter a label for this token.';
+    if (sendOrganization && !isId(orgInput)) {
+      errors.organization_id = 'Organization ID must contain digits only, such as 12.';
+    }
+    if (teamInput.trim() && !isId(teamInput)) {
+      errors.team_id = 'Team ID must contain digits only, such as 4. Leave it empty for no team.';
+    }
+    return errors;
+  }
+
   async function create(event) {
     event.preventDefault();
-    if (!label.trim()) {
-      setError('Enter a label for this token.');
-      return;
-    }
-    setBusy(true);
+    const errors = validate();
+    setFieldErrors(errors);
     setError('');
+    if (Object.keys(errors).length > 0) return;
+    setBusy(true);
     try {
       const created = await createEnrollmentToken({
         label: label.trim(),
         expires_in_hours: Number(hours),
-        ...(sendOrganization ? { organization_id: organizationId } : {}),
+        ...(sendOrganization ? { organization_id: Number(orgInput) } : {}),
+        ...(teamInput.trim() ? { team_id: Number(teamInput) } : {}),
       });
       setToken(created.token);
     } catch (err) {
-      setError(errorText(err));
+      if (SERVER_FIELDS.includes(err.field)) setFieldErrors({ [err.field]: err.message });
+      else setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -88,6 +108,9 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
       ) : (
         <form className="ai-dialog-body" onSubmit={create}>
           <p>{orgLine}</p>
+          <p>
+            Without a team, no team policy applies to this machine. A team cannot be assigned later.
+          </p>
           <div className="form-group">
             <label htmlFor="ai-enroll-label">Label (required)</label>
             <input
@@ -98,6 +121,33 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
               required
               aria-required="true"
             />
+            {fieldErrors.label ? <p role="alert" className="alert-error">{fieldErrors.label}</p> : null}
+          </div>
+          {sendOrganization ? (
+            <div className="form-group">
+              <label htmlFor="ai-enroll-org">Organization ID (required)</label>
+              <input
+                id="ai-enroll-org"
+                inputMode="numeric"
+                value={orgInput}
+                onChange={(e) => setOrgInput(e.target.value)}
+                aria-required="true"
+              />
+              {fieldErrors.organization_id ? (
+                <p role="alert" className="alert-error">{fieldErrors.organization_id}</p>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="form-group">
+            <label htmlFor="ai-enroll-team">Team ID (optional)</label>
+            <input
+              id="ai-enroll-team"
+              inputMode="numeric"
+              value={teamInput}
+              onChange={(e) => setTeamInput(e.target.value)}
+              placeholder="No team"
+            />
+            {fieldErrors.team_id ? <p role="alert" className="alert-error">{fieldErrors.team_id}</p> : null}
           </div>
           <div className="form-group">
             <label htmlFor="ai-enroll-hours">Expires in hours</label>
@@ -106,6 +156,9 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
                 <option key={h} value={h}>{h}</option>
               ))}
             </select>
+            {fieldErrors.expires_in_hours ? (
+              <p role="alert" className="alert-error">{fieldErrors.expires_in_hours}</p>
+            ) : null}
           </div>
           {error ? <p role="alert" className="alert-error">{error}</p> : null}
           <div className="form-actions">

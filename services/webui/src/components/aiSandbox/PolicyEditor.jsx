@@ -82,7 +82,8 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
         ? { kind: 'stale', id: latest.id, revision: latest.revision, document: latest.document, fromDelete }
         : { kind: 'deleted' });
     } catch {
-      setConflict({ kind: 'unknown' });
+      // Keep fromDelete, so the "Not deleted" text and Try again both survive a failed reload.
+      setConflict({ kind: 'unknown', fromDelete });
     }
   }
 
@@ -297,7 +298,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
                   save(conflict.revision);
                 }}
               >
-                Save my draft as revision {conflict.revision}
+                Save my draft over revision {conflict.revision}
               </button>
             ) : null}
             <button type="button" className="btn-secondary" disabled={busy} onClick={() => adoptLatest(conflict)}>
@@ -309,9 +310,14 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
 
       {conflict?.kind === 'unknown' ? (
         <div role="alert" className="ai-conflict">
-          <p>Could not load the latest revision. Your draft is kept. Try again before saving.</p>
+          <p>
+            {conflict.fromDelete ? 'Not deleted. ' : null}
+            Could not load the latest revision. Your draft is kept. Try again before saving.
+          </p>
           <div className="form-actions">
-            <button type="button" className="btn-secondary" onClick={() => handleConflict()}>Try again</button>
+            <button type="button" className="btn-secondary" onClick={() => handleConflict(conflict.fromDelete)}>
+              Try again
+            </button>
           </div>
         </div>
       ) : null}

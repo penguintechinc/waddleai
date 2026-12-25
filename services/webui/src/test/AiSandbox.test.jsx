@@ -82,7 +82,7 @@ describe('AI sandbox page', () => {
     expect(await within(editor).findByText(/latest saved revision is 5/i)).toBeInTheDocument();
     expect(within(editor).getByLabelText('Policy document (JSON)').value).toContain('"cpus": 2');
     expect(routes[`PUT ${BASE}/policies`]).toHaveBeenCalledTimes(1);
-    fireEvent.click(within(editor).getByRole('button', { name: 'Save my draft as revision 5' }));
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save my draft over revision 5' }));
     await waitFor(() => expect(routes[`PUT ${BASE}/policies`]).toHaveBeenCalledTimes(2));
     expect(routes[`PUT ${BASE}/policies`].mock.calls[1][0].body.expected_revision).toBe(5);
   });
