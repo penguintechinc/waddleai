@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added — AI sandbox policy, enrollment and admin guide (Stage 1b)
+
+Flag-gated (`waddleai.ai_sandbox`, default off) management API for coding-agent sandboxes on user
+endpoints: scoped policies (global, org, team) merged tighten-only, revision-checked writes, enrollment
+tokens with a rate-limited enrollment endpoint, machine sync with ETag, stop requests, status and audit
+reports, and revoke. Agent hooks stay independent of the sandbox. The endpoint module
+(`penguin-ai-sandbox`) is not released yet. Known issue: on SQLite databases built by migration 021,
+audit rows cannot be inserted. See `administration/ai-sandbox.md`.
+
 ### Added — llama.cpp multi-node serving over RPC (vLLM-on-Ray fleet plan F)
 
 `POST /api/v1/llamacpp/deployments` accepts `topology: 2`: a pinned `llama-server` head plus one

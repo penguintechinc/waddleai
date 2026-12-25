@@ -301,7 +301,7 @@ def _scoped_policy_query(database: DB, org_id: int) -> Any:
 @require_auth
 @require_scope(Permission.AI_SANDBOX_READ)
 @require_ai_sandbox_enabled
-async def list_policies() -> tuple:
+async def list_ai_sandbox_policies() -> tuple:
     """List the policies the caller may read, paginated. Admins see every organisation."""
     database = require_db(db)
     org_id = org_filter()
@@ -429,7 +429,7 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
 @require_auth
 @require_scope(Permission.AI_SANDBOX_POLICY_WRITE)
 @require_ai_sandbox_enabled
-async def delete_policy(policy_id: int) -> tuple:
+async def delete_ai_sandbox_policy(policy_id: int) -> tuple:
     """Delete one policy, keeping its history. Needs ``expected_revision``; stale is 409.
 
     The revision is checked before the lookup, so a bad request gets the same 400 whether the

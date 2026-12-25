@@ -328,7 +328,8 @@ Complete checklist for deploying WaddleAI to production safely and securely.
   - Cilium Tetragon TracingPolicy deployed: alert/kill on unexpected shell spawning
 
 - [ ] **Kata sandbox for agent harnesses and MCP server pods**
-  - In-cluster agent harnesses / coding-agent sandboxes and MCP server pods run `runtimeClassName: kata-clh` (Helm `harness.runtimeClassName` / `mcp.runtimeClassName`, default `kata-clh`; empty = runc for dev clusters without Kata)
+  - In-cluster agent harnesses and MCP server pods run `runtimeClassName: kata-clh` (Helm `harness.runtimeClassName` / `mcp.runtimeClassName`, default `kata-clh`; empty = runc for dev clusters without Kata)
+  - Coding-agent sandboxes on user endpoints are not Kata pods. They run under gVisor on the endpoint, through the AI sandbox feature (see `administration/ai-sandbox.md`)
   - Self-hosted model pods (Ollama, vLLM-Ray, llama.cpp) stay on runc with an ENFORCED per-engine Tetragon policy (exec allowlist, no shells or package managers, read-only weights, egress kprobe aligned with the CiliumNetworkPolicy) and CiliumNetworkPolicy
   - Data-plane/control-plane pods stay on runc with the Tetragon binary allowlist and CiliumNetworkPolicy
   - Kata agent policy (`genpolicy` Rego via `io.katacontainers.config.agent.policy`) denies exec and pins image digest, command/args, env, mounts (requires Kata 3.x with the annotation enabled)
