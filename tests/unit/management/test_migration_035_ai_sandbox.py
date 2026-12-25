@@ -256,7 +256,7 @@ def test_models_import_in_either_order_in_fresh_processes() -> None:
 _SCOPE_INDEX = "ix_ai_sandbox_policy_revisions_scope_key"
 
 
-def _scope_index_columns(url: str) -> list[list[str]]:
+def _scope_index_columns(url: str) -> list[list[str | None]]:
     """Column lists of every index on the revisions table, found by scope_key lookups."""
     indexes = sa.inspect(_fresh(url)).get_indexes("ai_sandbox_policy_revisions")
     return [i["column_names"] for i in indexes if i["name"] == _SCOPE_INDEX]

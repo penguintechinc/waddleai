@@ -171,8 +171,9 @@ def _insert_token(
 async def create_enrollment_token() -> tuple:
     """Issue a single-use enrollment token. The token is shown in this response only."""
     body, refusal = await _read_json_object()
-    if body is None:
+    if refusal is not None:
         return refusal
+    body = body or {}
     try:
         label = strict_text("label", body.get("label"), 255)
         hours = strict_int_range(
