@@ -288,21 +288,6 @@ def host_subset(inner: str, outer: str) -> bool:
     return inner.endswith("." + outer_domain)
 
 
-def _covers(outer: Endpoint, inner: Endpoint) -> bool:
-    """Return True if ``outer`` allows everything ``inner`` allows, with the same flag.
-
-    Only entries with the same ``allow_private`` may remove one another. Dropping a
-    covered entry then never changes the outcome of a first-match lookup.
-    """
-    if outer.allow_private != inner.allow_private or outer.port != inner.port:
-        return False
-    if not host_subset(inner.host, outer.host):
-        return False
-    if not outer.binaries:
-        return True
-    return bool(inner.binaries) and set(inner.binaries) <= set(outer.binaries)
-
-
 def _endpoint_order(e: Endpoint) -> tuple[bool, str, int, tuple[str, ...]]:
     """Sort key that lists restricted (allow_private false) entries first.
 
@@ -312,38 +297,79 @@ def _endpoint_order(e: Endpoint) -> tuple[bool, str, int, tuple[str, ...]]:
     return (e.allow_private, e.host, e.port, e.binaries)
 
 
-def canonical_endpoints(endpoints: set[Endpoint] | list[Endpoint]) -> tuple[Endpoint, ...]:
-    """Return endpoints in canonical form.
+# An atom is (allow_private, host, port, program). A program of None means any program.
+_Atom = tuple[bool, str, int, str | None]
 
-    Entries with the same (allow_private, host, port) are combined by taking the union of
-    their program lists. An any-program entry absorbs the others, and a restricted list
-    is never turned into any. The union is exact, so the allowed set is unchanged. An
-    entry is then removed when another entry with the same ``allow_private`` covers it.
-    The result is sorted with restricted entries first.
+
+def _candidate_hosts(host: str) -> list[str]:
+    """Return the host patterns that can cover ``host``: itself and wildcards over its suffixes."""
+    base = host[2:] if host.startswith("*.") else host
+    labels = base.split(".")
+    return [host, *("*." + ".".join(labels[i:]) for i in range(1, len(labels)))]
+
+
+def _is_covered(atom: _Atom, index: dict[tuple[bool, int, str], set[str | None]]) -> bool:
+    """Return True if another atom with the same flag and port covers ``atom``.
+
+    A covering atom has a host that covers this host, and a program equal to this program
+    or the any-program. Covering is transitive, so the full index gives the same answer as
+    the maximal atoms alone.
     """
-    programs: dict[tuple[bool, str, int], set[str] | None] = {}
+    flag, host, port, prog = atom
+    for candidate in _candidate_hosts(host):
+        progs = index.get((flag, port, candidate))
+        if not progs:
+            continue
+        same_host = candidate == host
+        if None in progs and not (same_host and prog is None):
+            return True
+        if prog is not None and not same_host and prog in progs:
+            return True
+    return False
+
+
+def canonical_endpoints(endpoints: set[Endpoint] | list[Endpoint]) -> tuple[Endpoint, ...]:
+    """Return endpoints in canonical form, independent of how they were combined.
+
+    Each entry is split into atoms (allow_private, host, port, program), where an empty
+    program list is the single any-program atom. An atom is dropped when another atom
+    with the same flag and port covers it. The rest are regrouped by (allow_private,
+    host, port), and an any-program atom becomes an empty binaries list on its own. The
+    kept atoms are the maximal ones, so the result is idempotent and associative. The
+    result is sorted with restricted entries first.
+    """
+    atoms: set[_Atom] = set()
     for e in endpoints:
-        key = (e.allow_private, e.host, e.port)
-        if key not in programs:
-            programs[key] = set(e.binaries) if e.binaries else None
-            continue
-        current = programs[key]
-        if current is None:
-            continue
         if e.binaries:
-            current.update(e.binaries)
+            atoms.update((e.allow_private, e.host, e.port, b) for b in e.binaries)
         else:
-            programs[key] = None
-    combined = [
+            atoms.add((e.allow_private, e.host, e.port, None))
+    index: dict[tuple[bool, int, str], set[str | None]] = {}
+    for flag, host, port, prog in atoms:
+        index.setdefault((flag, port, host), set()).add(prog)
+    groups: dict[tuple[bool, str, int], set[str] | None] = {}
+    for atom in atoms:
+        if _is_covered(atom, index):
+            continue
+        flag, host, port, prog = atom
+        key = (flag, host, port)
+        if prog is None:
+            groups[key] = None
+            continue
+        if key not in groups:
+            groups[key] = set()
+        current = groups[key]
+        if current is not None:
+            current.add(prog)
+    kept = [
         Endpoint(
             host=host,
             port=port,
-            binaries=tuple(sorted(bins)) if bins is not None else (),
-            allow_private=private,
+            binaries=tuple(sorted(progs)) if progs is not None else (),
+            allow_private=flag,
         )
-        for (private, host, port), bins in programs.items()
+        for (flag, host, port), progs in groups.items()
     ]
-    kept = [e for e in combined if not any(o != e and _covers(o, e) for o in combined)]
     return tuple(sorted(kept, key=_endpoint_order))
 
 

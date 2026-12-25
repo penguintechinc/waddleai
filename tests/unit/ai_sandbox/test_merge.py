@@ -1,15 +1,16 @@
 """Tests for tighten-only merging of sandbox policies.
 
 gshell evaluates endpoints in order and takes allow_private from the first entry that
-matches (host, port, program). The reference matcher below does the same, and checks
-the merged result against the intended most-restrictive semantics: a triple is allowed
-if every layer that sets endpoints allows it, and may reach private addresses only if
-every matching entry in every such layer allows private.
+matches (host, port, program). The randomized test checks gshell's first-match over the
+merged output against a matcher that reads the raw layer dicts directly. A triple is
+allowed if every layer that sets endpoints has a matching entry, and may reach private
+addresses only if every matching entry in every such layer allows private.
 """
 
 from __future__ import annotations
 
 import random
+from itertools import product
 from typing import Any
 
 from shared.ai_sandbox.document import (
@@ -22,8 +23,18 @@ from shared.ai_sandbox.merge import merge_policies
 
 Probe = tuple[str, int, str]
 Entry = dict[str, Any]
+RawEndpoint = dict[str, Any]
 
-_HOSTS = ["a.com", "*.a.com", "api.a.com", "x.a.com", "*.x.a.com", "*.b.com", "evil.com"]
+_HOSTS = [
+    "a.com",
+    "*.a.com",
+    "api.a.com",
+    "x.a.com",
+    "*.x.a.com",
+    "y.x.a.com",
+    "*.b.com",
+    "evil.com",
+]
 _PORTS = [443, 80]
 _BINARIES: list[list[str]] = [
     [],
@@ -50,6 +61,14 @@ def _entry_matches(entry: Entry, probe: Probe) -> bool:
     return not entry["binaries"] or prog in entry["binaries"]
 
 
+def _raw_matches(entry: RawEndpoint, probe: Probe) -> bool:
+    """Return True if a raw input endpoint matches a probe. Reads the input, not the code."""
+    host, port, prog = probe
+    if entry["port"] != port or not _host_matches(entry["host"], host):
+        return False
+    return not entry["binaries"] or prog in entry["binaries"]
+
+
 def _gshell_first_match(entries: list[Entry], probe: Probe) -> tuple[bool, bool]:
     """Return (allowed, private) as gshell does: the first matching entry decides."""
     for entry in entries:
@@ -58,14 +77,15 @@ def _gshell_first_match(entries: list[Entry], probe: Probe) -> tuple[bool, bool]
     return False, False
 
 
-def _intended(entries: list[Entry], probe: Probe) -> tuple[bool, bool]:
-    """Return (allowed, private) under the most-restrictive rule, independent of order."""
-    matches = [e for e in entries if _entry_matches(e, probe)]
-    allowed = bool(matches)
-    return allowed, allowed and all(e["allow_private"] for e in matches)
+def _expected(layers: list[list[RawEndpoint]], probe: Probe) -> tuple[bool, bool]:
+    """Return (allowed, private) from the raw layers under the most-restrictive rule."""
+    per_layer = [[e for e in layer if _raw_matches(e, probe)] for layer in layers]
+    allowed = all(per_layer)
+    private = allowed and all(e["allow_private"] for matches in per_layer for e in matches)
+    return allowed, private
 
 
-def _random_endpoints(rng: random.Random) -> list[dict[str, Any]]:
+def _random_endpoints(rng: random.Random) -> list[RawEndpoint]:
     """Generate a random layer's endpoint list with overlaps, wildcards, and mixed flags."""
     return [
         {
@@ -78,38 +98,33 @@ def _random_endpoints(rng: random.Random) -> list[dict[str, Any]]:
     ]
 
 
+def _random_raw(rng: random.Random) -> list[list[RawEndpoint]]:
+    """Generate two or three raw layers, each setting endpoints."""
+    return [_random_endpoints(rng) for _ in range(rng.randint(2, 3))]
+
+
+def _policies(raw: list[list[RawEndpoint]]) -> list[SandboxPolicy]:
+    """Parse raw layers into policies."""
+    return [parse_policy({"version": 1, "network": {"endpoints": eps}}) for eps in raw]
+
+
 def _random_layers(rng: random.Random) -> list[SandboxPolicy]:
     """Generate two or three random policy layers, each setting endpoints."""
-    return [
-        parse_policy({"version": 1, "network": {"endpoints": _random_endpoints(rng)}})
-        for _ in range(rng.randint(2, 3))
-    ]
+    return _policies(_random_raw(rng))
 
 
-def test_randomised_merge_matches_most_restrictive_first_match_semantics() -> None:
-    """Merged gshell behaviour equals the intended semantics and never widens any layer."""
+def test_randomised_merge_matches_raw_most_restrictive_semantics() -> None:
+    """Merged gshell behaviour equals the intended semantics computed from the raw layers."""
     rng = random.Random(20261224)  # noqa: S311 - seeded test data, not cryptographic
     for _ in range(300):
-        layers = _random_layers(rng)
-        merged = merge_policies(layers)
-        if merged.endpoints is None:
-            continue
-        merged_entries: list[Entry] = effective_document(merged)["network"]["endpoints"]
-        layer_entries = [
-            effective_document(layer)["network"]["endpoints"]
-            for layer in layers
-            if layer.endpoints is not None
+        raw = _random_raw(rng)
+        merged_entries: list[Entry] = effective_document(merge_policies(_policies(raw)))["network"][
+            "endpoints"
         ]
-        for host in _PROBE_HOSTS:
-            for port in _PORTS:
-                for prog in _PROBE_PROGS:
-                    probe = (host, port, prog)
-                    got = _gshell_first_match(merged_entries, probe)
-                    assert got == _intended(merged_entries, probe), (probe, merged_entries)
-                    for entries in layer_entries:
-                        allowed, private = _intended(entries, probe)
-                        assert not got[0] or allowed, (probe, entries)
-                        assert not got[1] or private, (probe, entries)
+        for host, port, prog in product(_PROBE_HOSTS, _PORTS, _PROBE_PROGS):
+            probe = (host, port, prog)
+            got = _gshell_first_match(merged_entries, probe)
+            assert got == _expected(raw, probe), (probe, raw, merged_entries)
 
 
 def test_randomised_self_merge_is_idempotent() -> None:
@@ -117,18 +132,23 @@ def test_randomised_self_merge_is_idempotent() -> None:
     rng = random.Random(7)  # noqa: S311 - seeded test data
     for _ in range(200):
         layer = _random_layers(rng)[0]
-        once = effective_document(layer)
+        once = effective_document(merge_policies([layer]))
         twice = effective_document(merge_policies([layer, layer]))
         assert once == twice
         assert policy_etag(once) == policy_etag(twice)
+        assert effective_document(layer) == once
 
 
 def test_randomised_merge_is_associative() -> None:
-    """Flat and pairwise merges produce identical canonical policies."""
+    """Flat, left-nested and right-nested merges give identical documents and etags."""
     rng = random.Random(11)  # noqa: S311 - seeded test data
     for _ in range(200):
         a, b, c = (_random_layers(rng)[0] for _ in range(3))
-        assert merge_policies([a, b, c]) == merge_policies([merge_policies([a, b]), c])
+        flat = effective_document(merge_policies([a, b, c]))
+        left = effective_document(merge_policies([merge_policies([a, b]), c]))
+        right = effective_document(merge_policies([a, merge_policies([b, c])]))
+        assert left == flat == right
+        assert policy_etag(left) == policy_etag(flat) == policy_etag(right)
 
 
 def _endpoints(doc: dict[str, Any]) -> list[Entry]:
@@ -139,6 +159,34 @@ def _endpoints(doc: dict[str, Any]) -> list[Entry]:
 def _ep(host: str, *bins: str, port: int = 443, private: bool = False) -> dict[str, Any]:
     """Build a raw endpoint dict."""
     return {"host": host, "port": port, "binaries": list(bins), "allow_private": private}
+
+
+def test_overlapping_wildcards_do_not_gain_a_joint_entry() -> None:
+    """Two wildcards that jointly cover a host do not create a new entry for it.
+
+    Merging the layer with itself must give the same document as the layer alone. The
+    old program-union grouping added y.x.a.com [/curl, /git] private=false, which no single
+    entry covers.
+    """
+    layer = parse_policy(
+        {
+            "version": 1,
+            "network": {
+                "endpoints": [
+                    _ep("*.a.com", "/usr/bin/git"),
+                    _ep("*.x.a.com", "/usr/bin/curl"),
+                    _ep("y.x.a.com", private=True),
+                ]
+            },
+        }
+    )
+    once = effective_document(merge_policies([layer]))
+    twice = effective_document(merge_policies([layer, layer]))
+    assert once == twice
+    assert policy_etag(once) == policy_etag(twice)
+    assert len(once["network"]["endpoints"]) == 3
+    entries = once["network"]["endpoints"]
+    assert _gshell_first_match(entries, ("y.x.a.com", 443, "/usr/bin/git")) == (True, False)
 
 
 def test_single_layer_restricted_overlap_is_listed_first() -> None:
