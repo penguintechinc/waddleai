@@ -1,11 +1,15 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { listMachines, listSandboxes, requestSandboxStop, retryUnlessClientError } from '../../api/aiSandbox';
+import { listAllMachines, listSandboxes, machineIndexKey, requestSandboxStop, retryUnlessClientError } from '../../api/aiSandbox';
 import ConfirmDialog from './ConfirmDialog';
+import LoadFailure from './LoadFailure';
 import Pager from './Pager';
 import Time from './Time';
+import usePageClamp from './usePageClamp';
 
-/** Sandboxes across machines. Machine names come from a separate machines read, and a revoked machine gets no Stop. */
+const STOP_CONFLICT = 'This sandbox is no longer running, or its machine was revoked. The list has been refreshed.';
+
+/** Sandboxes across machines. Machine names come from a separate read. Stop needs a known, non-revoked machine. */
 export default function SandboxesTab() {
   const queryClient = useQueryClient();
   const [page, setPage] = useState(1);
@@ -20,13 +24,14 @@ export default function SandboxesTab() {
     retry: retryUnlessClientError,
   });
   const index = useQuery({
-    queryKey: ['ai-sandbox', 'machines-index'],
-    queryFn: () => listMachines({ page: 1, limit: 1000 }),
+    queryKey: machineIndexKey,
+    queryFn: listAllMachines,
     retry: retryUnlessClientError,
   });
-  const machines = new Map((index.data?.data ?? []).map((m) => [m.machine_id, m]));
+  const machines = new Map((index.data ?? []).map((m) => [m.machine_id, m]));
   const sandboxes = query.data?.data ?? [];
   const pages = query.data?.meta?.pagination?.pages ?? 1;
+  usePageClamp(page, pages, query.isSuccess, setPage);
 
   function changeState(value) {
     setState(value);
@@ -41,7 +46,9 @@ export default function SandboxesTab() {
       setStopping(null);
       queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'sandboxes'] });
     } catch (err) {
-      setStopError(err.message);
+      setStopping(null);
+      setStopError(err.status === 409 ? STOP_CONFLICT : err.message);
+      if (err.status === 409) queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'sandboxes'] });
     } finally {
       setBusy(false);
     }
@@ -62,17 +69,14 @@ export default function SandboxesTab() {
       </div>
 
       {query.isPending ? <p role="status">Loading sandboxes...</p> : null}
-      {query.isError && !query.data ? (
-        <div role="alert" className="alert-error">
-          <p>Could not load sandboxes.</p>
-          <button type="button" className="btn-sm btn-secondary" onClick={() => query.refetch()}>Try again</button>
-        </div>
+      {query.isError ? (
+        <LoadFailure error={query.error} what="sandboxes" hasData={Boolean(query.data)} onRetry={() => query.refetch()} />
       ) : null}
-      {query.isError && query.data ? (
-        <p role="alert" className="alert-error">Could not refresh the list. Showing the last loaded sandboxes.</p>
+      {index.isError ? (
+        <p role="alert" className="alert-error">Machine names could not be loaded. Stop is unavailable until they are.</p>
       ) : null}
-      {stopError && !stopping ? <p role="alert" className="alert-error">{stopError}</p> : null}
-      {query.data && sandboxes.length === 0 ? <p>No sandboxes match this filter.</p> : null}
+      {stopError ? <p role="alert" className="alert-error">{stopError}</p> : null}
+      {query.isSuccess && sandboxes.length === 0 ? <p>No sandboxes match this filter.</p> : null}
 
       {sandboxes.length > 0 ? (
         <div className="admin-table-card">
@@ -90,11 +94,13 @@ export default function SandboxesTab() {
             <tbody>
               {sandboxes.map((sandbox) => {
                 const machine = machines.get(sandbox.machine_id);
-                const canStop = sandbox.state === 'running' && !sandbox.pending_stop && machine?.status !== 'revoked';
+                const machineName = machine ? machine.name : (index.isSuccess ? 'Unknown machine' : 'Name unavailable');
+                const canStop = sandbox.state === 'running' && !sandbox.pending_stop
+                  && machine !== undefined && machine.status !== 'revoked' && Boolean(machine.status);
                 return (
                   <tr key={sandbox.id}>
                     <td className="ai-wrap">{sandbox.sandbox_id}</td>
-                    <td className="ai-wrap">{machine ? machine.name : 'Unknown machine'}</td>
+                    <td className="ai-wrap">{machineName}</td>
                     <td className="ai-wrap">{sandbox.agent}</td>
                     <td>{sandbox.state}</td>
                     <td><Time value={sandbox.started_at} /></td>
@@ -128,7 +134,6 @@ export default function SandboxesTab() {
           title={`Stop sandbox ${stopping.sandbox_id}?`}
           confirmLabel="Stop sandbox"
           busy={busy}
-          error={stopError}
           onConfirm={confirmStop}
           onCancel={() => setStopping(null)}
         >

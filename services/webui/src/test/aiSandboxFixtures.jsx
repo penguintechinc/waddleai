@@ -44,7 +44,7 @@ export function okBody(data, meta = {}) {
   return { status: 'success', data, meta: { timestamp: TIMESTAMP, ...meta } };
 }
 
-/** One row of ``_machine_out``. Note: no applied_etag or last_error, as the real route returns. */
+/** One row of ``_machine_out``. ``policy_current`` is true, false or null (unknown); applied_etag is never used to infer it. */
 export function machineRow(over = {}) {
   return {
     machine_id: MACHINE_ID,
@@ -57,6 +57,9 @@ export function machineRow(over = {}) {
     last_seen_at: '2026-12-25T09:58:00',
     created_at: '2026-12-01T08:00:00',
     revoked_at: null,
+    applied_etag: 'sha256:0123456789abcdef',
+    last_error: null,
+    policy_current: true,
     ...over,
   };
 }

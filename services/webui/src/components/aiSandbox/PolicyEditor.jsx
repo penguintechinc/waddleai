@@ -3,17 +3,22 @@ import { useQueryClient } from '@tanstack/react-query';
 import { deletePolicy, findPolicyByScope, savePolicy } from '../../api/aiSandbox';
 import ConfirmDialog from './ConfirmDialog';
 import PolicyRevisions from './PolicyRevisions';
-import { parseDocument, prettyJson } from './format';
+import { errorText, isId, parseDocument, prettyJson } from './format';
 
 const DEFAULT_DOCUMENT = { version: 1 };
 
-const toInt = (value) => {
-  const n = Number.parseInt(value, 10);
-  return Number.isNaN(n) ? undefined : n;
-};
+/** The scope key the API derives for a new policy: global, org:<id> or team:<id>. */
+function scopeKeyFor(scopeType, orgId, teamId) {
+  if (scopeType === 'global') return 'global';
+  if (scopeType === 'org') return `org:${orgId}`;
+  return `team:${teamId}`;
+}
 
-/** Editor for one policy, or for a new one when ``policy`` is null. Holds the draft in state only. */
-export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, onDeleted }) {
+/**
+ * Editor for one policy, or for a new one when ``policy`` is null. The draft lives in state only, and
+ * a failed save, a conflict or a deleted policy never clears it.
+ */
+export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange, onSaved, onDeleted, onOpen }) {
   const queryClient = useQueryClient();
   const ids = useId();
   const isNew = !policy;
@@ -25,6 +30,7 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
   const [scopeType, setScopeType] = useState(isAdmin ? 'global' : 'org');
   const [orgInput, setOrgInput] = useState('');
   const [teamInput, setTeamInput] = useState('');
+  const [idErrors, setIdErrors] = useState({});
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState('');
   const [conflict, setConflict] = useState(null);
@@ -32,6 +38,7 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [pendingVersion, setPendingVersion] = useState(null);
 
   const dirty = text !== baseline;
   useEffect(() => {
@@ -50,12 +57,15 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
   }
 
   async function handleConflict() {
+    setConflict({ kind: 'checking' });
     queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'policies'] });
     try {
       const latest = await findPolicyByScope(policy.scope_key);
-      setConflict(latest ? { revision: latest.revision, document: latest.document } : { revision: null, document: null });
+      setConflict(latest
+        ? { kind: 'stale', revision: latest.revision, document: latest.document }
+        : { kind: 'deleted' });
     } catch {
-      setConflict({ revision: null, document: null });
+      setConflict({ kind: 'unknown' });
     }
   }
 
@@ -67,8 +77,14 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
     }
     const body = { scope_type: isNew ? scopeType : policy.scope_type, document: parsed.value };
     if (isNew) {
-      if (isAdmin && scopeType !== 'global') body.organization_id = toInt(orgInput);
-      if (scopeType === 'team') body.team_id = toInt(teamInput);
+      const errors = {};
+      if (isAdmin && scopeType !== 'global' && !isId(orgInput)) errors.org = 'Organization ID must contain digits only, such as 12.';
+      if (scopeType === 'team' && !isId(teamInput)) errors.team = 'Team ID must contain digits only, such as 4.';
+      setIdErrors(errors);
+      if (Object.keys(errors).length > 0) return;
+      if (isAdmin && scopeType !== 'global') body.organization_id = Number(orgInput);
+      if (scopeType === 'team') body.team_id = Number(teamInput);
+      body.expected_revision = 0;
     } else {
       if (policy.organization_id != null) body.organization_id = policy.organization_id;
       if (policy.team_id != null) body.team_id = policy.team_id;
@@ -86,11 +102,31 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
       queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'revisions'] });
       onSaved?.(response.data);
     } catch (err) {
-      if (err.status === 409 && !isNew) {
+      if (err.status === 409 && isNew) {
+        setConflict({ kind: 'exists', scopeKey: scopeKeyFor(scopeType, isAdmin ? orgInput : ownOrgId, teamInput) });
+      } else if (err.status === 409) {
         await handleConflict();
       } else {
         setError(explain(err));
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Open the policy that already holds this scope. The draft stays until the user confirms the switch. */
+  async function openExisting() {
+    setBusy(true);
+    try {
+      const found = await findPolicyByScope(conflict.scopeKey);
+      if (found) {
+        onOpen?.(found);
+      } else {
+        setConflict(null);
+        setError({ message: 'That policy no longer exists. Save again to create it.' });
+      }
+    } catch {
+      setError({ message: 'Could not open the existing policy. Try again.' });
     } finally {
       setBusy(false);
     }
@@ -101,6 +137,14 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
     setText(prettyJson(document));
     setError(null);
     setNotice('');
+  }
+
+  function chooseVersion(document) {
+    if (dirty) {
+      setPendingVersion({ document });
+      return;
+    }
+    loadVersion(document);
   }
 
   /** Adopt the latest saved revision after a conflict; it becomes the new base for saving. */
@@ -117,18 +161,21 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
     setBusy(true);
     setDeleteError('');
     try {
-      await deletePolicy(policy.id);
+      await deletePolicy(policy.id, baseRevision);
       setConfirmDelete(false);
       queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'policies'] });
       onDeleted?.();
     } catch (err) {
-      setDeleteError(explain(err).message);
+      setDeleteError(err.status === 409
+        ? 'This policy changed after you loaded it. Cancel, reload the policy, then delete it.'
+        : errorText(explain(err)));
     } finally {
       setBusy(false);
     }
   }
 
   const docId = `${ids}-doc`;
+  const busyConflict = busy || conflict?.kind === 'checking';
 
   return (
     <section aria-label="Edit policy" className="ai-card">
@@ -147,13 +194,27 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
           {isAdmin && scopeType !== 'global' ? (
             <div className="form-group">
               <label htmlFor={`${ids}-org`}>Organization ID</label>
-              <input id={`${ids}-org`} value={orgInput} onChange={(e) => setOrgInput(e.target.value)} inputMode="numeric" />
+              <input
+                id={`${ids}-org`}
+                value={orgInput}
+                onChange={(e) => { setOrgInput(e.target.value); setIdErrors({ ...idErrors, org: undefined }); }}
+                inputMode="numeric"
+                aria-invalid={idErrors.org ? 'true' : undefined}
+              />
+              {idErrors.org ? <p role="alert" className="alert-error">{idErrors.org}</p> : null}
             </div>
           ) : null}
           {scopeType === 'team' ? (
             <div className="form-group">
               <label htmlFor={`${ids}-team`}>Team ID</label>
-              <input id={`${ids}-team`} value={teamInput} onChange={(e) => setTeamInput(e.target.value)} inputMode="numeric" />
+              <input
+                id={`${ids}-team`}
+                value={teamInput}
+                onChange={(e) => { setTeamInput(e.target.value); setIdErrors({ ...idErrors, team: undefined }); }}
+                inputMode="numeric"
+                aria-invalid={idErrors.team ? 'true' : undefined}
+              />
+              {idErrors.team ? <p role="alert" className="alert-error">{idErrors.team}</p> : null}
             </div>
           ) : null}
         </div>
@@ -177,45 +238,72 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
       {readOnly ? <p className="ai-help">Only a platform admin can edit the global policy.</p> : null}
 
       {error ? (
-        <p role="alert" className="alert-error">
+        <p role="alert" className="alert-error ai-wrap">
           {error.message}
           {error.field ? ` Field: ${error.field}` : ''}
         </p>
       ) : null}
       {notice ? <p role="status" className="alert-success">{notice}</p> : null}
 
-      {conflict ? (
+      {conflict?.kind === 'checking' ? <p role="status">Checking the latest saved revision...</p> : null}
+
+      {conflict?.kind === 'stale' ? (
         <div role="alert" className="ai-conflict">
-          {conflict.revision != null ? (
-            <p>
-              Someone saved this policy while you were editing. The latest saved revision is {conflict.revision}.
-              Your draft is kept above. Choose which version to keep.
-            </p>
-          ) : (
-            <p>Could not load the latest revision. Reload the page before saving.</p>
-          )}
-          {conflict.document ? (
-            <pre aria-label="Latest saved document" className="ai-pre">{prettyJson(conflict.document)}</pre>
-          ) : null}
-          {conflict.revision != null ? (
-            <div className="form-actions">
-              <button type="button" className="btn-primary" disabled={busy} onClick={() => save(conflict.revision)}>
-                Save my draft as revision {conflict.revision}
-              </button>
-              {conflict.document ? (
-                <button type="button" className="btn-secondary" disabled={busy} onClick={() => adoptLatest(conflict)}>
-                  Discard my draft and use revision {conflict.revision}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          <p>
+            Someone saved this policy while you were editing. The latest saved revision is {conflict.revision}.
+            Your draft is kept above. Choose which version to keep.
+          </p>
+          <pre aria-label="Latest saved document" className="ai-pre">{prettyJson(conflict.document)}</pre>
+          <div className="form-actions">
+            <button type="button" className="btn-primary" disabled={busy} onClick={() => save(conflict.revision)}>
+              Save my draft as revision {conflict.revision}
+            </button>
+            <button type="button" className="btn-secondary" disabled={busy} onClick={() => adoptLatest(conflict)}>
+              Discard my draft and use revision {conflict.revision}
+            </button>
+          </div>
         </div>
       ) : null}
 
-      {!readOnly && !conflict ? (
+      {conflict?.kind === 'unknown' ? (
+        <div role="alert" className="ai-conflict">
+          <p>Could not load the latest revision. Your draft is kept. Try again before saving.</p>
+          <div className="form-actions">
+            <button type="button" className="btn-secondary" onClick={handleConflict}>Try again</button>
+          </div>
+        </div>
+      ) : null}
+
+      {conflict?.kind === 'deleted' ? (
+        <div role="alert" className="ai-conflict">
+          <p>This policy was deleted while you were editing. Your draft is kept above.</p>
+          <div className="form-actions">
+            <button type="button" className="btn-primary" disabled={busy} onClick={() => save(0)}>
+              Recreate the policy from my draft
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {conflict?.kind === 'exists' ? (
+        <div role="alert" className="ai-conflict">
+          <p className="ai-wrap">
+            A policy for {conflict.scopeKey} already exists. Your draft is kept above. Open the existing policy to edit it instead.
+          </p>
+          <div className="form-actions">
+            <button type="button" className="btn-secondary" disabled={busy} onClick={openExisting}>
+              Open the existing policy
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {!readOnly && (!conflict || conflict.kind === 'deleted') ? (
         <div className="form-actions">
-          <button type="button" className="btn-primary" disabled={busy} onClick={() => save()}>Save policy</button>
-          {!isNew ? (
+          {conflict ? null : (
+            <button type="button" className="btn-primary" disabled={busyConflict} onClick={() => save()}>Save policy</button>
+          )}
+          {!isNew && !conflict ? (
             <button type="button" className="btn-danger" disabled={busy} onClick={() => setConfirmDelete(true)}>
               Delete policy
             </button>
@@ -223,7 +311,7 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
         </div>
       ) : null}
 
-      {!isNew ? <PolicyRevisions policyId={policy.id} onUse={loadVersion} /> : null}
+      {!isNew ? <PolicyRevisions policyId={policy.id} onUse={chooseVersion} /> : null}
 
       {confirmDelete ? (
         <ConfirmDialog
@@ -235,6 +323,23 @@ export default function PolicyEditor({ policy, isAdmin, onDirtyChange, onSaved, 
           onCancel={() => setConfirmDelete(false)}
         >
           <p>{policy.scope_key} will stop applying to endpoints. Its history is kept.</p>
+          {dirty ? <p>Your unsaved draft will be lost too.</p> : null}
+        </ConfirmDialog>
+      ) : null}
+
+      {pendingVersion ? (
+        <ConfirmDialog
+          title="Replace your draft?"
+          confirmLabel="Replace draft"
+          cancelLabel="Keep my draft"
+          onConfirm={() => {
+            const { document } = pendingVersion;
+            setPendingVersion(null);
+            loadVersion(document);
+          }}
+          onCancel={() => setPendingVersion(null)}
+        >
+          <p>Your draft has changes that have not been saved. Loading this version replaces them.</p>
         </ConfirmDialog>
       ) : null}
     </section>

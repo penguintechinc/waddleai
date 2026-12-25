@@ -17,6 +17,7 @@
 .ai-pre { background: #1e293b; color: #e2e8f0; border-radius: 6px; padding: 0.75rem; overflow: auto; max-height: 20rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-editor { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; background: #1e293b; color: #e2e8f0; }
 .ai-wrap { overflow-wrap: anywhere; word-break: break-word; max-width: 28rem; }
+.ai-utc { color: #cbd5e1; font-size: 0.85em; }
 .ai-token { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; background: #1e293b; color: #e2e8f0; }
 .ai-status { font-weight: 600; padding: 0.1rem 0.5rem; border-radius: 999px; }
 .ai-status-active { background: #14532d; color: #bbf7d0; }

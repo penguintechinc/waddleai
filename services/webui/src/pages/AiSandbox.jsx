@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { listPolicies, retryUnlessClientError } from '../api/aiSandbox';
 import AuditTab from '../components/aiSandbox/AuditTab';
 import ConfirmDialog from '../components/aiSandbox/ConfirmDialog';
+import LoadFailure from '../components/aiSandbox/LoadFailure';
 import MachinesTab from '../components/aiSandbox/MachinesTab';
 import PoliciesTab from '../components/aiSandbox/PoliciesTab';
 import SandboxesTab from '../components/aiSandbox/SandboxesTab';
@@ -18,7 +19,10 @@ const TABS = [
 
 const ALLOWED_ROLES = ['admin', 'resource_manager'];
 
-/** AI sandbox admin page: policies, machines, sandboxes and audit. The API is the authority on every action. */
+/**
+ * AI sandbox admin page: policies, machines, sandboxes and audit. The API is the authority on every action.
+ * A failed background refresh shows a banner and keeps the tabs mounted, so drafts and one-time tokens survive.
+ */
 export default function AiSandbox() {
   const { user } = useAuth();
   const role = user?.role;
@@ -30,7 +34,7 @@ export default function AiSandbox() {
   const [pendingTab, setPendingTab] = useState(null);
   const tabRefs = useRef({});
 
-  // One cheap read doubles as the feature-flag probe. Only this page-level 404 means "flag off".
+  // One cheap read doubles as the feature-flag probe. Only a 404 with no data yet means "flag off".
   const probe = useQuery({
     queryKey: ['ai-sandbox', 'policies', 1],
     queryFn: () => listPolicies({ page: 1, limit: 20 }),
@@ -38,13 +42,15 @@ export default function AiSandbox() {
     retry: retryUnlessClientError,
   });
 
+  /** Returns true when the tab is now shown (or already was), false when a confirm is pending. */
   function requestTab(id) {
-    if (id === tab) return;
+    if (id === tab) return true;
     if (dirty) {
       setPendingTab(id);
-      return;
+      return false;
     }
     setTab(id);
+    return true;
   }
 
   function onTabKeyDown(event) {
@@ -57,8 +63,7 @@ export default function AiSandbox() {
     if (next === null) return;
     event.preventDefault();
     const id = TABS[next].id;
-    requestTab(id);
-    tabRefs.current[id]?.focus();
+    if (requestTab(id)) tabRefs.current[id]?.focus();
   }
 
   if (!allowed) {
@@ -79,23 +84,21 @@ export default function AiSandbox() {
     );
   }
 
-  if (probe.isError && probe.error.status === 404) {
-    return (
-      <div className="ai-page">
-        <h1 className="ai-page-title">AI Sandbox</h1>
-        <p role="status" className="ai-disabled">AI sandbox is not enabled on this server. Ask an operator to turn on the feature flag.</p>
-      </div>
-    );
-  }
+  const hasData = Boolean(probe.data);
 
-  if (probe.isError) {
+  if (probe.isError && !hasData) {
+    if (probe.error.status === 404) {
+      return (
+        <div className="ai-page">
+          <h1 className="ai-page-title">AI Sandbox</h1>
+          <p role="status" className="ai-disabled">AI sandbox is not enabled on this server. Ask an operator to turn on the feature flag.</p>
+        </div>
+      );
+    }
     return (
       <div className="ai-page">
         <h1 className="ai-page-title">AI Sandbox</h1>
-        <div role="alert" className="alert-error">
-          <p>Could not load the AI sandbox.</p>
-          <button type="button" className="btn-sm btn-secondary" onClick={() => probe.refetch()}>Try again</button>
-        </div>
+        <LoadFailure error={probe.error} what="the AI sandbox" onRetry={() => probe.refetch()} />
       </div>
     );
   }
@@ -103,6 +106,12 @@ export default function AiSandbox() {
   return (
     <div className="ai-page">
       <h1 className="ai-page-title">AI Sandbox</h1>
+      {probe.isError && probe.error.status === 404 ? (
+        <p role="alert" className="alert-error">AI sandbox is no longer enabled on this server. Changes will fail until it is turned on again.</p>
+      ) : null}
+      {probe.isError && probe.error.status !== 404 ? (
+        <LoadFailure error={probe.error} what="the AI sandbox" hasData onRetry={() => probe.refetch()} />
+      ) : null}
       <div role="tablist" aria-label="AI sandbox sections" className="ai-tabs" onKeyDown={onTabKeyDown}>
         {TABS.map((t) => {
           const selected = t.id === tab;
@@ -128,7 +137,9 @@ export default function AiSandbox() {
       </div>
 
       <div role="tabpanel" id={`ai-panel-${tab}`} aria-labelledby={`ai-tab-${tab}`}>
-        {tab === 'policies' ? <PoliciesTab isAdmin={isAdmin} onDirtyChange={setDirty} /> : null}
+        {tab === 'policies' ? (
+          <PoliciesTab isAdmin={isAdmin} ownOrgId={user?.organization_id} onDirtyChange={setDirty} />
+        ) : null}
         {tab === 'machines' ? <MachinesTab isAdmin={isAdmin} organizationId={user?.organization_id} /> : null}
         {tab === 'sandboxes' ? <SandboxesTab /> : null}
         {tab === 'audit' ? <AuditTab /> : null}

@@ -1,14 +1,16 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createEnrollmentToken } from '../../api/aiSandbox';
 import Dialog from './Dialog';
+import { errorText } from './format';
 
 const HOUR_CHOICES = [1, 24, 72, 168];
 
 /**
  * Creates an enrollment token and shows it once. The token lives only in this component's state:
  * it is never stored in a query cache, the URL, web storage or a log line.
+ * ``sendOrganization`` is true for a platform admin; others get their own organisation server-side.
  */
-export default function EnrollmentDialog({ organizationId, onClose }) {
+export default function EnrollmentDialog({ organizationId, sendOrganization, onClose }) {
   const [label, setLabel] = useState('');
   const [hours, setHours] = useState(24);
   const [busy, setBusy] = useState(false);
@@ -17,19 +19,34 @@ export default function EnrollmentDialog({ organizationId, onClose }) {
   const [copyNote, setCopyNote] = useState('');
   const tokenInput = useRef(null);
 
+  const orgLine = organizationId != null
+    ? `Machines that enroll with this token join organization ${organizationId}.`
+    : 'Machines that enroll with this token join your organization.';
+
+  useEffect(() => {
+    if (token) {
+      tokenInput.current?.focus();
+      tokenInput.current?.select();
+    }
+  }, [token]);
+
   async function create(event) {
     event.preventDefault();
+    if (!label.trim()) {
+      setError('Enter a label for this token.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       const created = await createEnrollmentToken({
         label: label.trim(),
         expires_in_hours: Number(hours),
-        organization_id: organizationId,
+        ...(sendOrganization ? { organization_id: organizationId } : {}),
       });
       setToken(created.token);
     } catch (err) {
-      setError(err.message);
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -46,9 +63,10 @@ export default function EnrollmentDialog({ organizationId, onClose }) {
   }
 
   return (
-    <Dialog title="Create enrollment token" onClose={onClose}>
+    <Dialog title="Create enrollment token" onClose={onClose} busy={busy}>
       {token ? (
         <div className="ai-dialog-body">
+          <p>{orgLine}</p>
           <p>Copy this token now. It is shown only once and cannot be displayed again.</p>
           <label htmlFor="ai-enroll-token">Enrollment token</label>
           <input
@@ -69,9 +87,17 @@ export default function EnrollmentDialog({ organizationId, onClose }) {
         </div>
       ) : (
         <form className="ai-dialog-body" onSubmit={create}>
+          <p>{orgLine}</p>
           <div className="form-group">
-            <label htmlFor="ai-enroll-label">Label</label>
-            <input id="ai-enroll-label" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={120} />
+            <label htmlFor="ai-enroll-label">Label (required)</label>
+            <input
+              id="ai-enroll-label"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              maxLength={120}
+              required
+              aria-required="true"
+            />
           </div>
           <div className="form-group">
             <label htmlFor="ai-enroll-hours">Expires in hours</label>

@@ -2,18 +2,25 @@ import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { listPolicies, retryUnlessClientError } from '../../api/aiSandbox';
 import ConfirmDialog from './ConfirmDialog';
+import LoadFailure from './LoadFailure';
 import Pager from './Pager';
 import PolicyEditor from './PolicyEditor';
 import PolicyPreview from './PolicyPreview';
+import usePageClamp from './usePageClamp';
 
-const keyOf = (selection) => (selection?.policy ? `p${selection.policy.id}` : 'new');
+// Nothing selected, a new draft and each saved policy get distinct keys, so opening a draft is never a no-op.
+const keyOf = (selection) => {
+  if (!selection) return 'none';
+  return selection.policy ? `p${selection.policy.id}` : 'new';
+};
 
 /** Policy list, editor and effective-policy preview. Switching away from a dirty draft asks first. */
-export default function PoliciesTab({ isAdmin, onDirtyChange }) {
+export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
   const [page, setPage] = useState(1);
   const [selection, setSelection] = useState(null);
   const [dirty, setDirty] = useState(false);
   const [pending, setPending] = useState(null);
+  const [version, setVersion] = useState(0);
 
   const query = useQuery({
     queryKey: ['ai-sandbox', 'policies', page],
@@ -22,6 +29,7 @@ export default function PoliciesTab({ isAdmin, onDirtyChange }) {
   });
   const policies = query.data?.data ?? [];
   const pages = query.data?.meta?.pagination?.pages ?? 1;
+  usePageClamp(page, pages, query.isSuccess, setPage);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -29,8 +37,10 @@ export default function PoliciesTab({ isAdmin, onDirtyChange }) {
 
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
+  /** Selecting the policy already open changes nothing, so an unsaved draft keeps its guard. */
   function choose(target) {
-    if (dirty && keyOf(target) !== keyOf(selection)) {
+    if (keyOf(target) === keyOf(selection)) return;
+    if (dirty) {
       setPending(target);
       return;
     }
@@ -46,6 +56,7 @@ export default function PoliciesTab({ isAdmin, onDirtyChange }) {
   }
 
   const newPolicy = () => choose({ policy: null });
+  const editorKey = keyOf(selection);
 
   return (
     <section aria-labelledby="ai-policies-heading" className="ai-tab-panel">
@@ -55,16 +66,10 @@ export default function PoliciesTab({ isAdmin, onDirtyChange }) {
       </p>
 
       {query.isPending ? <p role="status">Loading policies...</p> : null}
-      {query.isError && !query.data ? (
-        <div role="alert" className="alert-error">
-          <p>Could not load policies.</p>
-          <button type="button" className="btn-sm btn-secondary" onClick={() => query.refetch()}>Try again</button>
-        </div>
+      {query.isError ? (
+        <LoadFailure error={query.error} what="policies" hasData={Boolean(query.data)} onRetry={() => query.refetch()} />
       ) : null}
-      {query.isError && query.data ? (
-        <p role="alert" className="alert-error">Could not refresh the list. Showing the last loaded policies.</p>
-      ) : null}
-      {query.data && policies.length === 0 ? <p>No policies yet.</p> : null}
+      {query.isSuccess && policies.length === 0 ? <p>No policies yet.</p> : null}
 
       {policies.length > 0 ? (
         <ul className="ai-scope-list" aria-label="Policies by scope">
@@ -90,21 +95,28 @@ export default function PoliciesTab({ isAdmin, onDirtyChange }) {
 
       {selection ? (
         <PolicyEditor
-          key={keyOf(selection)}
+          key={editorKey}
           policy={selection.policy}
           isAdmin={isAdmin}
+          ownOrgId={ownOrgId}
           onDirtyChange={setDirty}
-          onSaved={(row) => setSelection({ policy: row })}
+          onOpen={(found) => choose({ policy: found })}
+          onSaved={(row) => {
+            // A slow save must not move the user back to the scope it was saved from.
+            setSelection((current) => (keyOf(current) === editorKey ? { policy: row } : current));
+            setVersion((v) => v + 1);
+          }}
           onDeleted={() => {
             setDirty(false);
             setSelection(null);
+            setVersion((v) => v + 1);
           }}
         />
       ) : (
         <p className="ai-help">Select a policy to edit it, or create a new one.</p>
       )}
 
-      <PolicyPreview isAdmin={isAdmin} />
+      <PolicyPreview isAdmin={isAdmin} version={version} />
 
       {pending ? (
         <ConfirmDialog

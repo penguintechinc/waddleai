@@ -97,7 +97,7 @@ describe('AI sandbox page', () => {
     const { client } = renderAs('admin', routes);
     fireEvent.click(await screen.findByRole('tab', { name: 'Machines' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Create enrollment token' }));
-    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'laptop' } });
+    fireEvent.change(screen.getByLabelText(/^Label/), { target: { value: 'laptop' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
     expect(await screen.findByDisplayValue(TOKEN)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));

@@ -1,6 +1,6 @@
 import Dialog from './Dialog';
 
-/** Yes/no confirmation. Escape and Cancel both close it without running the action. */
+/** Yes/no confirmation. Escape and Cancel close it without running the action, unless a request is running. */
 export default function ConfirmDialog({
   title,
   children,
@@ -12,7 +12,7 @@ export default function ConfirmDialog({
   error = '',
 }) {
   return (
-    <Dialog title={title} onClose={onCancel}>
+    <Dialog title={title} onClose={onCancel} busy={busy}>
       <div className="ai-dialog-body">{children}</div>
       {error ? <p role="alert" className="alert-error">{error}</p> : null}
       <div className="form-actions">

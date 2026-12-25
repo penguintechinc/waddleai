@@ -75,7 +75,7 @@ describe('AI sandbox edge paths', () => {
     await screen.findByRole('button', { name: 'global' });
     fireEvent.change(screen.getByLabelText('Preview team ID'), { target: { value: '5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Preview effective policy' }));
-    expect(await screen.findByText('Every field is set by at least one policy.')).toBeInTheDocument();
+    expect(await screen.findByText('Every field is set by the global or organisation policy.')).toBeInTheDocument();
     expect(axios.get).toHaveBeenCalledWith(`${BASE}/policies/effective`, { params: { organization_id: undefined, team_id: '5' } });
   });
 
@@ -91,7 +91,7 @@ describe('AI sandbox edge paths', () => {
     renderAs('admin', routes);
     const editor = await openGlobal();
     fireEvent.click(within(editor).getByRole('button', { name: 'Save policy' }));
-    expect(await within(editor).findByText('Could not load the latest revision. Reload the page before saving.')).toBeInTheDocument();
+    expect(await within(editor).findByText('Could not load the latest revision. Your draft is kept. Try again before saving.')).toBeInTheDocument();
     expect(within(editor).queryByRole('button', { name: /Save my draft/ })).not.toBeInTheDocument();
   });
 
@@ -134,7 +134,7 @@ describe('AI sandbox edge paths', () => {
     fireEvent.change(screen.getByLabelText('Team ID'), { target: { value: '5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
     await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-    expect(put.mock.calls[0][0].body).toEqual({ scope_type: 'team', document: { version: 1 }, team_id: 5 });
+    expect(put.mock.calls[0][0].body).toEqual({ scope_type: 'team', document: { version: 1 }, team_id: 5, expected_revision: 0 });
   });
 
   it('shows the revision history retry and the cancel path on the enrollment dialog', async () => {

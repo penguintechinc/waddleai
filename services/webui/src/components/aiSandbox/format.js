@@ -50,3 +50,12 @@ export function parseDocument(text) {
     return { error: 'The policy document is not valid JSON. Fix it before saving.' };
   }
 }
+
+/** Ids typed into the page are plain digits only: "1,200" and "12abc" are refused before a request. */
+export const isId = (value) => /^\d+$/.test(String(value ?? '').trim());
+
+/** The message for an error, with the API's ``field`` named when it gave one. */
+export function errorText(err) {
+  if (!err) return '';
+  return err.field ? `${err.message} Field: ${err.field}` : err.message;
+}

@@ -59,7 +59,7 @@ describe('AI sandbox policies tab', () => {
     await screen.findByRole('button', { name: 'global' });
     fireEvent.change(screen.getByLabelText('Preview organization ID'), { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Preview effective policy' }));
-    expect(await screen.findByText('No limit set by any policy: resources.cpus, network.endpoints')).toBeInTheDocument();
+    expect(await screen.findByText(/Not set by the global or organisation policy: resources\.cpus, network\.endpoints\. A blank field means no limit/)).toBeInTheDocument();
     expect(axios.get).toHaveBeenCalledWith(`${BASE}/policies/effective`, expect.objectContaining({ params: expect.objectContaining({ organization_id: '1' }) }));
   });
 
@@ -94,7 +94,7 @@ describe('AI sandbox policies tab', () => {
     });
   });
 
-  it('creates a new org policy without sending expected_revision', async () => {
+  it('creates a new org policy with expected_revision 0', async () => {
     const put = vi.fn(ok(okBody(policyRow({ id: 9, scope_type: 'org', scope_key: 'org:2', organization_id: 2 }), { action: 'created' }), 201));
     renderAs('admin', defaultRoutes({ [PUT]: put }));
     fireEvent.click(await screen.findByRole('button', { name: 'New policy' }));
@@ -102,7 +102,7 @@ describe('AI sandbox policies tab', () => {
     fireEvent.change(screen.getByLabelText('Organization ID'), { target: { value: '2' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
     await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-    expect(put.mock.calls[0][0].body).toEqual({ scope_type: 'org', organization_id: 2, document: { version: 1 } });
+    expect(put.mock.calls[0][0].body).toEqual({ scope_type: 'org', organization_id: 2, document: { version: 1 }, expected_revision: 0 });
   });
 
   it('asks before discarding a dirty draft when switching scope', async () => {

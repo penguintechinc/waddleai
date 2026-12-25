@@ -2,10 +2,18 @@ import { useEffect, useId, useRef } from 'react';
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex="0"]';
 
-/** Modal dialog: traps Tab, closes on Escape, and returns focus to the opener when it closes. */
-export default function Dialog({ title, onClose, children }) {
+/**
+ * Modal dialog. Focus stays inside it, including after a focused button is disabled while a request
+ * runs (the browser then drops focus to the page). Escape closes it, except while ``busy``.
+ * Focus returns to the opener when it closes.
+ */
+export default function Dialog({ title, onClose, busy = false, children }) {
   const panel = useRef(null);
   const titleId = useId();
+  const closeRef = useRef(onClose);
+  const busyRef = useRef(busy);
+  closeRef.current = onClose;
+  busyRef.current = busy;
 
   useEffect(() => {
     const opener = document.activeElement;
@@ -16,25 +24,42 @@ export default function Dialog({ title, onClose, children }) {
     };
   }, []);
 
-  function handleKeyDown(event) {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      onClose();
-      return;
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (!panel.current) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (!busyRef.current) closeRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = [...panel.current.querySelectorAll(FOCUSABLE)];
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!panel.current.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     }
-    if (event.key !== 'Tab' || !panel.current) return;
-    const items = [...panel.current.querySelectorAll(FOCUSABLE)];
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
+    function onFocusIn(event) {
+      if (panel.current && !panel.current.contains(event.target)) {
+        (panel.current.querySelector(FOCUSABLE) ?? panel.current).focus();
+      }
     }
-  }
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
+    };
+  }, []);
 
   return (
     <div className="ai-backdrop">
@@ -43,9 +68,8 @@ export default function Dialog({ title, onClose, children }) {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ai-dialog"
+        className="ai-dialog ai-wrap"
         tabIndex={-1}
-        onKeyDown={handleKeyDown}
       >
         <h2 id={titleId} className="ai-dialog-title">{title}</h2>
         {children}

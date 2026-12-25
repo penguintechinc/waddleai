@@ -53,11 +53,14 @@ export const listPolicies = ({ page = 1, limit = 20 } = {}) =>
 export const getEffectivePolicy = ({ organization_id, team_id } = {}) =>
   run(() => axios.get(url('/policies/effective'), { params: { organization_id, team_id } })).then((b) => b.data);
 
-export const listPolicyRevisions = (policyId) => run(() => axios.get(url(`/policies/${policyId}/revisions`)));
+export const listPolicyRevisions = (policyId, { page = 1, limit = 20 } = {}) =>
+  run(() => axios.get(url(`/policies/${policyId}/revisions`), { params: { page, limit } }));
 
 export const savePolicy = (body) => run(() => axios.put(url('/policies'), body));
 
-export const deletePolicy = (policyId) => run(() => axios.delete(url(`/policies/${policyId}`)));
+/** DELETE needs the revision the caller saw; a stale one answers 409. */
+export const deletePolicy = (policyId, expectedRevision) =>
+  run(() => axios.delete(url(`/policies/${policyId}`), { params: { expected_revision: expectedRevision } }));
 
 /** There is no get-by-id route, so a stale-save reload pages the list and matches ``scope_key``. */
 export async function findPolicyByScope(scopeKey) {
@@ -71,6 +74,18 @@ export async function findPolicyByScope(scopeKey) {
 
 export const listMachines = ({ page = 1, limit = 20, status } = {}) =>
   run(() => axios.get(url('/machines'), { params: { page, limit, status: status || undefined } }));
+
+/** Every machine, across pages. The sandbox and audit pages name machines from this list. */
+export const machineIndexKey = ['ai-sandbox', 'machines-index'];
+
+export async function listAllMachines() {
+  const rows = [];
+  for (let page = 1; ; page += 1) {
+    const body = await listMachines({ page, limit: 1000 });
+    rows.push(...body.data);
+    if (page >= body.meta.pagination.pages) return rows;
+  }
+}
 
 export const revokeMachine = (machineId) => run(() => axios.post(url(`/machines/${machineId}/revoke`)));
 

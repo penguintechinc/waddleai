@@ -106,6 +106,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     renderAs('admin', defaultRoutes({ [`POST ${BASE}/enrollment-tokens`]: ok(okBody({ token: TOKEN }), 201) }));
     await tab('Machines');
     fireEvent.click(await screen.findByRole('button', { name: 'Create enrollment token' }));
+    fireEvent.change(screen.getByLabelText(/^Label/), { target: { value: 'laptop' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
     expect(await screen.findByDisplayValue(TOKEN)).toHaveAttribute('readonly');
     fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
@@ -118,6 +119,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     renderAs('admin', defaultRoutes({ [`POST ${BASE}/enrollment-tokens`]: ok(okBody({ token: TOKEN }), 201) }));
     await tab('Machines');
     fireEvent.click(await screen.findByRole('button', { name: 'Create enrollment token' }));
+    fireEvent.change(screen.getByLabelText(/^Label/), { target: { value: 'laptop' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
     const field = await screen.findByDisplayValue(TOKEN);
     fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
@@ -129,6 +131,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     renderAs('admin', defaultRoutes({ [`POST ${BASE}/enrollment-tokens`]: fail(400, { error: 'Label is required' }) }));
     await tab('Machines');
     fireEvent.click(await screen.findByRole('button', { name: 'Create enrollment token' }));
+    fireEvent.change(screen.getByLabelText(/^Label/), { target: { value: 'laptop' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Label is required');
     expect(screen.queryByDisplayValue(TOKEN)).not.toBeInTheDocument();
@@ -154,7 +157,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     const create = within(dialog).getByRole('button', { name: 'Create token' });
     create.focus();
     fireEvent.keyDown(dialog, { key: 'Tab' });
-    expect(within(dialog).getByLabelText('Label')).toHaveFocus();
+    expect(within(dialog).getByLabelText(/^Label/)).toHaveFocus();
     fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
     expect(create).toHaveFocus();
   });
@@ -180,7 +183,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     await tab('Sandboxes');
     fireEvent.click(await screen.findByRole('button', { name: 'Stop sandbox sbx-1' }));
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Stop sandbox sbx-1?' })).getByRole('button', { name: 'Stop sandbox' }));
-    expect(await screen.findByText('Sandbox is not running')).toBeInTheDocument();
+    expect(await screen.findByText(/This sandbox is no longer running/)).toBeInTheDocument();
   });
 
   it('shows an empty sandbox list and a sandbox load failure distinctly', async () => {
@@ -198,7 +201,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     expect(await screen.findByText('blocked.example.net')).toBeInTheDocument();
     expect(audit.mock.calls[0][0].config.params).toEqual({ page: 1, limit: 20, allowed: 'false' });
     fireEvent.change(screen.getByLabelText('Outcome'), { target: { value: 'all' } });
-    fireEvent.change(screen.getByLabelText('Machine ID'), { target: { value: ' ' + MACHINE_ID + ' ' } });
+    fireEvent.change(screen.getByLabelText('Machine'), { target: { value: MACHINE_ID } });
     fireEvent.click(screen.getByRole('button', { name: 'Search audit' }));
     await waitFor(() => expect(audit).toHaveBeenCalledTimes(2));
     expect(audit.mock.calls[1][0].config.params).toEqual({ page: 1, limit: 20, machine_id: MACHINE_ID });
@@ -224,7 +227,7 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     renderAs('admin', defaultRoutes({ [`GET ${BASE}/audit`]: fail(500, { error: 'boom' }) }));
     await tab('Audit');
     fireEvent.click(screen.getByRole('button', { name: 'Search audit' }));
-    expect(await screen.findByText('Could not load the audit log.', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(await screen.findByText('Could not load the audit results.', {}, { timeout: 4000 })).toBeInTheDocument();
   });
 
   it('shows the access notice without fetching for a role that cannot use the page', async () => {

@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { listAudit, retryUnlessClientError } from '../../api/aiSandbox';
+import { listAllMachines, listAudit, machineIndexKey, retryUnlessClientError } from '../../api/aiSandbox';
+import LoadFailure from './LoadFailure';
 import Pager from './Pager';
 import Time from './Time';
-import { toApiTime } from './format';
+import usePageClamp from './usePageClamp';
+import { errorText, toApiTime } from './format';
 
 const EMPTY_FILTERS = { machine_id: '', outcome: 'false', since: '', until: '' };
 
-/** Audit search. Defaults to denied events. Filters apply only on Search, and a new search starts at page 1. */
+/** Audit search. Nothing loads until Search. Searching again with the same filters keeps the results. */
 export default function AuditTab() {
   const [draft, setDraft] = useState(EMPTY_FILTERS);
   const [applied, setApplied] = useState(null);
@@ -20,8 +22,15 @@ export default function AuditTab() {
     enabled: applied !== null,
     retry: retryUnlessClientError,
   });
+  const machines = useQuery({
+    queryKey: machineIndexKey,
+    queryFn: listAllMachines,
+    retry: retryUnlessClientError,
+  });
+  const names = new Map((machines.data ?? []).map((m) => [m.machine_id, m.name]));
   const rows = query.data?.data ?? [];
   const pages = query.data?.meta?.pagination?.pages ?? 1;
+  usePageClamp(page, pages, query.isSuccess, setPage);
 
   function search(event) {
     event.preventDefault();
@@ -31,11 +40,12 @@ export default function AuditTab() {
     }
     setFormError('');
     const params = {
-      machine_id: draft.machine_id.trim() || undefined,
+      machine_id: draft.machine_id || undefined,
       allowed: draft.outcome === 'all' ? undefined : draft.outcome,
       since: toApiTime(draft.since),
       until: toApiTime(draft.until),
     };
+    if (applied && JSON.stringify(params) === JSON.stringify(applied)) return;
     setPage(1);
     setApplied(params);
   }
@@ -47,8 +57,14 @@ export default function AuditTab() {
       <h2 id="ai-audit-heading" className="ai-section-title">Audit log</h2>
       <form className="ai-filters" onSubmit={search}>
         <div className="form-group">
-          <label htmlFor="ai-audit-machine">Machine ID</label>
-          <input id="ai-audit-machine" value={draft.machine_id} onChange={update('machine_id')} />
+          <label htmlFor="ai-audit-machine">Machine</label>
+          <select id="ai-audit-machine" value={draft.machine_id} onChange={update('machine_id')}>
+            <option value="">All machines</option>
+            {(machines.data ?? []).map((m) => (
+              <option key={m.machine_id} value={m.machine_id}>{m.name}</option>
+            ))}
+          </select>
+          {machines.isError ? <p role="alert" className="alert-error">Machine names could not be loaded.</p> : null}
         </div>
         <div className="form-group">
           <label htmlFor="ai-audit-outcome">Outcome</label>
@@ -72,16 +88,13 @@ export default function AuditTab() {
 
       {applied === null ? <p className="ai-help">Choose filters and search.</p> : null}
       {query.isPending && applied !== null ? <p role="status">Searching...</p> : null}
-      {query.isError && !query.data ? (
-        <div role="alert" className="alert-error">
-          <p>Could not load the audit log.</p>
-          <button type="button" className="btn-sm btn-secondary" onClick={() => query.refetch()}>Try again</button>
-        </div>
+      {query.isError && query.error.status === 400 ? (
+        <p role="alert" className="alert-error">{errorText(query.error)}</p>
       ) : null}
-      {query.isError && query.data ? (
-        <p role="alert" className="alert-error">Could not refresh the results. Showing the last results.</p>
+      {query.isError && query.error.status !== 400 ? (
+        <LoadFailure error={query.error} what="the audit results" hasData={Boolean(query.data)} onRetry={() => query.refetch()} />
       ) : null}
-      {query.data && rows.length === 0 ? <p>No audit events match these filters.</p> : null}
+      {query.isSuccess && rows.length === 0 ? <p>No audit events match these filters.</p> : null}
 
       {rows.length > 0 ? (
         <div className="admin-table-card">
@@ -90,6 +103,8 @@ export default function AuditTab() {
               <tr>
                 <th scope="col">When</th>
                 <th scope="col">Outcome</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Sandbox</th>
                 <th scope="col">Host</th>
                 <th scope="col">Port</th>
                 <th scope="col">Program</th>
@@ -101,6 +116,8 @@ export default function AuditTab() {
                 <tr key={row.id}>
                   <td><Time value={row.occurred_at} /></td>
                   <td>{row.allowed ? 'Allowed' : 'Denied'}</td>
+                  <td className="ai-wrap">{names.get(row.machine_id) ?? 'Unknown machine'}</td>
+                  <td className="ai-wrap">{row.sandbox_id}</td>
                   <td className="ai-wrap">{row.host}</td>
                   <td>{row.port}</td>
                   <td className="ai-wrap">{row.binary_path}</td>
