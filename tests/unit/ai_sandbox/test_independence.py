@@ -1,16 +1,46 @@
 """The AI sandbox and agent hooks are independent: neither imports the other; each flag works alone.
 
-The product requires that either feature can be deployed without the other. The first tests read
-the source with ``ast`` and fail on any import edge between the two. The last tests run the real
-HTTP routes with only one feature flag on.
+The product requires that either feature can be deployed without the other. Four checks read the
+source and fail on any import edge between the two:
+
+* the AST edge checks discover every sandbox file and every hooks file by path, so a new file
+  under ``shared``, ``services`` or ``proxy`` is covered without editing a list;
+* the package check fails when a ``shared`` package ``__init__`` re-exports hook code;
+* a fresh interpreter imports the sandbox package and the MCP sandbox adapter and must load no
+  hook module.
+
+Accepted edge: ``models_sqlalchemy.py`` registers all ORM models, so ``api/v1/hooks.py`` loads
+``models_ai_sandbox`` through it. The static checks do not follow that edge because
+``models_sqlalchemy`` is not a sandbox file, and the fresh-interpreter probe does not load it.
+
+``shared/mcp/adapters.py`` and ``shared/mcp/tools.py`` are excluded explicitly: each holds
+code for both features (tool registration and gates), so an edge there is by design.
+
+The last tests run the real HTTP routes and the MCP sandbox read with only one feature flag on.
 """
 
 from __future__ import annotations
 
 import ast
-import glob
+import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+from shared.mcp.ai_sandbox_adapter import DbAiSandboxAdminService
+from shared.mcp.tools import AdminTools, ToolContext
+from tests.unit.management.ai_sandbox_agent_helpers import _sync
+from tests.unit.management.ai_sandbox_fixtures import (  # noqa: F401 -- registers fixtures
+    _GLOBAL_DOC,
+    _admin,
+    _enroll,
+    _issue_enrollment_token,
+    _put,
+    rm_headers,
+)
 from tests.unit.management.conftest import (  # noqa: F401 -- registers fixtures
     _credential_encryption_key,
     flask_app,
@@ -22,20 +52,26 @@ from tests.unit.management.team_fixtures import (  # noqa: F401 -- registers fix
 )
 
 _REPO = Path(__file__).resolve().parents[3]
+_SOURCE_ROOTS = ("shared", "services", "proxy")
 
-_SANDBOX_GLOBS = (
-    "shared/ai_sandbox/*.py",
-    "shared/mcp/ai_sandbox_*.py",
-    "services/management/app/api/v1/ai_sandbox_*.py",
-    "services/management/app/api/v1/_ai_sandbox_common.py",
-    "services/management/app/models_ai_sandbox.py",
+#: Files that hold code for both features. Each is excluded from the edge checks with its reason.
+_EXCLUDED = {
+    "shared/mcp/adapters.py": "holds tool registration for both features",
+    "shared/mcp/tools.py": "holds the sandbox and hooks tool gates for both features",
+}
+
+#: Each prefix must match at least one discovered sandbox file, and the same for hooks.
+_SANDBOX_GROUPS = (
+    "shared/ai_sandbox/",
+    "shared/mcp/ai_sandbox_",
+    "services/management/app/api/v1/ai_sandbox_",
+    "services/management/app/api/v1/_ai_sandbox_common",
+    "services/management/app/models_ai_sandbox",
 )
-
-_HOOK_GLOBS = (
-    "services/management/app/api/v1/hooks.py",
-    "services/management/app/api/v1/hook_rules.py",
-    "services/management/app/api/v1/hook_metrics.py",
-    "shared/security/hooks_*.py",
+_HOOK_GROUPS = (
+    "services/management/app/api/v1/hooks",
+    "services/management/app/api/v1/hook_",
+    "shared/security/hooks_",
 )
 
 _SANDBOX_POLICIES = "/api/v1/ai-sandbox/policies"
@@ -50,17 +86,42 @@ _EVALUATE_BODY = {
 }
 
 
-def _files(globs: tuple[str, ...]) -> list[Path]:
+def _rel(path: Path) -> str:
+    return path.relative_to(_REPO).as_posix()
+
+
+def _all_sources() -> list[Path]:
     found: list[Path] = []
-    for pattern in globs:
-        found.extend(Path(p) for p in sorted(glob.glob(str(_REPO / pattern))))
-    assert found, f"no source files match {globs}"
+    for root in _SOURCE_ROOTS:
+        for path in sorted((_REPO / root).rglob("*.py")):
+            if "__pycache__" not in path.parts and _rel(path) not in _EXCLUDED:
+                found.append(path)
     return found
 
 
+def _is_sandbox(path: Path) -> bool:
+    return "ai_sandbox" in _rel(path)
+
+
+def _is_hook(path: Path) -> bool:
+    stem = path.stem
+    return stem == "hooks" or stem.startswith(("hooks_", "hook_")) or "hooks" in path.parent.parts
+
+
+def _sandbox_files() -> list[Path]:
+    files = [p for p in _all_sources() if _is_sandbox(p)]
+    assert files, "no sandbox source files discovered"
+    return files
+
+
+def _hook_files() -> list[Path]:
+    files = [p for p in _all_sources() if _is_hook(p) and not _is_sandbox(p)]
+    assert files, "no hook source files discovered"
+    return files
+
+
 def _module_name(path: Path) -> str:
-    rel = path.relative_to(_REPO).with_suffix("")
-    parts = list(rel.parts)
+    parts = list(path.relative_to(_REPO).with_suffix("").parts)
     if parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
@@ -91,20 +152,81 @@ def _touches(imported: str, modules: set[str]) -> bool:
     return any(imported == m or imported.startswith(m + ".") for m in modules)
 
 
-def _edges(source_globs: tuple[str, ...], target_globs: tuple[str, ...]) -> list[str]:
-    targets = {_module_name(p) for p in _files(target_globs)}
+def _edges(sources: list[Path], targets: list[Path]) -> list[str]:
+    target_modules = {_module_name(p) for p in targets}
     offending: list[str] = []
-    for path in _files(source_globs):
+    for path in sources:
         for imported in sorted(_imported_modules(path)):
-            if _touches(imported, targets):
+            if _touches(imported, target_modules):
                 offending.append(f"{_module_name(path)} imports {imported}")
     return offending
 
 
-def test_no_cross_imports() -> None:
-    """No sandbox file imports a hooks file, and no hooks file imports a sandbox file."""
-    assert _edges(_SANDBOX_GLOBS, _HOOK_GLOBS) == []
-    assert _edges(_HOOK_GLOBS, _SANDBOX_GLOBS) == []
+def _group_hits(files: list[Path], prefixes: tuple[str, ...]) -> dict[str, list[str]]:
+    rels = [_rel(p) for p in files]
+    return {prefix: [r for r in rels if r.startswith(prefix)] for prefix in prefixes}
+
+
+def test_every_expected_group_is_discovered() -> None:
+    """Both sides and every expected group are non-empty, so the edge checks cannot pass."""
+    for prefix, hits in _group_hits(_sandbox_files(), _SANDBOX_GROUPS).items():
+        assert hits, f"no sandbox file under {prefix}"
+    for prefix, hits in _group_hits(_hook_files(), _HOOK_GROUPS).items():
+        assert hits, f"no hook file under {prefix}"
+
+
+def test_no_sandbox_file_imports_hooks() -> None:
+    """No sandbox file imports a hooks file."""
+    assert _edges(_sandbox_files(), _hook_files()) == []
+
+
+def test_no_hook_file_imports_sandbox() -> None:
+    """No hooks file imports a sandbox file."""
+    assert _edges(_hook_files(), _sandbox_files()) == []
+
+
+def test_shared_package_inits_do_not_reexport_hooks() -> None:
+    """A hooks re-export in a shared package ``__init__`` (e.g. shared/security) is a cross-edge."""
+    inits = [p for p in (_REPO / "shared").rglob("__init__.py") if "__pycache__" not in p.parts]
+    assert inits, "no shared package __init__ files found"
+    hook_modules = {_module_name(p) for p in _hook_files()}
+    offending = [
+        f"{_rel(p)} imports {imported}"
+        for p in inits
+        for imported in sorted(_imported_modules(p))
+        if _touches(imported, hook_modules)
+    ]
+    assert offending == []
+
+
+_PROBE = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import shared.ai_sandbox  # noqa: F401
+import shared.mcp.ai_sandbox_adapter  # noqa: F401
+hook_modules = json.loads(sys.argv[2])
+loaded = sorted(
+    m for m in sys.modules
+    if "hook" in m or any(m == h or m.startswith(h + ".") for h in hook_modules)
+)
+print(json.dumps(loaded))
+"""
+
+
+def test_fresh_interpreter_loads_no_hook_module() -> None:
+    """A clean process importing the sandbox package and MCP adapter loads no hook module."""
+    hook_modules = sorted({_module_name(p) for p in _hook_files()})
+    result = subprocess.run(  # noqa: S603 -- fixed argv, the running interpreter, no shell
+        [sys.executable, "-I", "-c", _PROBE, str(_REPO), json.dumps(hook_modules)],
+        capture_output=True,
+        text=True,
+        cwd=str(_REPO),
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == []
 
 
 async def test_sandbox_flag_alone_serves_sandbox_and_hooks_take_off_path(
@@ -123,6 +245,49 @@ async def test_sandbox_flag_alone_serves_sandbox_and_hooks_take_off_path(
     evaluated = await real_db_client.post(_HOOK_EVALUATE, headers=headers, json=_EVALUATE_BODY)
     assert evaluated.status_code == 200
     assert (await evaluated.get_json())["reason"] == _HOOKS_OFF_REASON
+
+
+async def test_sandbox_flag_alone_runs_policy_enroll_sync_and_mcp_read(
+    real_db_client,  # noqa: F811
+    team_headers,  # noqa: F811
+    team_world,
+    rm_headers,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """Sandbox ON, hooks OFF: policy PUT, enroll, sync and one MCP sandbox read all work."""
+    monkeypatch.setenv("WADDLEAI_FLAG_AI_SANDBOX", "1")
+    monkeypatch.setenv("WADDLEAI_FLAG_AGENT_HOOKS", "0")
+    monkeypatch.setenv("WADDLEAI_FLAG_MCP_V2", "1")
+    client = real_db_client
+
+    body = {"scope_type": "global", "document": _GLOBAL_DOC}
+    put = await _put(client, _admin(team_headers), body)
+    assert put.status_code == 201, await put.get_data()
+
+    token = await _issue_enrollment_token(client, rm_headers())
+    enrolled = await _enroll(client, token)
+    assert enrolled.status_code == 201, await enrolled.get_data()
+    credential = (await enrolled.get_json())["data"]["credential"]
+
+    synced = await _sync(client, credential)
+    assert synced.status_code == 200, await synced.get_data()
+
+    ctx = ToolContext(
+        org_id=team_world.org["a"],
+        user_uuid="7",
+        session_id="sess-1",
+        workspace_hint=None,
+        scopes=frozenset(),
+        authenticated_at=time.time(),
+    )
+    tools = AdminTools(
+        ctx,
+        usage=AsyncMock(),
+        config=AsyncMock(),
+        ai_sandbox=DbAiSandboxAdminService(team_world.db),
+    )
+    listed = await tools.list_ai_sandbox_policies()
+    assert listed is not None
 
 
 async def test_hooks_flag_alone_leaves_sandbox_off(

@@ -7,7 +7,11 @@
 Flag-gated (`waddleai.ai_sandbox`, default off) management API for coding-agent sandboxes on user
 endpoints: scoped policies (global, org, team) merged tighten-only, revision-checked writes, enrollment
 tokens with a rate-limited enrollment endpoint, machine sync with ETag, stop requests, status and audit
-reports, and revoke. Agent hooks stay independent of the sandbox. The endpoint module
+reports, and revoke. Adds an AI Sandbox page to the web UI (policies, machines, sandboxes, audit and
+enrollment) and MCP tools: reads `list_ai_sandbox_policies`, `get_ai_sandbox_effective_policy`,
+`list_ai_sandbox_machines`, `list_ai_sandboxes` and `search_ai_sandbox_audit`; writes
+`manage_ai_sandbox_policy`, `revoke_ai_sandbox_machine` and `stop_ai_sandbox`. Agent hooks stay
+independent of the sandbox. The endpoint module
 (`penguin-ai-sandbox`) is not released yet. Known issue: on SQLite databases built by migration 021,
 audit rows cannot be inserted. See `administration/ai-sandbox.md`.
 

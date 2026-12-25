@@ -18,7 +18,7 @@ report back. The enforcement itself runs on the endpoint, in a gVisor sandbox, i
 
 | Flag | Controls | When off |
 |---|---|---|
-| `waddleai.ai_sandbox` | All `/api/v1/ai-sandbox/*` routes | Routes return `404`. Agent routes return `503` with `feature_disabled`. |
+| `waddleai.ai_sandbox` | `/api/v1/ai-sandbox/*` administrator routes, and the machine routes under `/api/v1/ai-sandbox/agent/*` | Administrator routes return `404`. Machine routes return `503` with `{"error": "feature_disabled"}`. |
 | `waddleai.mcp_v2` | MCP tools (general) | MCP tools refuse to run. |
 
 MCP sandbox tools need **both** `waddleai.mcp_v2` and `waddleai.ai_sandbox`. Enabling only
@@ -51,7 +51,8 @@ team documents in that order. Merging only tightens:
   **intersected**. A scope can remove entries from what a broader scope allows, never add them.
 - `deny` lists are **unioned**. Any scope can deny something.
 - Resource limits take the **minimum** of the values set at each scope.
-- Boolean "allow" switches are ANDed. Any scope that says no wins.
+- Boolean "allow" switches are ANDed. Any scope that says no wins. An omitted `allow_private`
+  in an endpoint means `false`, not unset.
 - A field that is **unset** at a scope means that scope sets no limit for the field. It does not
   block anything. Unset is the identity value for the merge.
 
@@ -63,40 +64,74 @@ If the intersection is empty, the endpoint is dropped.
 The document has these top-level keys: `version`, `network`, `filesystem`, `env`, `credentials`,
 `mcp_servers`, `resources`.
 
-Limits enforced by the API:
+### What a machine receives when a field is unset
+
+Sync responses, the effective policy route and the MCP effective view all return the merged
+document in full form. A field that no scope sets is rendered as follows:
+
+- Lists render empty, which allows nothing: network endpoints, `read_only`, `read_write`,
+  `deny`, environment `pass_through`, `credentials` and `mcp_servers`.
+- Resources render as their defaults: 4 CPUs, 4096 MiB memory, 1024 processes and 65536 open files.
+- The gVisor switches `enforce_tls_sni`, `enforce_binary_identity` and `guest_landlock` are always
+  `true`, and `filesystem.protect_git_hooks` is always `true`. No scope can turn them off.
+
+So with no policy saved at any scope, a machine receives an empty allow-list (no network
+endpoints, no readable or writable paths) with the default resource limits and the gVisor
+switches on. This is the form the module enforces.
+
+### Limits enforced by the API
 
 | Limit | Value |
 |---|---|
 | Document size | 256 KiB (`262144` bytes) |
+| Policy write body | 300 KiB |
 | Endpoints in `network` | 500 |
 | Programs per endpoint | 200 |
 | Resource defaults | 4 CPUs, 4096 MiB memory, 1024 PIDs, 65536 open files |
 | Resource maxima | 1024 CPUs, 16777216 MiB memory, 4194304 PIDs, 1048576 open files |
 
-The `GET /api/v1/ai-sandbox/policies/effective` endpoint returns the merged policy for a
-machine. Fields that are unset at every scope are returned empty there, which is the only place
-unset fields are rendered as empty.
+### Reading the effective policy
 
-## Policy revisions
+`GET /api/v1/ai-sandbox/policies/effective` returns the merged document for one organization,
+and optionally one team. Its query parameters are:
 
-Each policy has a revision number, which starts at 1 when the policy is created.
+- `organization_id`: required for administrators, and ignored for other roles, whose organization
+  comes from their own account. A missing value returns `400`. An unknown organization returns `404`.
+- `team_id`: optional. A team outside the organization returns `404`.
 
-- **Create** (`PUT` with no existing row): returns `201`. Send `expected_revision` as absent, `null`
-  or `0`. A positive `expected_revision` on a new policy returns `409`.
-- **Update** (`PUT` on an existing row): returns `200` only when `expected_revision` equals the
+The response contains `document`, `etag` and `unset_fields`. `unset_fields` lists the fields that
+are unset at the global and organization scopes. It does not consider team policies.
+
+## Policy routes and revisions
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/ai-sandbox/policies` | List current policies |
+| `PUT /api/v1/ai-sandbox/policies` | Create or update the policy at one scope |
+| `DELETE /api/v1/ai-sandbox/policies/{policy_id}` | Delete a policy |
+| `GET /api/v1/ai-sandbox/policies/{policy_id}/revisions` | List a policy's revision history |
+| `GET /api/v1/ai-sandbox/policies/effective` | Merged policy for an organization (and optionally a team) |
+
+There is no `GET /api/v1/ai-sandbox/policies/{policy_id}` route. A request to it returns `405`.
+
+Each scope has a revision number. A scope that never had a policy starts at revision 1. A scope
+whose policy was deleted continues from its stored revision history, so a recreated policy does
+not restart at 1.
+
+- **Create** (`PUT` with no existing policy at that scope): returns `201`. Send `expected_revision`
+  as absent, `null` or `0`. A positive `expected_revision` on a new policy returns `409`.
+- **Update** (`PUT` on an existing policy): returns `200` only when `expected_revision` equals the
   current revision. A missing, `null` or `0` value returns `409`. A mismatch returns `409`. The new
   revision is the current revision plus one.
 - **Delete** (`DELETE`): requires `expected_revision` as a query parameter, at least 1. A missing
   parameter returns `400`, and a mismatch returns `409`. Deleting writes a tombstone revision equal
   to `expected_revision + 1`. A missing or other-organization policy returns `404`.
-- After a delete, a new policy at the same scope continues the revision history from the stored
-  revisions. It does not restart at 1.
 
-Always read the current revision (`GET /api/v1/ai-sandbox/policies/{policy_id}`) before a write,
-and handle `409` by reloading and reviewing the change.
+Read the current revision from `GET /api/v1/ai-sandbox/policies` before a write, and handle `409`
+by reloading and reviewing the change.
 
-The policy write body is capped at 300 KiB. A larger body returns `413` with
-`{"error": "Request body too large"}`.
+A policy write body over 300 KiB returns `413` with `{"error": "Request body too large"}`. This
+response has no `max_bytes` field.
 
 ## Identifiers and formats
 
@@ -112,16 +147,20 @@ The policy write body is capped at 300 KiB. A larger body returns `413` with
 ## Enrollment
 
 1. An administrator creates an enrollment token with `POST /api/v1/ai-sandbox/enrollment-tokens`.
-   The body has `label`, `expires_in_hours` (1 to 168, default 24), and `team_id` or
-   `organization_id` (an administrator must set `organization_id`). The response is `201`, the
-   token is shown once, and the response is marked `Cache-Control: no-store`.
+   The body has `label`, `expires_in_hours` (1 to 168, default 24) and an optional `team_id`.
+   Administrators must also set `organization_id`. For other roles `organization_id` is ignored,
+   and the token belongs to their own organization. The response is `201`, the token is shown
+   once, and the response is marked `Cache-Control: no-store`.
 2. The machine calls `POST /api/v1/ai-sandbox/agent/enroll` with `name`, `platform` and
-   `module_version`, and presents the enrollment token.
+   `module_version`, and presents the enrollment token. The machine takes the token's organization
+   and team.
 3. The machine then holds a credential with a 90-day lifetime. It rotates the credential with
    `POST /api/v1/ai-sandbox/agent/credential/rotate` before it expires.
 
-Each enrollment token is single-use. Unused tokens can be listed and deleted
-(`DELETE /api/v1/ai-sandbox/enrollment-tokens/{token_id}`).
+Each enrollment token is single-use. `GET /api/v1/ai-sandbox/enrollment-tokens` lists all tokens
+for the caller's organization, including used and revoked ones, with pagination.
+`DELETE /api/v1/ai-sandbox/enrollment-tokens/{token_id}` revokes an unused token. It keeps the row,
+so the token still appears in the list, now as revoked.
 
 ### Enrollment rate limit
 
@@ -136,16 +175,20 @@ attempts per 60 seconds. The limit is set by `AI_SANDBOX_ENROLL_RATE_LIMIT_MAX_R
 
 ## Sync, poll and stop
 
-Each machine calls `GET /api/v1/ai-sandbox/agent/sync` and sends its current ETag in
-`If-None-Match`. The response includes:
+Each machine calls `GET /api/v1/ai-sandbox/agent/sync`. The response body includes:
 
-- `policy`: the effective policy for the machine's organization and team.
-- `etag`: changes whenever the effective policy changes. An unchanged policy returns `304`.
+- `policy`: the effective policy for the machine's organization and team, in full form.
+- `etag`: a hash of the policy only. It changes whenever the effective policy changes, and it is
+  the value the machine reports back as `applied_etag`.
 - `poll_interval_s`: 300. The machine should poll at this interval.
-- `max_stale_s`: 604800 (7 days). This is the longest time the machine should keep enforcing
-  a policy it cannot refresh. **WaddleAI only advertises this value. The machine module enforces
-  it.**
-- `stop_sandbox_ids`: sandboxes the machine should stop.
+- `max_stale_s`: 604800 (7 days). The machine module uses this value as its offline limit (see
+  Offline machines below). WaddleAI advertises the value; the module enforces it.
+- `stop_sandbox_ids`: running sandboxes on this machine that have a pending stop request.
+
+The HTTP `ETag` header is different from the body `etag`. It hashes the policy `etag` together
+with the sorted stop list. A machine sends that header value in `If-None-Match`. When nothing has
+changed, the response is `304`. A pending stop request changes the header, so the response is
+`200` even when the policy is unchanged.
 
 Policy edits show on the next poll. Layers are read on every request and are not cached.
 
@@ -161,22 +204,30 @@ Expect a delay of up to one poll interval (300 seconds) plus the time the machin
 
 ## Reports and caps
 
-Machines send two kinds of report:
+Machines send two kinds of report.
 
-- **Status** (`POST /api/v1/ai-sandbox/agent/status`): at most 200 sandboxes per report. A larger
-  report returns `413` with `Too many sandboxes in one report`.
-- **Audit** (`POST /api/v1/ai-sandbox/agent/audit`): at most 500 events per upload. A larger upload
-  returns `413` with `Too many events in one upload`.
+- **Status** (`POST /api/v1/ai-sandbox/agent/status`) is a **complete snapshot** of the machine's
+  sandboxes. It replaces the machine's whole sandbox list. A sandbox that is running in WaddleAI
+  but missing from the report is marked `stopped`, and any pending stop request on it is cleared.
+  A status report must therefore list every sandbox that is still running. It may hold at most
+  200 sandboxes. A larger report returns `413` with `Too many sandboxes in one report`.
+- **Audit** (`POST /api/v1/ai-sandbox/agent/audit`) adds events. Only audit uploads may be split.
+  Each upload holds at most 500 events. A larger upload returns `413` with
+  `Too many events in one upload`. The machine resends any events it did not get accepted.
 
-The application-wide body cap applies to every request. It defaults to 2 MiB
-(`MANAGEMENT_MAX_BODY_BYTES`). A body over that cap returns `413` with
-`{"error": "Request body too large", "max_bytes": <limit>}`. Note that the policy write cap (300 KiB)
-is a separate limit, and its `413` response does not include `max_bytes`.
+Audit event IDs are deduplicated, so resending an accepted event is safe.
 
-A machine that exceeds a cap must split its report. Each split must stay within the cap, and the
-machine must resend the events it did not get accepted.
+Oversized requests return one of two shapes:
 
-Audit events are kept for `AI_SANDBOX_AUDIT_RETENTION_DAYS` days (default 30, maximum 3650).
+- Status and audit routes return `413` with
+  `{"error": "Request body too large", "max_bytes": <limit>}`.
+- Other routes return `413` with `{"error": "Payload Too Large", "message": ...}`, which states the
+  maximum body size in bytes. The application-wide limit (`MANAGEMENT_MAX_BODY_BYTES`) defaults
+  to 2 MiB.
+
+Audit events are pruned when the machine that wrote them uploads again. At that point, WaddleAI
+deletes that machine's events whose `received_at` is older than `AI_SANDBOX_AUDIT_RETENTION_DAYS`
+days (default 30, maximum 3650). Events from a machine that never uploads again are not pruned.
 
 ## Machine states
 
@@ -186,39 +237,53 @@ Audit events are kept for `AI_SANDBOX_AUDIT_RETENTION_DAYS` days (default 30, ma
 | `stale` | No report for 15 minutes. |
 | `revoked` | An administrator revoked the machine. |
 
-Listing machines accepts a `status` filter. Listing sandboxes accepts `state` and `machine_id`
-filters. Audit events accept `allowed`, `since`, `until` and `machine_id` filters. All lists are
-paginated.
+Listing machines accepts `status` and `team_id` filters. Listing sandboxes accepts `state` and
+`machine_id` filters. Audit events accept `allowed`, `since`, `until` and `machine_id` filters.
+All lists are paginated.
 
 ### Offline machines
 
-A machine that cannot reach WaddleAI keeps its last applied policy. It must stop enforcing that
-policy after `max_stale_s` (7 days) without a successful sync. WaddleAI cannot enforce this on the
-machine. Treat any endpoint that has been offline longer than that as not covered by the
-sandbox.
+A machine that cannot reach WaddleAI keeps the last good policy it received. This behaviour belongs
+to the `penguin-ai-sandbox` module. It is not enforced by the WaddleAI API.
+
+- Within `max_stale_s` (default 7 days, configurable in the module) the machine keeps enforcing the
+  last good policy.
+- After that limit, the machine refuses to start **new** sandboxes. Sandboxes that are already
+  running continue.
+- An enrolled machine never falls back to unmanaged mode, even when it is offline.
 
 ### Revoked machines
 
 `POST /api/v1/ai-sandbox/machines/{machine_id}/revoke` sets `revoked_at`. The call is idempotent.
 From that moment, every call the machine makes with its credential returns `410` with
-`Machine revoked`. An expired credential returns `401`.
+`Machine revoked`. An expired credential returns `401`. The machine list keeps the last reported
+state of each sandbox.
 
-Revoking a machine does **not** stamp stop requests on its running sandboxes. An administrator who
-needs a running sandbox stopped must request the stop first, or rely on the machine module to act
-on the revocation. This behaviour depends on the unreleased module.
+Revoking does **not** stamp stop requests on running sandboxes, and a revoked machine cannot fetch
+one. The module behaviour is as follows (it depends on the unreleased module):
+
+- At its next check-in, the module sees `410` and stops its running sandboxes.
+- It refuses new sandboxes until an administrator re-enrolls the machine or unenrolls it.
+
+To confirm that a sandbox has stopped before revoking, do the following in order:
+
+1. Request the stop.
+2. Wait until the sandbox list shows the sandbox as `stopped`.
+3. Revoke the machine.
 
 ## Operator notes
 
-- **Audit writes for MCP tools.** The database role used by the proxy needs `INSERT` on the
-  `audit_log` table. Without it, MCP write tools fail when they record an audit row.
+- **Audit writes for MCP tools.** Only the sandbox MCP write tools record an audit row, and they do
+  so in the same database transaction as the write. The database role used by the proxy needs
+  `INSERT` on the `audit_log` table. If the insert fails, the write is rolled back.
+- **Audit writes for HTTP routes.** HTTP writes record an audit row after the request. If that row
+  cannot be written, the request still succeeds and a warning is logged, so the change is not
+  recorded in the audit log.
 - **SQLite and migration 021.** The `audit_log` table created by migration 021 declares its `id`
   column as `BIGINT` with no integer-primary-key autoincrement on SQLite. An insert that does not
-  supply `id` fails with `NOT NULL constraint failed: audit_log.id`. The MCP audit writer does not
-  supply `id`, so on a SQLite database built by migration 021 audit rows cannot be written. This
-  applies to any deployment that uses SQLite for the audit table. Use a database where the
-  `audit_log` primary key autoincrements, and treat this as a known defect until it is fixed.
-- **Database support.** This feature has not been tested on PostgreSQL or MySQL. Do not assume
-  the feature is validated on either database until that testing is done.
+  supply `id` fails with `NOT NULL constraint failed: audit_log.id`. On a SQLite database built by
+  migration 021, an MCP sandbox write fails and rolls back. An HTTP write succeeds but loses its
+  audit row. Use a database where the `audit_log` primary key autoincrements until this is fixed.
 - **Machine module.** Endpoints need the `penguin-ai-sandbox` module. It is not yet released, so no
   endpoint can enforce a policy until it is.
 - **Enforcement scope.** The sandbox confines agents started through it. It does not stop a user
