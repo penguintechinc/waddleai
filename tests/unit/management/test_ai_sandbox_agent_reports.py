@@ -8,6 +8,7 @@ import pytest
 from services.management.app import audit
 from services.management.app.api.v1 import ai_sandbox_agent as agent
 from services.management.app.api.v1 import ai_sandbox_agent_reports as reports
+from services.management.app.api.v1 import ai_sandbox_agent_validate as validate
 from tests.unit.management.ai_sandbox_agent_helpers import (
     _AUDIT,
     _STATUS,
@@ -192,7 +193,7 @@ async def test_status_oversized_body_is_413_before_parsing(real_db_client, rm_he
     resp = await real_db_client.post(
         _STATUS,
         headers={**_bearer(credential), "Content-Type": "application/json"},
-        data="{" + '"x": "' + "a" * (reports.MAX_REPORT_BODY_BYTES + 10) + '"}',
+        data="{" + '"x": "' + "a" * (real_db_client.app.config["MAX_CONTENT_LENGTH"] + 10) + '"}',
     )
     assert resp.status_code == 413
 
@@ -278,13 +279,8 @@ async def test_audit_one_bad_event_rejects_the_whole_batch(
         pytest.param({"port": True}, "events[0].port", id="bool-port"),
         pytest.param({"port": 65536}, "events[0].port", id="port-high"),
         pytest.param({"allowed": "yes"}, "events[0].allowed", id="allowed-not-bool"),
-        pytest.param({"reason": "r" * 501}, "events[0].reason", id="reason-too-long"),
-        pytest.param({"host": "h" * 254}, "events[0].host", id="host-too-long"),
-        pytest.param({"binary_path": "/" + "b" * 1024}, "events[0].binary_path", id="path-long"),
-        pytest.param({"matched_rule": "m" * 256}, "events[0].matched_rule", id="rule-long"),
         pytest.param({"sandbox_id": "../x"}, "events[0].sandbox_id", id="bad-sandbox"),
         pytest.param({"occurred_at": "2026-12-24T10:00:00"}, "events[0].occurred_at", id="naive"),
-        pytest.param({"reason": "bad\x00char"}, "events[0].reason", id="control-char"),
     ],
 )
 async def test_audit_bad_event_field_is_400(real_db_client, rm_headers, overrides, field) -> None:
@@ -430,6 +426,6 @@ async def test_agent_polling_writes_no_admin_audit_rows(
 
 def test_module_constants_are_the_contract() -> None:
     """The contract numbers are fixed here so a change to them is a deliberate test edit."""
-    assert reports.MAX_SANDBOXES == 200
-    assert reports.MAX_EVENTS == 500
+    assert validate.MAX_SANDBOXES == 200
+    assert validate.MAX_EVENTS == 500
     assert agent.CREDENTIAL_LIFETIME == timedelta(days=90)

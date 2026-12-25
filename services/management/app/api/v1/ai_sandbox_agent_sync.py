@@ -10,10 +10,9 @@ stored layer that no longer parses is a 500 ``stored_policy_invalid``, never a s
 
 import asyncio
 import hashlib
-from datetime import datetime
 from typing import Any
 
-from quart import Response, g, jsonify, request
+from quart import Response, g, jsonify, make_response, request
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -26,6 +25,7 @@ from ._ai_sandbox_common import (
     load_keyed_layers,
     machine_db_error,
     model_table,
+    ok_response,
     require_db,
 )
 from .ai_sandbox_agent import ai_sandbox_agent_bp, require_machine
@@ -97,12 +97,6 @@ async def sync() -> Any:
         response = Response(b"", status=304)
         response.headers["ETag"] = etag
         return response
-    response = jsonify(
-        {
-            "status": "success",
-            "data": data,
-            "meta": {"timestamp": datetime.utcnow().isoformat()},
-        }
-    )
-    response.headers["ETag"] = etag
-    return response
+    reply = await make_response(ok_response(data))
+    reply.headers["ETag"] = etag
+    return reply

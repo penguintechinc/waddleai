@@ -12,7 +12,7 @@ from typing import Any
 
 from penguin_dal.db import DB
 from quart import request
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from shared.auth.permissions import Permission
 
@@ -22,12 +22,14 @@ from ._ai_sandbox_common import (
     BadFieldError,
     bad_field,
     caller_id,
+    canonical_machine_id,
     machine_db_errors,
     model_table,
     ok_response,
     org_filter,
     require_ai_sandbox_enabled,
     require_db,
+    visible_machine_id,
 )
 from ._pagination import PageRequest
 from .ai_sandbox_agent_validate import sandbox_id_ok
@@ -40,28 +42,6 @@ _STATES = ("running", "stopped")
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
-
-
-def canonical_machine_id(raw: str) -> str:
-    """A machine id query value as a canonical UUID string. Anything else is refused."""
-    try:
-        return str(uuid.UUID(raw))
-    except ValueError as exc:
-        raise BadFieldError("machine_id") from exc
-
-
-def visible_machine_id(database: DB, public_id: str, org_id: int | None) -> int | None:
-    """The internal id of a machine in the caller's scope, or None.
-
-    Revoked machines are included.
-    """
-    table = model_table(AISandboxMachine)
-    scope = table.c.public_id == public_id
-    if org_id is not None:
-        scope = scope & (table.c.organization_id == org_id)
-    with database.engine.connect() as conn:
-        row = conn.execute(select(table.c.id).where(scope)).first()
-    return None if row is None else int(row.id)
 
 
 def _state_arg() -> str | None:
@@ -89,15 +69,11 @@ def _list_sandboxes(
         scope.append(instances.c.state == state)
     if machine_db_id is not None:
         scope.append(instances.c.machine_id == machine_db_id)
-    base = select(instances, machines.c.public_id, machines.c.organization_id).select_from(
-        instances.join(machines, instances.c.machine_id == machines.c.id)
-    )
+    join = instances.join(machines, instances.c.machine_id == machines.c.id)
+    base = select(instances, machines.c.public_id, machines.c.organization_id).select_from(join)
+    count_stmt = select(func.count()).select_from(join)
     for clause in scope:
         base = base.where(clause)
-    count_stmt = select(instances.c.id).select_from(
-        instances.join(machines, instances.c.machine_id == machines.c.id)
-    )
-    for clause in scope:
         count_stmt = count_stmt.where(clause)
     ordered = (
         base.order_by(instances.c.updated_at.desc(), instances.c.id.desc())
@@ -105,7 +81,7 @@ def _list_sandboxes(
         .limit(page.limitby[1])
     )
     with database.engine.connect() as conn:
-        total = len(conn.execute(count_stmt).all())
+        total = int(conn.execute(count_stmt).scalar_one())
         rows = conn.execute(ordered).all()
     items = [
         {
@@ -152,16 +128,52 @@ async def list_sandboxes() -> tuple:
     return ok_response(items, 200, page.meta(total))
 
 
+def _stamp_stop(conn: Any, instance_id: int, actor: int | None, now: datetime) -> int:
+    """Stamp one sandbox that is still running and unstamped. Returns the rows matched.
+
+    1 means this request stamped it. 0 means a rival change won the race, so the caller re-reads.
+    """
+    instances = model_table(AISandboxInstance)
+    result = conn.execute(
+        update(instances)
+        .where(
+            instances.c.id == instance_id,
+            instances.c.state == "running",
+            instances.c.stop_requested_at.is_(None),
+        )
+        .values(stop_requested_at=now, stop_requested_by=actor)
+    )
+    return int(result.rowcount)
+
+
+def _answer_after_loss(conn: Any, instance_id: int) -> int:
+    """The HTTP status for the state a rival change left behind, after a lost stamp."""
+    instances = model_table(AISandboxInstance)
+    row = conn.execute(
+        select(instances.c.state, instances.c.stop_requested_at).where(
+            instances.c.id == instance_id
+        )
+    ).first()
+    if row is None:
+        return 404
+    if row.state != "running":
+        return 409
+    return 202  # a rival stamped it first: the first request and actor stand
+
+
 def _request_stop(
     database: DB, public_id: str, sandbox_id: str, org_id: int | None, actor: int | None
 ) -> int:
     """Stamp one running sandbox for stop, in one transaction.
 
-    Returns an HTTP status: 202 accepted (a repeat keeps the first stamp), 404 not visible or not
+    The machine row is locked first, as status does, so a concurrent status report waits. The
+    stamp itself is conditional, so a rival stop or a stopped row cannot be overwritten. Returns
+    an HTTP status: 202 accepted (a repeat keeps the first stamp), 404 not visible or not
     reported, 409 the machine is revoked or the sandbox has already stopped.
     """
     machines = model_table(AISandboxMachine)
     instances = model_table(AISandboxInstance)
+    now = datetime.utcnow()
     with database.engine.begin() as conn:
         scope = machines.c.public_id == public_id
         if org_id is not None:
@@ -171,8 +183,15 @@ def _request_stop(
             return 404
         if machine.revoked_at is not None:
             return 409
+        locked = conn.execute(
+            update(machines)
+            .where(machines.c.id == machine.id, machines.c.revoked_at.is_(None))
+            .values(revoked_at=machines.c.revoked_at)
+        )
+        if locked.rowcount != 1:
+            return 409
         instance = conn.execute(
-            select(instances.c.id, instances.c.state, instances.c.stop_requested_at).where(
+            select(instances.c.id, instances.c.state).where(
                 instances.c.machine_id == machine.id, instances.c.sandbox_id == sandbox_id
             )
         ).first()
@@ -180,13 +199,9 @@ def _request_stop(
             return 404
         if instance.state != "running":
             return 409
-        if instance.stop_requested_at is None:
-            conn.execute(
-                update(instances)
-                .where(instances.c.id == instance.id)
-                .values(stop_requested_at=datetime.utcnow(), stop_requested_by=actor)
-            )
-    return 202
+        if _stamp_stop(conn, instance.id, actor, now) == 1:
+            return 202
+        return _answer_after_loss(conn, instance.id)
 
 
 @ai_sandbox_bp.route("/machines/<uuid:machine_id>/sandboxes/<sandbox_id>/stop", methods=["POST"])

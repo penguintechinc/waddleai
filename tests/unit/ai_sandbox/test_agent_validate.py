@@ -24,6 +24,7 @@ def _event(**overrides) -> dict:
         "host": "api.example.com",
         "port": 443,
         "allowed": True,
+        "reason": "policy",
     }
     return {**base, **overrides}
 
@@ -73,13 +74,33 @@ def test_canonical_uuid_accepts_only_the_lowercase_form() -> None:
 
 
 def test_sandbox_id_ok_matches_the_path_safe_form() -> None:
-    """Lowercase letters, digits, underscore and dash, up to 128 characters, starting alnum."""
+    """Lowercase letters, digits, dot, underscore and dash, up to 128 characters, starting alnum."""
     assert v.sandbox_id_ok("s1-a_b")
+    assert v.sandbox_id_ok("svc.v1")
     assert v.sandbox_id_ok("a" * 128)
     assert not v.sandbox_id_ok("a" * 129)
     assert not v.sandbox_id_ok("-leading")
+    assert not v.sandbox_id_ok(".leading")
     assert not v.sandbox_id_ok("Upper")
+    assert not v.sandbox_id_ok("a/b")
     assert not v.sandbox_id_ok(7)
+
+
+def test_clean_error_replaces_lone_surrogates() -> None:
+    """A lone surrogate from a JSON escape becomes '?', so the text can always be stored."""
+    assert v._clean_error("boom \ud800 end") == "boom ? end"
+
+
+def test_free_text_cleaning_replaces_unsafe_characters_and_cuts_visibly() -> None:
+    """Control characters and surrogates become '?'. Empty becomes None. Long values end in '…'."""
+    assert v._free_text("host", "a\x00b\ud800c", 253) == "a?b?c"
+    assert v._free_text("host", "", 253) is None
+    assert v._free_text("host", None, 253) is None
+    assert v._free_text("host", "x" * 300, 253) == "x" * 252 + "…"
+    assert len(v._free_text("host", "x" * 300, 253)) == 253
+    with pytest.raises(BadFieldError) as info:
+        v._free_text("host", 5, 253)
+    assert info.value.name == "host"
 
 
 def test_clean_error_replaces_control_characters_and_truncates() -> None:
@@ -183,7 +204,6 @@ def test_validate_audit_over_the_cap_is_too_large() -> None:
         ({"event_id": "not-a-uuid"}, "events[0].event_id"),
         ({"occurred_at": "soon"}, "events[0].occurred_at"),
         ({"sandbox_id": "BAD"}, "events[0].sandbox_id"),
-        ({"host": "h" * 254}, "events[0].host"),
     ],
 )
 def test_validate_audit_names_the_bad_event_field(override, field) -> None:
@@ -200,17 +220,21 @@ def test_validate_audit_refuses_a_non_object_event() -> None:
     assert info.value.name == "events[0]"
 
 
-def test_validate_audit_optional_fields_may_be_absent() -> None:
-    """Host, port, binary path, rule and reason are optional and come back as None."""
-    minimal = {
-        "event_id": _EVENT_ID,
-        "occurred_at": _NOW,
-        "sandbox_id": "s1",
-        "allowed": False,
-    }
-    events, _ = v.validate_audit({"events": [minimal], "dropped": 0})
-    assert events[0]["host"] is None and events[0]["port"] is None
-    assert events[0]["allowed"] is False
+def test_validate_audit_host_and_reason_may_be_null() -> None:
+    """Host and reason keys must be present but may be null; they come back as None."""
+    nulls = {**_event(), "host": None, "reason": None}
+    events, _ = v.validate_audit({"events": [nulls], "dropped": 0})
+    assert events[0]["host"] is None and events[0]["reason"] is None
+
+
+@pytest.mark.parametrize("missing", ["host", "port", "reason"])
+def test_validate_audit_required_keys_must_be_present(missing) -> None:
+    """Dropping host, port or reason is a 400 naming that key."""
+    event = _event()
+    del event[missing]
+    with pytest.raises(BadFieldError) as info:
+        v.validate_audit({"events": [event], "dropped": 0})
+    assert info.value.name == f"events[0].{missing}"
 
 
 # ----------------------------------------------------------------------- etag_matches

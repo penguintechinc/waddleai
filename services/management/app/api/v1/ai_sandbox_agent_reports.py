@@ -17,30 +17,31 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from prometheus_client import Counter
-from quart import g, jsonify, request
+from quart import current_app, g, jsonify, request
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from ...extensions import db
 from ...models_ai_sandbox import AISandboxAuditEvent, AISandboxInstance, AISandboxMachine
-from ._ai_sandbox_common import BadFieldError, bad_field, machine_db_error, model_table, require_db
-from .ai_sandbox_agent import ai_sandbox_agent_bp, require_machine
-from .ai_sandbox_agent_validate import (
-    MAX_EVENTS,
-    MAX_SANDBOXES,
-    TooLargeError,
-    validate_audit,
-    validate_status,
+from ._ai_sandbox_common import (
+    BadFieldError,
+    bad_field,
+    machine_db_error,
+    model_table,
+    ok_response,
+    require_db,
 )
-
-__all__ = ["MAX_EVENTS", "MAX_REPORT_BODY_BYTES", "MAX_SANDBOXES", "audit_retention_days"]
+from .ai_sandbox_agent import ai_sandbox_agent_bp, require_machine
+from .ai_sandbox_agent_validate import TooLargeError, validate_audit, validate_status
 
 logger = logging.getLogger(__name__)
 
-#: Largest report body accepted, in bytes. Checked before the body is parsed.
-MAX_REPORT_BODY_BYTES = 1024 * 1024
-
 _DEFAULT_RETENTION_DAYS = 30
+
+#: Longest retention accepted, in days. Above this the setting is clamped, so the cutoff stays
+#: inside the datetime range.
+_MAX_RETENTION_DAYS = 3650
 _RETENTION_ENV = "AI_SANDBOX_AUDIT_RETENTION_DAYS"
 
 #: Events a machine reported as dropped before upload. Operators alert on this counter.
@@ -53,8 +54,8 @@ AUDIT_DROPPED = Counter(
 def audit_retention_days() -> int:
     """Retention for audit events and stopped sandbox rows, from the environment.
 
-    Unset means 30 days. An unparseable or non-positive value also means 30 days, with a warning,
-    so a typo can never turn retention off.
+    Unset means 30 days. Above 3650 it is clamped to 3650, with a warning. An unparseable or
+    non-positive value means 30 days, with a warning, so a typo can never turn retention off.
     """
     raw = os.getenv(_RETENTION_ENV)
     if raw is None:
@@ -68,6 +69,11 @@ def audit_retention_days() -> int:
             "%s=%r is invalid; using %d days", _RETENTION_ENV, raw, _DEFAULT_RETENTION_DAYS
         )
         return _DEFAULT_RETENTION_DAYS
+    if days > _MAX_RETENTION_DAYS:
+        logger.warning(
+            "%s=%r is above the maximum; using %d days", _RETENTION_ENV, raw, _MAX_RETENTION_DAYS
+        )
+        return _MAX_RETENTION_DAYS
     return days
 
 
@@ -75,17 +81,29 @@ def _error(message: str, status: int) -> tuple[Any, int]:
     return jsonify({"error": message}), status
 
 
-async def _read_json_object() -> tuple[dict[str, Any] | None, tuple[Any, int] | None]:
-    """Read the body under the byte cap, then parse it.
+def _too_large() -> tuple[Any, int]:
+    """The one 413 body for an over-cap report, naming the app's body limit."""
+    limit = int(current_app.config["MAX_CONTENT_LENGTH"])
+    return jsonify({"error": "Request body too large", "max_bytes": limit}), 413
 
-    Returns ``(body, None)`` or ``(None, refusal)``.
+
+@ai_sandbox_agent_bp.errorhandler(RequestEntityTooLarge)
+async def _body_too_large(_exc: RequestEntityTooLarge) -> tuple[Any, int]:
+    """A body the framework refuses before the route runs gets the same 413 shape."""
+    return _too_large()
+
+
+async def _read_json_object() -> tuple[dict[str, Any] | None, tuple[Any, int] | None]:
+    """Read the body under the app's byte cap, then parse it.
+
+    Returns ``(body, None)`` or ``(None, refusal)``. Nesting past the parser's depth is a bad body.
     """
     raw = await request.get_data(cache=False)
-    if len(raw) > MAX_REPORT_BODY_BYTES:
-        return None, _error("Request body too large", 413)
+    if len(raw) > int(current_app.config["MAX_CONTENT_LENGTH"]):
+        return None, _too_large()
     try:
         body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, bad_field("body")
     if not isinstance(body, dict):
         return None, bad_field("body")
@@ -130,9 +148,9 @@ def _apply_status(
                 "started_at": row["started_at"],
                 "updated_at": now,
             }
-            if row["state"] == "stopped":
-                values.update(stop_requested_at=None, stop_requested_by=None)
             current = existing.get(sandbox_id)
+            if row["state"] == "stopped" or (current is not None and current.state == "stopped"):
+                values.update(stop_requested_at=None, stop_requested_by=None)
             if current is None:
                 conn.execute(
                     insert(instances).values(machine_id=machine_id, sandbox_id=sandbox_id, **values)
@@ -190,13 +208,7 @@ async def status() -> tuple:
         return machine_db_error(exc, "status")
     if outcome == "revoked":
         return _error("Machine revoked", 410)
-    return jsonify(
-        {
-            "status": "success",
-            "data": {"recorded": len(rows)},
-            "meta": {"timestamp": datetime.utcnow().isoformat()},
-        }
-    ), 200
+    return ok_response({"recorded": len(rows)})
 
 
 def _existing_event_ids(database: Any, machine_db_id: int, event_ids: list[str]) -> set[str]:
@@ -302,13 +314,9 @@ async def audit() -> tuple:
         )
     except SQLAlchemyError as exc:
         return machine_db_error(exc, "audit")
-    if dropped:
+    # A non-empty batch with nothing newly accepted is a retry of a stored batch, so its dropped
+    # count was already counted when the batch was first stored.
+    if dropped and (accepted or not events):
         logger.warning("sandbox machine reported %d dropped audit events", dropped)
         AUDIT_DROPPED.inc(dropped)
-    return jsonify(
-        {
-            "status": "success",
-            "data": {"accepted": accepted, "duplicates": duplicates},
-            "meta": {"timestamp": datetime.utcnow().isoformat()},
-        }
-    ), 200
+    return ok_response({"accepted": accepted, "duplicates": duplicates})

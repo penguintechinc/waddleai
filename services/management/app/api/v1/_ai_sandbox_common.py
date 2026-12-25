@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import traceback
+import uuid
 from collections.abc import Callable
 from datetime import datetime
 from functools import wraps
@@ -17,12 +18,14 @@ from typing import Any, cast
 
 from penguin_dal.db import DB
 from quart import g, jsonify, request
-from sqlalchemy import Table
+from sqlalchemy import Table, select
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
 from shared.auth.permissions import Permission
 from shared.utils.feature_flags import is_feature_enabled
+
+from ...models_ai_sandbox import AISandboxMachine
 
 
 def ok_response(
@@ -325,7 +328,14 @@ def unset_fields(layers: list[SandboxPolicy]) -> list[str]:
     return sorted(names)
 
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+#: Characters a stored text value may not carry: C0 and DEL controls, and lone surrogates. A JSON
+#: ``\\ud800`` escape decodes to a surrogate that no database driver can store.
+UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+
+
+def scrub_unsafe(value: str) -> str:
+    """``value`` with each unsafe character replaced by '?'. Length is preserved."""
+    return UNSAFE_CHARS_RE.sub("?", value)
 
 
 def strict_text(name: str, value: object, max_len: int) -> str:
@@ -336,7 +346,7 @@ def strict_text(name: str, value: object, max_len: int) -> str:
     if type(value) is not str:
         raise BadFieldError(name)
     trimmed = value.strip()
-    if not trimmed or len(trimmed) > max_len or _CONTROL_CHARS_RE.search(trimmed):
+    if not trimmed or len(trimmed) > max_len or UNSAFE_CHARS_RE.search(trimmed):
         raise BadFieldError(name)
     try:
         trimmed.encode("utf-8")
@@ -420,3 +430,25 @@ def machine_db_error(exc: SQLAlchemyError, action: str) -> tuple[Any, int]:
     """
     status, _ = classify_db_error(exc, action)
     return jsonify({"error": _MACHINE_DB_MESSAGES[status]}), status
+
+
+def canonical_machine_id(raw: str) -> str:
+    """A machine id query value as a canonical UUID string. Anything else is refused."""
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError as exc:
+        raise BadFieldError("machine_id") from exc
+
+
+def visible_machine_id(database: DB, public_id: str, org_id: int | None) -> int | None:
+    """The internal id of a machine in the caller's scope, or None.
+
+    Revoked machines are included.
+    """
+    table = model_table(AISandboxMachine)
+    scope = table.c.public_id == public_id
+    if org_id is not None:
+        scope = scope & (table.c.organization_id == org_id)
+    with database.engine.connect() as conn:
+        row = conn.execute(select(table.c.id).where(scope)).first()
+    return None if row is None else int(row.id)

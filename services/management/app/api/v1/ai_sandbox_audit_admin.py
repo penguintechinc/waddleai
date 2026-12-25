@@ -12,7 +12,7 @@ from typing import Any
 
 from penguin_dal.db import DB
 from quart import request
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from shared.auth.permissions import Permission
 
@@ -21,17 +21,18 @@ from ...models_ai_sandbox import AISandboxAuditEvent, AISandboxMachine
 from ._ai_sandbox_common import (
     BadFieldError,
     bad_field,
+    canonical_machine_id,
     machine_db_errors,
     model_table,
     ok_response,
     org_filter,
     require_ai_sandbox_enabled,
     require_db,
+    visible_machine_id,
 )
 from ._pagination import PageRequest
 from .ai_sandbox_agent_validate import parse_aware_time
 from .ai_sandbox_policies import ai_sandbox_bp
-from .ai_sandbox_sandboxes import canonical_machine_id, visible_machine_id
 from .auth import require_auth, require_scope
 
 _NOT_FOUND = ({"error": "Not found"}, 404)
@@ -87,7 +88,7 @@ def _search(
             stmt = stmt.where(clause)
         return stmt
 
-    count_stmt = _filtered(select(events.c.id).select_from(join))
+    count_stmt = _filtered(select(func.count()).select_from(join))
     rows_stmt = (
         _filtered(
             select(
@@ -100,7 +101,7 @@ def _search(
         .limit(page.limitby[1])
     )
     with database.engine.connect() as conn:
-        total = len(conn.execute(count_stmt).all())
+        total = int(conn.execute(count_stmt).scalar_one())
         rows = conn.execute(rows_stmt).all()
     items = [
         {

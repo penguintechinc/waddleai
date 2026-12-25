@@ -1,8 +1,8 @@
 """Pure validators for machine report bodies, and If-None-Match matching for sync.
 
-Nothing here touches the database or the request. Each validator takes plain values and returns
-normalised data, or raises ``BadFieldError`` naming the offending field (never its value), or
-``TooLargeError`` when a list exceeds its contract cap.
+Nothing here touches the database or the request. Structured fields are strict: a bad one raises
+``BadFieldError`` naming the field (never its value). Free text from the sandboxed process is
+cleaned instead, so odd values never reject a batch. ``TooLargeError`` marks a list over its cap.
 """
 
 import re
@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ._ai_sandbox_common import BadFieldError, strict_text
+from ._ai_sandbox_common import BadFieldError, scrub_unsafe, strict_text
 
 #: Most sandboxes one status report may carry.
 MAX_SANDBOXES = 200
@@ -23,11 +23,11 @@ _MAX_INT32 = 2**31 - 1
 #: Timestamps may run this far ahead of the server clock, to allow for machine clock skew.
 MAX_AHEAD = timedelta(hours=24)
 
-_SANDBOX_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,127}")
+_SANDBOX_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 _STATES = frozenset({"running", "stopped"})
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_LAST_ERROR = 500
 _MAX_ETAG = 255
+_ELLIPSIS = "…"
 
 
 class TooLargeError(Exception):
@@ -37,7 +37,8 @@ class TooLargeError(Exception):
 def parse_aware_time(name: str, value: object, *, ahead: timedelta | None = None) -> datetime:
     """An offset-aware ISO 8601 time, returned as naive UTC for storage.
 
-    A naive value, an unparseable one, or one further ahead of now than ``ahead`` is refused.
+    A naive value, an unparseable one, a time whose UTC form falls outside the datetime range, or
+    one further ahead of now than ``ahead`` is refused.
     """
     if type(value) is not str:
         raise BadFieldError(name)
@@ -47,7 +48,10 @@ def parse_aware_time(name: str, value: object, *, ahead: timedelta | None = None
         raise BadFieldError(name) from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise BadFieldError(name)
-    utc = parsed.astimezone(UTC)
+    try:
+        utc = parsed.astimezone(UTC)
+    except OverflowError as exc:
+        raise BadFieldError(name) from exc
     if ahead is not None and utc > datetime.now(UTC) + ahead:
         raise BadFieldError(name)
     return utc.replace(tzinfo=None)
@@ -67,7 +71,7 @@ def _canonical_uuid(name: str, value: object) -> str:
 
 
 def sandbox_id_ok(value: object) -> bool:
-    """True when ``value`` is a well-formed sandbox id: lowercase, short, path-safe."""
+    """True when ``value`` is a well-formed sandbox id: lowercase, dotted or dashed, path-safe."""
     return type(value) is str and _SANDBOX_ID_RE.fullmatch(value) is not None
 
 
@@ -85,13 +89,31 @@ def _optional_text(name: str, value: object, max_len: int) -> str | None:
     return strict_text(name, value, max_len)
 
 
+def _free_text(name: str, value: object, max_len: int) -> str | None:
+    """Free text from the sandboxed process: scrubbed, emptied to None, and cut visibly.
+
+    A value over ``max_len`` is cut to ``max_len`` characters, the last one an ellipsis, so the
+    cut shows. A wrong JSON type is still refused.
+    """
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise BadFieldError(name)
+    cleaned = scrub_unsafe(value)
+    if cleaned == "":
+        return None
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + _ELLIPSIS
+    return cleaned
+
+
 def _clean_error(value: object) -> str | None:
-    """A reported error: control characters become ``?`` and the text is cut to 500 characters."""
+    """A reported error: unsafe characters become '?', and the text is cut to 500 characters."""
     if value is None:
         return None
     if type(value) is not str:
         raise BadFieldError("last_error")
-    return _CONTROL_CHARS_RE.sub("?", value)[:_MAX_LAST_ERROR]
+    return scrub_unsafe(value)[:_MAX_LAST_ERROR]
 
 
 def validate_status(body: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]], str | None]:
@@ -132,7 +154,7 @@ def validate_status(body: dict[str, Any]) -> tuple[str | None, list[dict[str, An
 
 
 def validate_audit(body: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """Check an audit upload. Returns ``(events, dropped)``. One bad event refuses the batch."""
+    """Check an audit upload. Returns ``(events, dropped)``. One bad structured field refuses it."""
     events = body.get("events")
     if not isinstance(events, list):
         raise BadFieldError("events")
@@ -147,14 +169,20 @@ def validate_audit(body: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     return out, dropped
 
 
+_REQUIRED_EVENT_KEYS = ("host", "port", "reason")
+
+
 def _validate_event(prefix: str, item: object) -> dict[str, Any]:
     if not isinstance(item, dict):
         raise BadFieldError(prefix)
+    for key in _REQUIRED_EVENT_KEYS:
+        if key not in item:
+            raise BadFieldError(f"{prefix}.{key}")
     allowed = item.get("allowed")
     if type(allowed) is not bool:
         raise BadFieldError(f"{prefix}.allowed")
     port = item.get("port")
-    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+    if type(port) is not int or not 1 <= port <= 65535:
         raise BadFieldError(f"{prefix}.port")
     return {
         "event_id": _canonical_uuid(f"{prefix}.event_id", item.get("event_id")),
@@ -162,12 +190,12 @@ def _validate_event(prefix: str, item: object) -> dict[str, Any]:
             f"{prefix}.occurred_at", item.get("occurred_at"), ahead=MAX_AHEAD
         ),
         "sandbox_id": _sandbox_id(f"{prefix}.sandbox_id", item.get("sandbox_id")),
-        "host": _optional_text(f"{prefix}.host", item.get("host"), 253),
+        "host": _free_text(f"{prefix}.host", item.get("host"), 253),
         "port": port,
-        "binary_path": _optional_text(f"{prefix}.binary_path", item.get("binary_path"), 1024),
+        "binary_path": _free_text(f"{prefix}.binary_path", item.get("binary_path"), 1024),
         "allowed": allowed,
-        "matched_rule": _optional_text(f"{prefix}.matched_rule", item.get("matched_rule"), 255),
-        "reason": _optional_text(f"{prefix}.reason", item.get("reason"), 500),
+        "matched_rule": _free_text(f"{prefix}.matched_rule", item.get("matched_rule"), 255),
+        "reason": _free_text(f"{prefix}.reason", item.get("reason"), 500),
     }
 
 
@@ -189,15 +217,3 @@ def etag_matches(if_none_match: str | None, etag: str) -> bool:
         if candidate and candidate == etag:
             return True
     return False
-
-
-__all__ = [
-    "MAX_EVENTS",
-    "MAX_SANDBOXES",
-    "TooLargeError",
-    "etag_matches",
-    "parse_aware_time",
-    "sandbox_id_ok",
-    "validate_audit",
-    "validate_status",
-]
