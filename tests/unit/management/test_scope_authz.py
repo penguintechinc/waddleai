@@ -130,9 +130,10 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.AI_SANDBOX_ADMIN.value,
 }
 
-_EXPECTED_ROUTE_COUNT = 156  # 146 audited + 5 AI sandbox policy routes + 5 AI sandbox
-# machine routes (enrollment tokens, machines, revoke). The /agent/* routes authenticate with
-# machine credentials, not require_scope, so they are not counted here.
+_EXPECTED_ROUTE_COUNT = 159  # 146 audited + 5 AI sandbox policy routes + 5 AI sandbox
+# machine routes (enrollment tokens, machines, revoke) + 3 AI sandbox operator routes (sandbox
+# list, stop request, audit search). The /agent/* routes authenticate with machine credentials,
+# not require_scope, so they are not counted here.
 # Audited require_role call sites, both migration waves,
 #   +4 net-new (not a require_role migration; +1 teams: POST /teams -> TEAM_ORG_ADMIN):
 #   +4 fleet savings/chargeback reports (+ /fleet/vllm/* aliases -> FLEET_ADMIN, Plan C8).

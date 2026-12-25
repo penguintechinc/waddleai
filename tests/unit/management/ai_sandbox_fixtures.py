@@ -37,6 +37,10 @@ _ORG_DOC: dict[str, Any] = {"version": 1, "resources": {"mem_mib": 2048}}
 _TEAM_DOC: dict[str, Any] = {"version": 1, "credentials": ["deploy-key"]}
 
 
+#: Raw text for a stored org document that no longer parses (an unknown top-level key).
+_CORRUPT_ORG_DOC = '{"version": 1, "not_a_field": true}'
+
+
 @pytest.fixture(autouse=True)
 def _flag_on(monkeypatch) -> None:
     """The feature flag is default OFF; every test here runs with it ON unless it says otherwise."""

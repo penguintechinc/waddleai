@@ -17,7 +17,7 @@ from tests.unit.management.test_ai_sandbox_agent_auth import _enrolled, _sha
 async def test_agent_requests_are_audited_without_secrets(
     real_db_client, rm_headers, team_world, monkeypatch
 ) -> None:
-    """Enroll and rotate each produce one audit record, with no token, credential or hash in it.
+    """Enroll and rotate each produce one audit record for the org, with no secret in it.
 
     The records are captured at the single write point. The SQLite test schema cannot store
     the audit row (its BigInteger primary key is not an autoincrement rowid there), so the row
@@ -35,7 +35,8 @@ async def test_agent_requests_are_audited_without_secrets(
     assert enroll.status_code == 201
     assert rotate.status_code == 200
     assert enroll.user_id is None and rotate.user_id is None
-    assert enroll.organization_id is None and rotate.organization_id is None
+    assert enroll.organization_id == team_world.org["a"]
+    assert rotate.organization_id == team_world.org["a"]
 
     blob = repr(records)
     for secret in (token, credential, _sha(token), _sha(credential), "Bearer", "Authorization"):

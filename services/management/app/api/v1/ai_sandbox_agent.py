@@ -8,9 +8,9 @@ credential stores a new credential as *pending* and returns it once. The current
 working. The first request made with the pending credential promotes it atomically, and a rotate
 call made with it then issues the next pending credential like any other rotate.
 
-Every route here answers 503 ``feature_disabled`` while the AI sandbox flag is off, before any
-credential is read, and again for the machine's organisation after authentication, before any
-write.
+While the AI sandbox flag is off, every route here answers 503 ``feature_disabled`` and writes
+nothing. Enrollment decides by the organisation of the token it presents, which it looks up
+read-only first. The machine routes decide by the authenticated machine's organisation.
 """
 
 import asyncio
@@ -35,6 +35,7 @@ from shared.utils.feature_flags import is_feature_enabled
 
 from ...extensions import db
 from ...models_ai_sandbox import AISandboxEnrollmentToken, AISandboxMachine
+from ...services.rate_limiter import client_rate_limit_key, get_enroll_rate_limiter
 from ._ai_sandbox_common import (
     AI_SANDBOX_FLAG,
     BadFieldError,
@@ -56,6 +57,8 @@ LAST_SEEN_INTERVAL = timedelta(minutes=1)
 
 #: Distinct id for the flag check before authentication. The agent has no organisation yet.
 _AGENT_FLAG_DISTINCT_ID = "ai-sandbox-agent"
+#: The fixed id that keys failed enrollments, so the limit is per client address.
+_ENROLL_LIMIT_ID = "enroll"
 
 ai_sandbox_agent_bp = Blueprint("ai_sandbox_agent", __name__, url_prefix="/api/v1/ai-sandbox/agent")
 
@@ -105,6 +108,23 @@ def _secret_response(data: dict[str, Any], status: int) -> tuple[Any, int]:
 def _invalid_enrollment() -> tuple[Any, int]:
     """The one 401 for every bad enrollment token, so a caller cannot tell which check failed."""
     return jsonify({"error": "Invalid enrollment token"}), 401
+
+
+def _enroll_failure() -> tuple[Any, int]:
+    """The 401 for a failed enrollment, counted against the per-client enrollment limit.
+
+    Every failed claim spends one token of the client's bucket. Once the bucket is empty the
+    answer is 429 with ``Retry-After``, so a guessing client is slowed without a secret being
+    compared any faster. A valid token never reaches this path, so it is never limited.
+    """
+    decision = get_enroll_rate_limiter().check(
+        client_rate_limit_key(request.remote_addr, _ENROLL_LIMIT_ID)
+    )
+    if not decision.allowed:
+        response = jsonify({"error": "Too many failed enrollment attempts"})
+        response.headers["Retry-After"] = str(decision.retry_after_seconds)
+        return response, 429
+    return _invalid_enrollment()
 
 
 def _invalid_credential() -> tuple[Any, int]:
@@ -425,7 +445,7 @@ async def enroll() -> tuple:
     except BadFieldError as exc:
         return bad_field(exc.name)
     if token_hash is None or org_id is None:
-        return _invalid_enrollment()
+        return _enroll_failure()
     try:
         result = await asyncio.to_thread(
             _claim_and_enroll, database, token_hash, fields, datetime.utcnow()
@@ -435,7 +455,8 @@ async def enroll() -> tuple:
     except SQLAlchemyError as exc:
         return machine_db_error(exc, "enrollment")
     if result is None:
-        return _invalid_enrollment()
+        return _enroll_failure()
+    g.audit_organization_id = org_id
     return _secret_response(result, 201)
 
 

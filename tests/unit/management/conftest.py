@@ -376,6 +376,10 @@ ROUTE_MODULES = [
     "services.management.app.api.v1.ai_sandbox_policies",
     "services.management.app.api.v1.ai_sandbox_machines",
     "services.management.app.api.v1.ai_sandbox_agent",
+    "services.management.app.api.v1.ai_sandbox_agent_sync",
+    "services.management.app.api.v1.ai_sandbox_agent_reports",
+    "services.management.app.api.v1.ai_sandbox_sandboxes",
+    "services.management.app.api.v1.ai_sandbox_audit_admin",
 ]
 
 

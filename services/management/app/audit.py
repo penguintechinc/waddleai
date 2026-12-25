@@ -55,12 +55,49 @@ def _resource_id_from_path(path: str) -> str | None:
     return parts[-1] if len(parts) >= 2 else None
 
 
+_AGENT_PREFIX = "/api/v1/ai-sandbox/agent/"
+_AGENT_ENROLL = "/api/v1/ai-sandbox/agent/enroll"
+_AGENT_ROTATE = "/api/v1/ai-sandbox/agent/credential/rotate"
+_RATE_LIMITED = 429
+
+
+def _agent_record(method: str, path: str, status_code: int) -> AuditRecord | None:
+    """The audit row for an agent request, or None. Only enroll and rotate are audited.
+
+    Enroll is audited for every outcome except a rate-limited refusal, since a failed claim is
+    the event worth seeing. Its organisation is known only once a token is claimed. Rotate is
+    audited only for an authenticated machine, with that machine's organisation. Sync, status
+    and audit uploads are machine traffic and write no admin row.
+    """
+    if path == _AGENT_ENROLL:
+        if status_code == _RATE_LIMITED:
+            return None
+        org_id = getattr(g, "audit_organization_id", None)
+    elif path == _AGENT_ROTATE:
+        machine = getattr(g, "machine", None)
+        if not isinstance(machine, dict):
+            return None
+        org_id = machine.get("organization_id")
+    else:
+        return None
+    return AuditRecord(
+        method=method,
+        path=path,
+        status_code=status_code,
+        user_id=None,
+        organization_id=org_id,
+        resource_id=_resource_id_from_path(path),
+    )
+
+
 def _build_record(status_code: int) -> AuditRecord | None:
     """Assemble an AuditRecord for the current request, or None if not auditable."""
     method = request.method.upper()
     path = request.path
     if method not in _MUTATING_METHODS or not path.startswith(_API_PREFIX):
         return None
+    if path.startswith(_AGENT_PREFIX):
+        return _agent_record(method, path, status_code)
 
     user: dict[str, Any] | None = getattr(g, "user", None)
     user_id = user.get("user_id") if isinstance(user, dict) else None

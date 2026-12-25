@@ -11,6 +11,7 @@ import logging
 import re
 import traceback
 from collections.abc import Callable
+from datetime import datetime
 from functools import wraps
 from typing import Any, cast
 
@@ -22,6 +23,15 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
 from shared.auth.permissions import Permission
 from shared.utils.feature_flags import is_feature_enabled
+
+
+def ok_response(
+    data: Any, status: int = 200, meta: dict[str, Any] | None = None
+) -> tuple[Any, int]:
+    """A success envelope ``{status, data, meta}``, with a timestamp in ``meta``."""
+    body_meta = {"timestamp": datetime.utcnow().isoformat(), **(meta or {})}
+    return jsonify({"status": "success", "data": data, "meta": body_meta}), status
+
 
 logger = logging.getLogger(__name__)
 
