@@ -17,7 +17,7 @@ import asyncio
 import hmac
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any
 
@@ -39,6 +39,7 @@ from ...services.rate_limiter import client_rate_limit_key, get_enroll_rate_limi
 from ._ai_sandbox_common import (
     AI_SANDBOX_FLAG,
     BadFieldError,
+    _read_json_object,
     bad_field,
     machine_db_error,
     model_table,
@@ -92,13 +93,19 @@ def _new_public_id() -> str:
     return new_public_id()
 
 
+def utc_iso(value: datetime) -> str:
+    """An ISO 8601 UTC instant ending in ``Z``. A naive value is UTC, as every stored time is."""
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    return aware.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _secret_response(data: dict[str, Any], status: int) -> tuple[Any, int]:
     """A success envelope that carries a credential. Marked uncacheable."""
     response = jsonify(
         {
             "status": "success",
             "data": data,
-            "meta": {"timestamp": datetime.utcnow().isoformat()},
+            "meta": {"timestamp": utc_iso(datetime.utcnow())},
         }
     )
     response.headers["Cache-Control"] = "no-store"
@@ -267,7 +274,7 @@ def _commit_auth(database: Any, row: _Lookup, presented_hash: str) -> dict[str, 
         "public_id": fresh.public_id,
         "organization_id": int(fresh.organization_id),
         "team_id": None if fresh.team_id is None else int(fresh.team_id),
-        "credential_expires_at": fresh.credential_expires_at.isoformat(),
+        "credential_expires_at": utc_iso(fresh.credential_expires_at),
     }
 
 
@@ -405,7 +412,7 @@ def _claim_and_enroll(
     return {
         "machine_id": public_id,
         "credential": credential,
-        "expires_at": expires_at.isoformat(),
+        "expires_at": utc_iso(expires_at),
     }
 
 
@@ -433,19 +440,21 @@ async def enroll() -> tuple:
     flag_id = str(org_id) if org_id is not None else _AGENT_FLAG_DISTINCT_ID
     if not await _flag_enabled(flag_id):
         return _feature_disabled()
-    body = await request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return bad_field("body")
-    try:
-        fields = {
-            "name": strict_text("name", body.get("name"), 255),
-            "platform": strict_text("platform", body.get("platform"), 255),
-            "module_version": strict_text("module_version", body.get("module_version"), 255),
-        }
-    except BadFieldError as exc:
-        return bad_field(exc.name)
+    body, refusal = await _read_json_object()
+    fields: dict[str, str] = {}
+    if body is not None:
+        try:
+            fields = {
+                "name": strict_text("name", body.get("name"), 255),
+                "platform": strict_text("platform", body.get("platform"), 255),
+                "module_version": strict_text("module_version", body.get("module_version"), 255),
+            }
+        except BadFieldError as exc:
+            refusal = bad_field(exc.name)
     if token_hash is None or org_id is None:
         return _enroll_failure()
+    if refusal is not None:
+        return refusal
     try:
         result = await asyncio.to_thread(
             _claim_and_enroll, database, token_hash, fields, datetime.utcnow()
@@ -486,7 +495,7 @@ async def rotate_credential() -> tuple:
     return _secret_response(
         {
             "credential": credential,
-            "expires_at": expires_at.isoformat(),
+            "expires_at": utc_iso(expires_at),
             "activate_by": machine["credential_expires_at"],
         },
         200,

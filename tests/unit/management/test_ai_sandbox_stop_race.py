@@ -12,7 +12,7 @@ from sqlalchemy import delete, update
 
 from services.management.app.api.v1 import ai_sandbox_sandboxes as sandboxes
 from services.management.app.api.v1._ai_sandbox_common import model_table
-from services.management.app.models_ai_sandbox import AISandboxInstance
+from services.management.app.models_ai_sandbox import AISandboxInstance, AISandboxMachine
 from tests.unit.management.ai_sandbox_agent_helpers import (
     _STATUS,
     _instances,
@@ -114,3 +114,34 @@ async def test_rival_removed_the_row_is_404(
     _race_before_stamp(monkeypatch, rival)
     resp = await real_db_client.post(_stop_url(machine_id), headers=rm_headers(org="a"), json={})
     assert resp.status_code == 404
+
+
+async def test_stop_locks_the_machine_before_it_reads_anything(
+    real_db_client, rm_headers, team_world
+) -> None:
+    """Order: the first statement of a stop is the machine lock UPDATE, then the reads.
+
+    A read before the lock can be served from a snapshot older than a rival's commit (MySQL
+    REPEATABLE READ), which can turn a correct 409 into a 202. The MCP stop takes the lock first.
+    """
+    from sqlalchemy import event
+
+    machine_id = await _running_s1(real_db_client, rm_headers)
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args) -> None:
+        statements.append(statement)
+
+    engine = team_world.db.engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        resp = await real_db_client.post(
+            _stop_url(machine_id), headers=rm_headers(org="a"), json={}
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert resp.status_code == 202
+    table = model_table(AISandboxMachine).name
+    machine_steps = [s.lstrip().upper() for s in statements if table in s]
+    assert machine_steps, statements
+    assert machine_steps[0].startswith("UPDATE"), statements

@@ -59,18 +59,20 @@ _AGENT_PREFIX = "/api/v1/ai-sandbox/agent/"
 _AGENT_ENROLL = "/api/v1/ai-sandbox/agent/enroll"
 _AGENT_ROTATE = "/api/v1/ai-sandbox/agent/credential/rotate"
 _RATE_LIMITED = 429
+_FEATURE_OFF = 503
 
 
 def _agent_record(method: str, path: str, status_code: int) -> AuditRecord | None:
     """The audit row for an agent request, or None. Only enroll and rotate are audited.
 
-    Enroll is audited for every outcome except a rate-limited refusal, since a failed claim is
-    the event worth seeing. Its organisation is known only once a token is claimed. Rotate is
+    Enroll is audited for every outcome except a rate-limited refusal (429) and the flag gate
+    (503), since neither is a claim attempt. A failed claim is the event worth seeing. Its
+    organisation is known only once a token is claimed. Rotate is
     audited only for an authenticated machine, with that machine's organisation. Sync, status
     and audit uploads are machine traffic and write no admin row.
     """
     if path == _AGENT_ENROLL:
-        if status_code == _RATE_LIMITED:
+        if status_code in (_RATE_LIMITED, _FEATURE_OFF):
             return None
         org_id = getattr(g, "audit_organization_id", None)
     elif path == _AGENT_ROTATE:

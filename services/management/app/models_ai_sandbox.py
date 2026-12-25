@@ -69,6 +69,7 @@ class AISandboxPolicyRevision(Base):
             "policy_id", "revision", name="uq_ai_sandbox_policy_revisions_policy_revision"
         ),
         Index("ix_ai_sandbox_policy_revisions_organization_id", "organization_id"),
+        Index("ix_ai_sandbox_policy_revisions_scope_key", "scope_key"),
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)

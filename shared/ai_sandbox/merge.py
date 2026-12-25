@@ -10,6 +10,7 @@ intersection over canonical representations, merging is associative.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from shared.ai_sandbox.document import (
     Endpoint,
@@ -41,15 +42,52 @@ def path_contains(parent: str, child: str) -> bool:
     return parent_base == child_base and child_segs[: len(parent_segs)] == parent_segs
 
 
+#: Trie key that marks the end of a stored path. Segments are strings, so None never clashes.
+_END = None
+
+#: One trie node: child segments keyed by name, and ``_END`` when a stored path ends here.
+_Trie = dict[str | None, Any]
+
+
+def _build_trie(paths: tuple[str, ...]) -> dict[str, _Trie]:
+    """Index paths by base and segment. A node holding ``_END`` is a stored path."""
+    roots: dict[str, _Trie] = {"/": {}, "~": {}}
+    for path in paths:
+        base, segs = _segments(path)
+        node = roots[base]
+        for seg in segs:
+            node = node.setdefault(seg, {})
+        node[_END] = True
+    return roots
+
+
+def _covered(path: str, roots: dict[str, _Trie]) -> bool:
+    """Return True if ``path`` or one of its ancestors is stored in ``roots``."""
+    base, segs = _segments(path)
+    node = roots[base]
+    if node.get(_END):
+        return True
+    for seg in segs:
+        child = node.get(seg)
+        if child is None:
+            return False
+        node = child
+        if node.get(_END):
+            return True
+    return False
+
+
 def _intersect_paths(left: tuple[str, ...], right: tuple[str, ...]) -> tuple[str, ...]:
-    """Intersect two path lists, keeping the deeper path of each containing pair."""
-    kept: set[str] = set()
-    for a in left:
-        for b in right:
-            if path_contains(a, b):
-                kept.add(b)
-            elif path_contains(b, a):
-                kept.add(a)
+    """Intersect two path lists, keeping the deeper path of each containing pair.
+
+    A path of one side survives when it, or an ancestor of it, is on the other side.
+    Each path is split once and walked through a trie, so the work grows with the total
+    number of segments rather than with the product of the list sizes.
+    """
+    left_roots = _build_trie(left)
+    right_roots = _build_trie(right)
+    kept = {p for p in left if _covered(p, right_roots)}
+    kept.update(p for p in right if _covered(p, left_roots))
     return tuple(sorted(kept))
 
 

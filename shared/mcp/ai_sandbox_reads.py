@@ -15,12 +15,9 @@ import sqlalchemy as sa
 
 from shared.ai_sandbox import (
     PolicyError,
-    effective_document,
-    layers_etag,
-    merge_policies,
     parse_policy,
 )
-from shared.ai_sandbox.applied import etag_from_stored, policy_current
+from shared.ai_sandbox.applied import effective_and_etag, etag_from_stored, policy_current
 from shared.ai_sandbox.layers import unset_fields
 from shared.mcp.adapters import _DbHelperMixin
 from shared.mcp.ai_sandbox_errors import AiSandboxStoredPolicyError
@@ -122,10 +119,10 @@ class AiSandboxReadsMixin(_DbHelperMixin):
             layers.append(policy)
             if not key.startswith("team:"):
                 org_layers.append(policy)
-        document = effective_document(merge_policies(layers))
+        document, etag = effective_and_etag(layers)
         return {
             "document": document,
-            "etag": layers_etag(layers),
+            "etag": etag,
             "unset_fields": unset_fields(org_layers),
         }
 

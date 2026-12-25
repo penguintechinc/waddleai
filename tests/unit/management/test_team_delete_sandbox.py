@@ -191,7 +191,7 @@ def test_revoked_machine_used_token_and_policy_delete_cleanly(fk_world) -> None:
     (tomb,) = db(db.ai_sandbox_policy_revisions.policy_id == policy_id).select()
     assert (tomb.revision, tomb.deleted, tomb.changed_by) == (4, True, None)
     assert (tomb.organization_id, tomb.scope_key) == (w.org["a"], f"team:{w.t['a1']}")
-    assert tomb.document == {"egress": ["example.com"]}
+    assert tomb.document is None
     assert db(db.api_keys.key_id == "k-mia").select().first().team_id is None
 
 

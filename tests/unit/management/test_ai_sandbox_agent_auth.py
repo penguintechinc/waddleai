@@ -9,7 +9,7 @@ import hashlib
 import logging
 import threading
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -60,7 +60,7 @@ async def test_enroll_returns_credential_and_inherits_org_and_team(
     assert set(data) == {"machine_id", "credential", "expires_at"}
     assert credential.startswith(f"wasm_{machine_id}.")
     expires = datetime.fromisoformat(data["expires_at"])
-    assert abs((expires - datetime.utcnow()) - _NINETY_DAYS) < timedelta(minutes=5)
+    assert abs((expires - datetime.now(UTC)) - _NINETY_DAYS) < timedelta(minutes=5)
     row = _machine(w, machine_id)
     assert row["organization_id"] == w.org["a"]
     assert row["team_id"] == w.t["a1"]
@@ -260,7 +260,7 @@ async def test_rotate_response_expiry_is_ninety_days(real_db_client, rm_headers)
     _, credential, _ = await _enrolled(real_db_client, token)
     data = (await (await _rotate(real_db_client, credential)).get_json())["data"]
     expires = datetime.fromisoformat(data["expires_at"])
-    assert abs((expires - datetime.utcnow()) - _NINETY_DAYS) < timedelta(minutes=5)
+    assert abs((expires - datetime.now(UTC)) - _NINETY_DAYS) < timedelta(minutes=5)
 
 
 async def test_rotating_twice_replaces_the_pending_credential(

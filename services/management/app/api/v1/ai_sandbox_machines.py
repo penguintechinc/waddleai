@@ -29,6 +29,7 @@ from ...models_ai_sandbox import AISandboxEnrollmentToken, AISandboxMachine
 from ._ai_sandbox_common import (
     BadFieldError,
     StoredPolicyError,
+    _read_json_object,
     bad_field,
     caller_id,
     is_platform_admin,
@@ -169,9 +170,9 @@ def _insert_token(
 @machine_db_errors
 async def create_enrollment_token() -> tuple:
     """Issue a single-use enrollment token. The token is shown in this response only."""
-    body = await request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return bad_field("body")
+    body, refusal = await _read_json_object()
+    if body is None:
+        return refusal
     try:
         label = strict_text("label", body.get("label"), 255)
         hours = strict_int_range(

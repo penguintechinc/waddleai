@@ -28,9 +28,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from shared.ai_sandbox import (
     PolicyError,
-    effective_document,
-    layers_etag,
-    merge_policies,
+    effective_and_etag,
     parse_policy,
 )
 from shared.ai_sandbox.layers import unset_fields
@@ -560,10 +558,10 @@ async def effective_policy() -> tuple:
         layers = [policy for _, policy in keyed]
         org_keys = {GLOBAL_SCOPE_KEY, org_scope_key(org)}
         org_layers = [policy for key, policy in keyed if key in org_keys]
-        document = effective_document(merge_policies(layers))
+        document, etag = effective_and_etag(layers)
         return {
             "document": document,
-            "etag": layers_etag(layers),
+            "etag": etag,
             "unset_fields": unset_fields(org_layers),
         }
 

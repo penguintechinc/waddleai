@@ -178,17 +178,17 @@ def _request_stop(
         scope = machines.c.public_id == public_id
         if org_id is not None:
             scope = scope & (machines.c.organization_id == org_id)
+        # Lock first, then read, as the MCP stop does: a read taken before the lock can come from
+        # a snapshot older than a rival's commit (MySQL REPEATABLE READ) and answer 202 for 409.
+        locked = conn.execute(
+            update(machines).where(scope).values(revoked_at=machines.c.revoked_at)
+        )
+        if locked.rowcount != 1:
+            return 404
         machine = conn.execute(select(machines.c.id, machines.c.revoked_at).where(scope)).first()
         if machine is None:
             return 404
         if machine.revoked_at is not None:
-            return 409
-        locked = conn.execute(
-            update(machines)
-            .where(machines.c.id == machine.id, machines.c.revoked_at.is_(None))
-            .values(revoked_at=machines.c.revoked_at)
-        )
-        if locked.rowcount != 1:
             return 409
         instance = conn.execute(
             select(instances.c.id, instances.c.state).where(

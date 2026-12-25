@@ -251,3 +251,26 @@ def test_models_import_in_either_order_in_fresh_processes() -> None:
             check=False,
         )
         assert proc.returncode == 0, (module, proc.stderr[-2000:])
+
+
+_SCOPE_INDEX = "ix_ai_sandbox_policy_revisions_scope_key"
+
+
+def _scope_index_columns(url: str) -> list[list[str]]:
+    """Column lists of every index on the revisions table, found by scope_key lookups."""
+    indexes = sa.inspect(_fresh(url)).get_indexes("ai_sandbox_policy_revisions")
+    return [i["column_names"] for i in indexes if i["name"] == _SCOPE_INDEX]
+
+
+def test_revisions_scope_key_index_is_created_and_round_trips(scratch) -> None:
+    """Revision history is read by scope_key; the index exists after upgrade and after a re-upgrade.
+
+    Downgrade drops the table, and so the index with it; a fresh upgrade recreates it.
+    """
+    url, _engine = scratch
+    command.upgrade(_cfg(url), REV)
+    assert _scope_index_columns(url) == [["scope_key"]]
+    command.downgrade(_cfg(url), PREV)
+    assert _present(url) == set()
+    command.upgrade(_cfg(url), REV)
+    assert _scope_index_columns(url) == [["scope_key"]]

@@ -44,6 +44,12 @@ MAX_PROGRAMS_PER_ENDPOINT = 200
 #: Maximum length of a host name, in characters.
 MAX_HOST_LENGTH = 253
 
+#: Maximum number of entries in each of filesystem read_only, read_write and deny.
+MAX_PATH_ENTRIES = 500
+
+#: Maximum length of one filesystem path, in characters.
+MAX_PATH_LENGTH = 4096
+
 _TOP_LEVEL_KEYS = frozenset(
     {"version", "network", "filesystem", "env", "credentials", "mcp_servers", "resources"}
 )
@@ -227,6 +233,8 @@ def _absolute_path(value: object, path: str) -> str:
 def _sandbox_path(value: object, path: str) -> str:
     """Require an absolute path or a ``~/`` path, normalised as in :func:`_absolute_path`."""
     text = _string(value, path)
+    if len(text) > MAX_PATH_LENGTH:
+        raise PolicyError(path, f"must be at most {MAX_PATH_LENGTH} characters")
     if "\x00" in text:
         raise PolicyError(path, "must not contain NUL")
     _no_double_slash(text, path)
@@ -394,6 +402,13 @@ def _network(value: object, path: str) -> tuple[Endpoint, ...] | None:
     return _endpoints(doc["endpoints"], _join(path, "endpoints"))
 
 
+def _path_list(value: object, path: str) -> tuple[str, ...]:
+    """Validate one filesystem path list, capped at :data:`MAX_PATH_ENTRIES` entries."""
+    if len(_list(value, path)) > MAX_PATH_ENTRIES:
+        raise PolicyError(path, f"at most {MAX_PATH_ENTRIES} entries are allowed")
+    return _string_list(value, path, _sandbox_path)
+
+
 def _filesystem(
     value: object, path: str
 ) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None, tuple[str, ...]]:
@@ -402,11 +417,11 @@ def _filesystem(
     read_only = read_write = None
     deny: tuple[str, ...] = ()
     if "read_only" in doc:
-        read_only = _string_list(doc["read_only"], _join(path, "read_only"), _sandbox_path)
+        read_only = _path_list(doc["read_only"], _join(path, "read_only"))
     if "read_write" in doc:
-        read_write = _string_list(doc["read_write"], _join(path, "read_write"), _sandbox_path)
+        read_write = _path_list(doc["read_write"], _join(path, "read_write"))
     if "deny" in doc:
-        deny = _string_list(doc["deny"], _join(path, "deny"), _sandbox_path)
+        deny = _path_list(doc["deny"], _join(path, "deny"))
     return read_only, read_write, deny
 
 

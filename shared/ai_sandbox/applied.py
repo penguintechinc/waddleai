@@ -19,9 +19,19 @@ from shared.ai_sandbox.document import (
 from shared.ai_sandbox.merge import merge_policies
 
 
+def effective_and_etag(layers: Sequence[SandboxPolicy]) -> tuple[dict[str, Any], str]:
+    """The effective document of ``layers`` (most general first) and its policy etag.
+
+    Merges once. Callers that need both the document and the etag must use this rather than
+    merging again, so a request pays for one merge.
+    """
+    document = effective_document(merge_policies(list(layers)))
+    return document, policy_etag(document)
+
+
 def layers_etag(layers: Sequence[SandboxPolicy]) -> str:
     """The policy etag of the effective policy formed by ``layers``, most general first."""
-    return policy_etag(effective_document(merge_policies(list(layers))))
+    return effective_and_etag(layers)[1]
 
 
 def etag_from_stored(documents: Sequence[Any]) -> str | None:

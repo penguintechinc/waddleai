@@ -4,7 +4,7 @@ Each race is made deterministic by wrapping one step of the real code path (a pr
 store) so that another write lands between two steps. No storage behaviour is mocked.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from services.management.app.api.v1 import ai_sandbox_agent as agent
 from tests.unit.management.ai_sandbox_fixtures import (
@@ -157,9 +157,9 @@ async def test_activate_by_is_the_current_credential_expiry(
     )
     resp = await _rotate(real_db_client, current)
     data = (await resp.get_json())["data"]
-    activate_by = datetime.fromisoformat(data["activate_by"])
+    activate_by = datetime.fromisoformat(data["activate_by"]).replace(tzinfo=None)
     assert abs(activate_by - deadline) < timedelta(seconds=2)
-    assert abs(datetime.fromisoformat(data["expires_at"]) - datetime.utcnow() - _NINETY_DAYS) < (
+    assert abs(datetime.fromisoformat(data["expires_at"]) - datetime.now(UTC) - _NINETY_DAYS) < (
         timedelta(minutes=5)
     )
 

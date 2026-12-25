@@ -89,6 +89,7 @@ def _create_revisions() -> None:
         ),
     )
     _index(_REVISIONS, "organization_id")
+    _index(_REVISIONS, "scope_key")
 
 
 def _create_tokens() -> None:

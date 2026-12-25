@@ -198,7 +198,7 @@ def _unbind_sandbox_for_team(conn: Any, team_id: int, changed_by: int | None) ->
             organization_id=policy["organization_id"],
             scope_key=policy["scope_key"],
             revision=policy["revision"] + 1,
-            document=policy["document"],
+            document=None,
             deleted=True,
             changed_by=changed_by,
             created_at=datetime.utcnow(),

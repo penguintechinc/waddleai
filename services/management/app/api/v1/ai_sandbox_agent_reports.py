@@ -10,14 +10,13 @@ machine credential alone; nothing in a body can name another machine or organisa
 """
 
 import asyncio
-import json
 import logging
 import os
 from datetime import datetime, timedelta
 from typing import Any
 
 from prometheus_client import Counter
-from quart import current_app, g, jsonify, request
+from quart import g, jsonify
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -26,6 +25,8 @@ from ...extensions import db
 from ...models_ai_sandbox import AISandboxAuditEvent, AISandboxInstance, AISandboxMachine
 from ._ai_sandbox_common import (
     BadFieldError,
+    _read_json_object,
+    _too_large,
     bad_field,
     machine_db_error,
     model_table,
@@ -81,33 +82,10 @@ def _error(message: str, status: int) -> tuple[Any, int]:
     return jsonify({"error": message}), status
 
 
-def _too_large() -> tuple[Any, int]:
-    """The one 413 body for an over-cap report, naming the app's body limit."""
-    limit = int(current_app.config["MAX_CONTENT_LENGTH"])
-    return jsonify({"error": "Request body too large", "max_bytes": limit}), 413
-
-
 @ai_sandbox_agent_bp.errorhandler(RequestEntityTooLarge)
 async def _body_too_large(_exc: RequestEntityTooLarge) -> tuple[Any, int]:
     """A body the framework refuses before the route runs gets the same 413 shape."""
     return _too_large()
-
-
-async def _read_json_object() -> tuple[dict[str, Any] | None, tuple[Any, int] | None]:
-    """Read the body under the app's byte cap, then parse it.
-
-    Returns ``(body, None)`` or ``(None, refusal)``. Nesting past the parser's depth is a bad body.
-    """
-    raw = await request.get_data(cache=False)
-    if len(raw) > int(current_app.config["MAX_CONTENT_LENGTH"]):
-        return None, _too_large()
-    try:
-        body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return None, bad_field("body")
-    if not isinstance(body, dict):
-        return None, bad_field("body")
-    return body, None
 
 
 def _apply_status(

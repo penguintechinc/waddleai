@@ -17,7 +17,7 @@ from functools import wraps
 from typing import Any, cast
 
 from penguin_dal.db import DB
-from quart import g, jsonify, request
+from quart import current_app, g, jsonify, request
 from sqlalchemy import Table, select
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -156,6 +156,10 @@ def limit_policy_body(f: Callable[..., Any]) -> Callable[..., Any]:
         body = await request.get_data(cache=True)
         if len(body) > MAX_POLICY_BODY_BYTES:
             return jsonify({"error": "Request body too large"}), 413
+        try:
+            json.loads(body)
+        except (ValueError, RecursionError):
+            return bad_field("body")
         return await f(*args, **kwargs)
 
     return decorated_function
@@ -268,9 +272,13 @@ def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
     return status, message
 
 
-#: Characters a stored text value may not carry: C0 and DEL controls, and lone surrogates. A JSON
-#: ``\\ud800`` escape decodes to a surrogate that no database driver can store.
-UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+#: Characters a stored text value may not carry: C0 and DEL controls, C1 controls, lone surrogates
+#: (a JSON ``\\ud800`` escape decodes to one that no database driver can store), bidirectional
+#: overrides and isolates, zero-width spaces and marks, and the byte order mark. The bidi and
+#: zero-width ranges stop text that reads differently from how it is stored.
+UNSAFE_CHARS_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff]"
+)
 
 
 def scrub_unsafe(value: str) -> str:
@@ -301,6 +309,29 @@ def strict_int_range(name: str, value: object, low: int, high: int) -> int | Non
     if result is not None and result > high:
         raise BadFieldError(name)
     return result
+
+
+def _too_large() -> tuple[Any, int]:
+    """The one 413 body for an over-cap report, naming the app's body limit."""
+    limit = int(current_app.config["MAX_CONTENT_LENGTH"])
+    return jsonify({"error": "Request body too large", "max_bytes": limit}), 413
+
+
+async def _read_json_object() -> tuple[dict[str, Any] | None, tuple[Any, int] | None]:
+    """Read the body under the app's byte cap, then parse it.
+
+    Returns ``(body, None)`` or ``(None, refusal)``. Nesting past the parser's depth is a bad body.
+    """
+    raw = await request.get_data(cache=False)
+    if len(raw) > int(current_app.config["MAX_CONTENT_LENGTH"]):
+        return None, _too_large()
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None, bad_field("body")
+    if not isinstance(body, dict):
+        return None, bad_field("body")
+    return body, None
 
 
 def bad_field(name: str) -> tuple:
