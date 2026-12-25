@@ -7,9 +7,14 @@ response and from every log line.
 """
 
 import logging
+import sqlite3
+import struct
 from unittest.mock import patch
 
+import psycopg2
+import pymysql
 import pytest
+from psycopg2 import errors as pg_errors
 from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -163,13 +168,41 @@ async def test_delete_db_error_is_500_without_text(
 # ---------------------------------------------------------------------------
 
 
-class _DriverError(Exception):
-    """A stand-in DBAPI error. ``pgcode`` mimics psycopg2; ``args`` mimics pymysql and sqlite."""
+def _psycopg2_error(base: type[psycopg2.Error], code: str, message: str) -> psycopg2.Error:
+    """A real psycopg2 error class carrying ``pgcode``, as the server would set it.
 
-    def __init__(self, *args: object, pgcode: str | None = None) -> None:
-        super().__init__(*args)
-        if pgcode is not None:
-            self.pgcode = pgcode
+    The management service connects to PostgreSQL through psycopg2. Its ``pgcode`` is read-only
+    and only the C driver fills it, so a subclass supplies it. There is no ``sqlstate``.
+    """
+    return type(base.__name__, (base,), {"pgcode": code})(message)
+
+
+def _pymysql_error(errno: int, message: str) -> pymysql.MySQLError:
+    """The error PyMySQL itself raises for a server error packet with SQLSTATE 23000."""
+    packet = b"\xff" + struct.pack("<H", errno) + b"#23000" + message.encode()
+    try:
+        pymysql.err.raise_mysql_exception(packet)
+    except pymysql.MySQLError as exc:
+        return exc
+    raise AssertionError("PyMySQL did not raise for an error packet")
+
+
+def _sqlite_error(statement: str) -> sqlite3.IntegrityError:
+    """The error real sqlite3 raises when ``statement`` breaks a constraint."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(
+            "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);"
+            "CREATE TABLE c (p_id INTEGER REFERENCES p (id));"
+            "INSERT INTO p VALUES (1, 'a');"
+        )
+        conn.execute(statement)
+    except sqlite3.IntegrityError as exc:
+        return exc
+    finally:
+        conn.close()
+    raise AssertionError("sqlite3 did not raise for the statement")
 
 
 def _integrity(orig: BaseException) -> IntegrityError:
@@ -180,23 +213,26 @@ def _integrity(orig: BaseException) -> IntegrityError:
 @pytest.mark.parametrize(
     ("orig", "status"),
     [
-        # PostgreSQL: the SQLSTATE decides, and the text is never read.
-        (_DriverError("duplicate key", pgcode="23505"), 409),
-        (_DriverError("fk violation", pgcode="23503"), 409),
+        # PostgreSQL (psycopg2): the SQLSTATE decides, and the text is never read.
+        (_psycopg2_error(pg_errors.UniqueViolation, "23505", "duplicate key"), 409),
+        (_psycopg2_error(pg_errors.ForeignKeyViolation, "23503", "fk violation"), 409),
         (
-            _DriverError(f"UNIQUE constraint failed: {_LOG_MARKER}", pgcode="23502"),
+            _psycopg2_error(
+                pg_errors.NotNullViolation, "23502", f"UNIQUE constraint failed: {_LOG_MARKER}"
+            ),
             500,
         ),
-        # pymysql: the errno in args[0] decides. 1062 duplicate entry, 1451/1452 foreign key.
-        (_DriverError(1062, f"Duplicate entry '{_LOG_MARKER}'"), 409),
-        (_DriverError(1451, "Cannot delete or update a parent row"), 409),
-        (_DriverError(1452, "Cannot add or update a child row"), 409),
-        (_DriverError(1048, "Column 'document' cannot be null"), 500),
-        (_DriverError(1048, f"UNIQUE constraint failed: {_LOG_MARKER}"), 500),
+        # PyMySQL: every case has SQLSTATE 23000, so the errno decides. 1062 duplicate entry,
+        # 1451/1452 foreign key, 1048 NOT NULL.
+        (_pymysql_error(1062, f"Duplicate entry '{_LOG_MARKER}'"), 409),
+        (_pymysql_error(1451, "Cannot delete or update a parent row"), 409),
+        (_pymysql_error(1452, "Cannot add or update a child row"), 409),
+        (_pymysql_error(1048, "Column 'document' cannot be null"), 500),
+        (_pymysql_error(1048, f"UNIQUE constraint failed: {_LOG_MARKER}"), 500),
         # SQLite carries no code, so the message text is the only signal.
-        (_DriverError("UNIQUE constraint failed: ai_sandbox_policies.scope_key"), 409),
-        (_DriverError("FOREIGN KEY constraint failed"), 409),
-        (_DriverError("NOT NULL constraint failed: ai_sandbox_policy_revisions.created_at"), 500),
+        (_sqlite_error("INSERT INTO p VALUES (2, 'a')"), 409),
+        (_sqlite_error("INSERT INTO c VALUES (99)"), 409),
+        (_sqlite_error("INSERT INTO p VALUES (2, NULL)"), 500),
     ],
 )
 def test_classify_integrity_error_by_driver_shape(orig: BaseException, status: int) -> None:

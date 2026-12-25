@@ -242,17 +242,21 @@ _SQLITE_CONFLICT_TEXT = ("UNIQUE constraint failed", "FOREIGN KEY constraint fai
 def _is_expected_conflict(exc: IntegrityError) -> bool:
     """True for the unique or foreign-key conflicts a write can legitimately hit.
 
-    The first driver code present decides, and message text is read only when the driver gave
-    no code at all. PostgreSQL error detail can quote row values, so text must never upgrade a
-    coded error to a 409. The driver's text is never logged or returned.
+    The driver's code decides: a PyMySQL errno first, then a PostgreSQL SQLSTATE. Message
+    text is read only when there is no code at all (SQLite). PostgreSQL error detail can quote
+    row values, so text must never upgrade a coded error to a 409.
+
+    The errno must be checked before the SQLSTATE. PyMySQL gives duplicate entry, foreign key
+    and NOT NULL failures the same SQLSTATE, "23000", so only the errno tells them apart. The
+    driver's text is never logged or returned.
     """
     orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ())
+    if args and type(args[0]) is int:  # PyMySQL: errno is the first argument
+        return args[0] in _EXPECTED_MYSQL_ERRNOS
     sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
     if isinstance(sqlstate, str):
         return sqlstate in _EXPECTED_CONFLICT_SQLSTATES
-    args = getattr(orig, "args", ())
-    if args and type(args[0]) is int:  # pymysql: errno is the first argument
-        return args[0] in _EXPECTED_MYSQL_ERRNOS
     text = str(orig) if orig is not None else ""
     return any(marker in text for marker in _SQLITE_CONFLICT_TEXT)
 
