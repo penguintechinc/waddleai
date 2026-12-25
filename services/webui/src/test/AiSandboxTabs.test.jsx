@@ -196,8 +196,6 @@ describe('AI sandbox tabs, page shell and dialogs', () => {
     const audit = vi.fn(() => ok(listBody([auditRow()]))());
     renderAs('admin', defaultRoutes({ [`GET ${BASE}/audit`]: audit }));
     await tab('Audit');
-    expect(screen.getByText('Choose filters and search.')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Search audit' }));
     expect(await screen.findByText('blocked.example.net')).toBeInTheDocument();
     expect(audit.mock.calls[0][0].config.params).toEqual({ page: 1, limit: 20, allowed: 'false' });
     fireEvent.change(screen.getByLabelText('Outcome'), { target: { value: 'all' } });

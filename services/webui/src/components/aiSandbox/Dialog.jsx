@@ -15,16 +15,11 @@ export default function Dialog({ title, onClose, busy = false, children }) {
   closeRef.current = onClose;
   busyRef.current = busy;
 
+  // One effect owns the focus trap. Its cleanup removes the listeners before it focuses the opener, so
+  // the focus move cannot be pulled back into the dialog. StrictMode runs effects twice, so the opener
+  // is captured again on the second run, when focus has already returned to it.
   useEffect(() => {
     const opener = document.activeElement;
-    const first = panel.current?.querySelector(FOCUSABLE);
-    (first ?? panel.current)?.focus();
-    return () => {
-      if (opener && typeof opener.focus === 'function') opener.focus();
-    };
-  }, []);
-
-  useEffect(() => {
     function onKeyDown(event) {
       if (!panel.current) return;
       if (event.key === 'Escape') {
@@ -55,9 +50,12 @@ export default function Dialog({ title, onClose, busy = false, children }) {
     }
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('focusin', onFocusIn);
+    const first = panel.current?.querySelector(FOCUSABLE);
+    (first ?? panel.current)?.focus();
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('focusin', onFocusIn);
+      if (opener && typeof opener.focus === 'function') opener.focus();
     };
   }, []);
 

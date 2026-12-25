@@ -53,15 +53,13 @@ describe('Audit search, rows, and retry', () => {
     vi.resetAllMocks();
   });
 
-  it('keeps the results and does not refetch when Search is pressed again with the same filters', async () => {
+  it('reloads page 1 when Search is pressed again with the same filters', async () => {
     renderAs('admin', defaultRoutes());
     await openTab('Audit');
-    fireEvent.click(screen.getByRole('button', { name: 'Search audit' }));
     expect(await screen.findByText('blocked.example.net')).toBeInTheDocument();
     const before = auditCalls();
     fireEvent.click(screen.getByRole('button', { name: 'Search audit' }));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(auditCalls()).toBe(before);
+    await waitFor(() => expect(auditCalls()).toBe(before + 1));
     expect(screen.getByText('blocked.example.net')).toBeInTheDocument();
   });
 

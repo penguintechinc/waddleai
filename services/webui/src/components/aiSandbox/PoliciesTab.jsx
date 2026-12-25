@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { listPolicies, retryUnlessClientError } from '../../api/aiSandbox';
 import ConfirmDialog from './ConfirmDialog';
@@ -8,10 +8,11 @@ import PolicyEditor from './PolicyEditor';
 import PolicyPreview from './PolicyPreview';
 import usePageClamp from './usePageClamp';
 
-// Nothing selected, a new draft and each saved policy get distinct keys, so opening a draft is never a no-op.
+// Nothing selected, each new draft (its own sequence number) and each saved policy get distinct keys,
+// so opening a draft is never a no-op and a late reply for one draft cannot land in another.
 const keyOf = (selection) => {
   if (!selection) return 'none';
-  return selection.policy ? `p${selection.policy.id}` : 'new';
+  return selection.policy ? `p${selection.policy.id}` : `new${selection.seq}`;
 };
 
 /** Policy list, editor and effective-policy preview. Switching away from a dirty draft asks first. */
@@ -21,6 +22,7 @@ export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
   const [dirty, setDirty] = useState(false);
   const [pending, setPending] = useState(null);
   const [version, setVersion] = useState(0);
+  const draftSeq = useRef(0);
 
   const query = useQuery({
     queryKey: ['ai-sandbox', 'policies', page],
@@ -37,8 +39,13 @@ export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
 
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  /** Selecting the policy already open changes nothing, so an unsaved draft keeps its guard. */
+  /**
+   * Selecting the policy already open changes nothing, so an unsaved draft keeps its guard. While a
+   * discard prompt is showing, a later request (for example a reply that arrives late) is ignored, so
+   * the page never has two prompts open.
+   */
   function choose(target) {
+    if (pending) return;
     if (keyOf(target) === keyOf(selection)) return;
     if (dirty) {
       setPending(target);
@@ -55,7 +62,10 @@ export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
     setSelection(target);
   }
 
-  const newPolicy = () => choose({ policy: null });
+  const newPolicy = () => {
+    draftSeq.current += 1;
+    choose({ policy: null, seq: draftSeq.current });
+  };
   const editorKey = keyOf(selection);
 
   return (

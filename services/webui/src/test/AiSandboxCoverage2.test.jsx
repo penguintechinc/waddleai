@@ -163,12 +163,13 @@ describe('Policy editor validation and errors', () => {
     expect(await screen.findByText('You do not have permission to change this policy.')).toBeInTheDocument();
   });
 
-  it('explains a delete refused with 409 and keeps the policy open', async () => {
+  it('closes the prompt on a delete refused with 409 and loads the latest revision, keeping the policy open', async () => {
     renderAs('admin', defaultRoutes({ [`DELETE ${BASE}/policies/1`]: fail(409, { error: 'stale' }) }));
     await openGlobal();
     fireEvent.click(screen.getByRole('button', { name: 'Delete policy' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete policy' }));
-    expect(await screen.findByText(/This policy changed after you loaded it/)).toBeInTheDocument();
+    expect(await screen.findByText(/The latest saved revision is 3/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByText('Policy global')).toBeInTheDocument();
   });
 

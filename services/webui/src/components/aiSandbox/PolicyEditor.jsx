@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { deletePolicy, findPolicyByScope, savePolicy } from '../../api/aiSandbox';
 import ConfirmDialog from './ConfirmDialog';
@@ -10,8 +10,9 @@ const DEFAULT_DOCUMENT = { version: 1 };
 /** The scope key the API derives for a new policy: global, org:<id> or team:<id>. */
 function scopeKeyFor(scopeType, orgId, teamId) {
   if (scopeType === 'global') return 'global';
-  if (scopeType === 'org') return `org:${orgId}`;
-  return `team:${teamId}`;
+  // Number() drops leading zeros, so "01" names the same organisation as the stored "org:1".
+  if (scopeType === 'org') return `org:${Number(orgId)}`;
+  return `team:${Number(teamId)}`;
 }
 
 /**
@@ -39,6 +40,16 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [pendingVersion, setPendingVersion] = useState(null);
+  // A recreated policy (deleted, then created again under the same scope) gets a new id; adopt it.
+  const [adopted, setAdopted] = useState(null);
+  const policyId = adopted?.id ?? policy?.id;
+  const alive = useRef(false);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
 
   const dirty = text !== baseline;
   useEffect(() => {
@@ -49,6 +60,11 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     setText(value);
     setError(null);
     setNotice('');
+  }
+
+  /** The already-exists conflict describes the scope as it was; changing the scope or an id clears it. */
+  function clearExists() {
+    setConflict((c) => (c?.kind === 'exists' ? null : c));
   }
 
   function explain(err) {
@@ -114,21 +130,27 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     }
   }
 
-  /** Open the policy that already holds this scope. The draft stays until the user confirms the switch. */
+  /**
+   * Open the policy that already holds this scope. The draft stays until the user confirms the switch.
+   * If the admin has moved on (this editor is unmounted) the reply is ignored.
+   */
   async function openExisting() {
     setBusy(true);
     try {
       const found = await findPolicyByScope(conflict.scopeKey);
+      if (!alive.current) return;
       if (found) {
-        onOpen?.(found);
+        setPendingVersion(null);
+        setConfirmDelete(false);
+        onOpenRef.current?.(found);
       } else {
         setConflict(null);
         setError({ message: 'That policy no longer exists. Save again to create it.' });
       }
     } catch {
-      setError({ message: 'Could not open the existing policy. Try again.' });
+      if (alive.current) setError({ message: 'Could not open the existing policy. Try again.' });
     } finally {
-      setBusy(false);
+      if (alive.current) setBusy(false);
     }
   }
 
@@ -139,12 +161,28 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     setNotice('');
   }
 
+  /**
+   * After "use this version", the scope may belong to a newer policy (deleted and recreated). Adopt its id
+   * and revision so Save and Delete act on the current policy. The loaded version stays in the draft.
+   */
+  async function adoptCurrentPolicy() {
+    try {
+      const found = await findPolicyByScope(policy.scope_key);
+      if (!alive.current || !found || found.id === policyId) return;
+      setAdopted(found);
+      setBaseRevision(found.revision);
+    } catch {
+      // Keep the id and revision already loaded; Save and Delete still use them.
+    }
+  }
+
   function chooseVersion(document) {
     if (dirty) {
       setPendingVersion({ document });
       return;
     }
     loadVersion(document);
+    adoptCurrentPolicy();
   }
 
   /** Adopt the latest saved revision after a conflict; it becomes the new base for saving. */
@@ -161,14 +199,18 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     setBusy(true);
     setDeleteError('');
     try {
-      await deletePolicy(policy.id, baseRevision);
+      await deletePolicy(policyId, baseRevision);
       setConfirmDelete(false);
       queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'policies'] });
       onDeleted?.();
     } catch (err) {
-      setDeleteError(err.status === 409
-        ? 'This policy changed after you loaded it. Cancel, reload the policy, then delete it.'
-        : errorText(explain(err)));
+      if (err.status === 409 || err.status === 404) {
+        // Changed or removed meanwhile: close the prompt, then load what is saved now (the draft is kept).
+        setConfirmDelete(false);
+        await handleConflict();
+      } else {
+        setDeleteError(errorText(explain(err)));
+      }
     } finally {
       setBusy(false);
     }
@@ -185,7 +227,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
         <div className="form-grid">
           <div className="form-group">
             <label htmlFor={`${ids}-scope`}>Scope</label>
-            <select id={`${ids}-scope`} value={scopeType} onChange={(e) => setScopeType(e.target.value)}>
+            <select id={`${ids}-scope`} value={scopeType} onChange={(e) => { setScopeType(e.target.value); clearExists(); }}>
               {isAdmin ? <option value="global">global</option> : null}
               <option value="org">organization</option>
               <option value="team">team</option>
@@ -197,7 +239,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
               <input
                 id={`${ids}-org`}
                 value={orgInput}
-                onChange={(e) => { setOrgInput(e.target.value); setIdErrors({ ...idErrors, org: undefined }); }}
+                onChange={(e) => { setOrgInput(e.target.value); setIdErrors({ ...idErrors, org: undefined }); clearExists(); }}
                 inputMode="numeric"
                 aria-invalid={idErrors.org ? 'true' : undefined}
               />
@@ -210,7 +252,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
               <input
                 id={`${ids}-team`}
                 value={teamInput}
-                onChange={(e) => { setTeamInput(e.target.value); setIdErrors({ ...idErrors, team: undefined }); }}
+                onChange={(e) => { setTeamInput(e.target.value); setIdErrors({ ...idErrors, team: undefined }); clearExists(); }}
                 inputMode="numeric"
                 aria-invalid={idErrors.team ? 'true' : undefined}
               />
@@ -311,7 +353,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
         </div>
       ) : null}
 
-      {!isNew ? <PolicyRevisions policyId={policy.id} onUse={chooseVersion} /> : null}
+      {!isNew ? <PolicyRevisions policyId={policyId} onUse={chooseVersion} /> : null}
 
       {confirmDelete ? (
         <ConfirmDialog
@@ -336,6 +378,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
             const { document } = pendingVersion;
             setPendingVersion(null);
             loadVersion(document);
+            adoptCurrentPolicy();
           }}
           onCancel={() => setPendingVersion(null)}
         >

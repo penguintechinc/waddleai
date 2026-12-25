@@ -49,16 +49,18 @@ export default function PolicyPreview({ isAdmin, version }) {
       invalidate();
       return;
     }
+    // "01" and "1" name the same organisation; the API and the label both use the normalised id.
+    const orgNumber = isAdmin ? String(Number(org)) : null;
     const ticket = latest.current + 1;
     latest.current = ticket;
     setError(null);
     try {
       const data = await getEffectivePolicy({
-        organization_id: isAdmin ? org : undefined,
+        organization_id: orgNumber ?? undefined,
         team_id: team || undefined,
       });
       if (ticket !== latest.current) return;
-      setResult({ ...data, org: isAdmin ? org : null, team: team || null });
+      setResult({ ...data, org: orgNumber, team: team || null });
     } catch (err) {
       if (ticket !== latest.current) return;
       setResult(null);

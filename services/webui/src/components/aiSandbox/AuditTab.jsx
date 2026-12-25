@@ -9,17 +9,28 @@ import { errorText, toApiTime } from './format';
 
 const EMPTY_FILTERS = { machine_id: '', outcome: 'false', since: '', until: '' };
 
-/** Audit search. Nothing loads until Search. Searching again with the same filters keeps the results. */
+function paramsFor(filters) {
+  return {
+    machine_id: filters.machine_id || undefined,
+    allowed: filters.outcome === 'all' ? undefined : filters.outcome,
+    since: toApiTime(filters.since),
+    until: toApiTime(filters.until),
+  };
+}
+
+/**
+ * Audit search. Opens on denied connections. Search applies the filters and goes to page 1; pressing it
+ * again with the same filters reloads that page.
+ */
 export default function AuditTab() {
   const [draft, setDraft] = useState(EMPTY_FILTERS);
-  const [applied, setApplied] = useState(null);
+  const [applied, setApplied] = useState(() => paramsFor(EMPTY_FILTERS));
   const [page, setPage] = useState(1);
   const [formError, setFormError] = useState('');
 
   const query = useQuery({
     queryKey: ['ai-sandbox', 'audit', page, applied],
     queryFn: () => listAudit({ page, limit: 20, ...applied }),
-    enabled: applied !== null,
     retry: retryUnlessClientError,
   });
   const machines = useQuery({
@@ -39,13 +50,13 @@ export default function AuditTab() {
       return;
     }
     setFormError('');
-    const params = {
-      machine_id: draft.machine_id || undefined,
-      allowed: draft.outcome === 'all' ? undefined : draft.outcome,
-      since: toApiTime(draft.since),
-      until: toApiTime(draft.until),
-    };
-    if (applied && JSON.stringify(params) === JSON.stringify(applied)) return;
+    const params = paramsFor(draft);
+    if (JSON.stringify(params) === JSON.stringify(applied)) {
+      // Same filters: reload the first page. Off page 1, moving there fetches it.
+      if (page === 1) query.refetch();
+      else setPage(1);
+      return;
+    }
     setPage(1);
     setApplied(params);
   }
@@ -86,8 +97,7 @@ export default function AuditTab() {
       </form>
       {formError ? <p role="alert" className="alert-error">{formError}</p> : null}
 
-      {applied === null ? <p className="ai-help">Choose filters and search.</p> : null}
-      {query.isPending && applied !== null ? <p role="status">Searching...</p> : null}
+      {query.isPending ? <p role="status">Searching...</p> : null}
       {query.isError && query.error.status === 400 ? (
         <p role="alert" className="alert-error">{errorText(query.error)}</p>
       ) : null}
