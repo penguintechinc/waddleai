@@ -19,6 +19,7 @@ _REAL_DB_ROUTE_MODULES = (
     "proxy_keys",
     "teams",
     "quota_pools",
+    "ai_sandbox_policies",
 )
 
 

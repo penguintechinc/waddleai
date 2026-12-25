@@ -65,6 +65,7 @@ def _create_policies() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint("scope_key", name="uq_ai_sandbox_policies_scope_key"),
+        sqlite_autoincrement=True,
     )
     _index(_POLICIES, "organization_id")
     _index(_POLICIES, "team_id")

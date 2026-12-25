@@ -130,7 +130,8 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     Permission.AI_SANDBOX_ADMIN.value,
 }
 
-_EXPECTED_ROUTE_COUNT = 146  # audited require_role call sites, both migration waves,
+_EXPECTED_ROUTE_COUNT = 151  # 146 audited + 5 AI sandbox policy routes (see below).
+# Audited require_role call sites, both migration waves,
 #   +4 net-new (not a require_role migration; +1 teams: POST /teams -> TEAM_ORG_ADMIN):
 #   +4 fleet savings/chargeback reports (+ /fleet/vllm/* aliases -> FLEET_ADMIN, Plan C8).
 #   94 from the original OIDC migration, +16 from branches cut before it landed

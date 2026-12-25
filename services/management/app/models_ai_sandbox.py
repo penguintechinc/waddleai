@@ -38,6 +38,9 @@ class AISandboxPolicy(Base):
         UniqueConstraint("scope_key", name="uq_ai_sandbox_policies_scope_key"),
         Index("ix_ai_sandbox_policies_organization_id", "organization_id"),
         Index("ix_ai_sandbox_policies_team_id", "team_id"),
+        # SQLite reuses the rowid of a deleted max row unless AUTOINCREMENT is set. A recreated
+        # scope must get a fresh id, or its revision 1 would collide with the old tombstone.
+        {"sqlite_autoincrement": True},
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
