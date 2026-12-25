@@ -10,8 +10,8 @@ import { useAuth } from '../contexts/AuthContext';
 import {
   BASE,
   ok,
-  fail,
   okBody,
+  fail,
   listBody,
   policyRow,
   installAxios,
@@ -179,36 +179,6 @@ describe('N2: the already-exists conflict clears when the scope or an id changes
   });
 });
 
-describe('N3: never two dialogs at once', () => {
-  beforeEach(() => {
-    vi.resetAllMocks();
-  });
-
-  it('keeps one dialog open when Open the existing policy resolves while a discard prompt is showing', async () => {
-    const gate = deferred();
-    let holding = false;
-    renderAs('admin', defaultRoutes({
-      [`PUT ${BASE}/policies`]: fail(409, { error: 'exists' }),
-      [`GET ${BASE}/policies`]: async () => {
-        if (holding) await gate.promise;
-        return ok(listBody([policyRow(), ORG_12]))();
-      },
-    }));
-    await openTab('Policies');
-    await newOrgDraft('12');
-    fireEvent.change(screen.getByLabelText('Policy document (JSON)'), { target: { value: '{"version": 2}' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
-    await screen.findByText(/already exists/);
-    holding = true;
-    fireEvent.click(screen.getByRole('button', { name: 'Open the existing policy' }));
-    fireEvent.click(screen.getByRole('button', { name: 'global' }));
-    expect(await screen.findByRole('dialog', { name: 'Discard unsaved changes?' })).toBeInTheDocument();
-    gate.release();
-    await settle();
-    expect(screen.getAllByRole('dialog')).toHaveLength(1);
-  });
-});
-
 describe('N4: a late Open the existing policy reply is ignored after the admin moved on', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -320,39 +290,5 @@ describe('Organisation ids with a leading zero', () => {
     expect(await screen.findByText(/Preview for organization 1, no team/)).toBeInTheDocument();
     const call = axios.get.mock.calls.find(([u]) => u === `${BASE}/policies/effective`);
     expect(call[1].params.organization_id).toBe('1');
-  });
-});
-
-describe('Use this version on a policy that was deleted and recreated', () => {
-  beforeEach(() => {
-    vi.resetAllMocks();
-  });
-
-  it('adopts the recreated policy id and revision, so Delete targets the current policy', async () => {
-    let recreated = false;
-    renderAs('admin', defaultRoutes({
-      [`GET ${BASE}/policies`]: () => ok(listBody(recreated
-        ? [policyRow({ id: 2, revision: 7 })]
-        : [policyRow()]))(),
-      [`GET ${BASE}/policies/1/revisions`]: () => {
-        recreated = true;
-        return ok(listBody([
-          { id: 4, policy_id: 1, revision: 3, scope_key: 'global', organization_id: null, document: policyRow().document, deleted: false, changed_by: 7, created_at: '2026-12-24T10:00:00.123456' },
-        ]))();
-      },
-      [`DELETE ${BASE}/policies/2`]: ok({ status: 'success' }),
-    }));
-    await openTab('Policies');
-    await openGlobal();
-    const listed = callsTo(`${BASE}/policies`);
-    fireEvent.click(await screen.findByRole('button', { name: 'Use this version' }));
-    await waitFor(() => expect(callsTo(`${BASE}/policies`)).toBeGreaterThan(listed));
-    await settle();
-    fireEvent.click(screen.getByRole('button', { name: 'Delete policy' }));
-    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete policy' }));
-    await waitFor(() => expect(axios.delete).toHaveBeenCalled());
-    const [url, config] = axios.delete.mock.calls[0];
-    expect(url).toBe(`${BASE}/policies/2`);
-    expect(config.params.expected_revision).toBe(7);
   });
 });

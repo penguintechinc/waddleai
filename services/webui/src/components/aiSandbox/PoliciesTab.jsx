@@ -16,7 +16,7 @@ const keyOf = (selection) => {
 };
 
 /** Policy list, editor and effective-policy preview. Switching away from a dirty draft asks first. */
-export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
+export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange, promptOpen = false }) {
   const [page, setPage] = useState(1);
   const [selection, setSelection] = useState(null);
   const [dirty, setDirty] = useState(false);
@@ -45,7 +45,7 @@ export default function PoliciesTab({ isAdmin, ownOrgId, onDirtyChange }) {
    * the page never has two prompts open.
    */
   function choose(target) {
-    if (pending) return;
+    if (promptOpen || pending) return;
     if (keyOf(target) === keyOf(selection)) return;
     if (dirty) {
       setPending(target);

@@ -40,9 +40,10 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [pendingVersion, setPendingVersion] = useState(null);
-  // A recreated policy (deleted, then created again under the same scope) gets a new id; adopt it.
-  const [adopted, setAdopted] = useState(null);
-  const policyId = adopted?.id ?? policy?.id;
+  // A recreated policy (deleted, then created again under the same scope) has a new id. It is adopted only
+  // when the admin picks its revision on the conflict panel, never by loading an old version.
+  const [adoptedId, setAdoptedId] = useState(null);
+  const policyId = adoptedId ?? policy?.id;
   const alive = useRef(false);
   const onOpenRef = useRef(onOpen);
   onOpenRef.current = onOpen;
@@ -72,13 +73,13 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     return { message: err.message, field: err.field };
   }
 
-  async function handleConflict() {
+  async function handleConflict(fromDelete = false) {
     setConflict({ kind: 'checking' });
     queryClient.invalidateQueries({ queryKey: ['ai-sandbox', 'policies'] });
     try {
       const latest = await findPolicyByScope(policy.scope_key);
       setConflict(latest
-        ? { kind: 'stale', revision: latest.revision, document: latest.document }
+        ? { kind: 'stale', id: latest.id, revision: latest.revision, document: latest.document, fromDelete }
         : { kind: 'deleted' });
     } catch {
       setConflict({ kind: 'unknown' });
@@ -161,37 +162,25 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
     setNotice('');
   }
 
-  /**
-   * After "use this version", the scope may belong to a newer policy (deleted and recreated). Adopt its id
-   * and revision so Save and Delete act on the current policy. The loaded version stays in the draft.
-   */
-  async function adoptCurrentPolicy() {
-    try {
-      const found = await findPolicyByScope(policy.scope_key);
-      if (!alive.current || !found || found.id === policyId) return;
-      setAdopted(found);
-      setBaseRevision(found.revision);
-    } catch {
-      // Keep the id and revision already loaded; Save and Delete still use them.
-    }
-  }
-
   function chooseVersion(document) {
     if (dirty) {
       setPendingVersion({ document });
       return;
     }
     loadVersion(document);
-    adoptCurrentPolicy();
   }
 
-  /** Adopt the latest saved revision after a conflict; it becomes the new base for saving. */
+  /**
+   * Adopt the latest saved revision after a conflict: its document, revision and id become the base for
+   * saving and deleting. The recreated policy keeps its own history.
+   */
   function adoptLatest(latest) {
     const value = prettyJson(latest.document);
     setConflict(null);
     setText(value);
     setBaseline(value);
     setBaseRevision(latest.revision);
+    if (latest.id != null) setAdoptedId(latest.id);
     setError(null);
   }
 
@@ -207,7 +196,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
       if (err.status === 409 || err.status === 404) {
         // Changed or removed meanwhile: close the prompt, then load what is saved now (the draft is kept).
         setConfirmDelete(false);
-        await handleConflict();
+        await handleConflict(true);
       } else {
         setDeleteError(errorText(explain(err)));
       }
@@ -292,14 +281,25 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
       {conflict?.kind === 'stale' ? (
         <div role="alert" className="ai-conflict">
           <p>
+            {conflict.fromDelete ? 'Not deleted. ' : null}
             Someone saved this policy while you were editing. The latest saved revision is {conflict.revision}.
             Your draft is kept above. Choose which version to keep.
           </p>
           <pre aria-label="Latest saved document" className="ai-pre">{prettyJson(conflict.document)}</pre>
           <div className="form-actions">
-            <button type="button" className="btn-primary" disabled={busy} onClick={() => save(conflict.revision)}>
-              Save my draft as revision {conflict.revision}
-            </button>
+            {dirty ? (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={() => {
+                  if (conflict.id != null) setAdoptedId(conflict.id);
+                  save(conflict.revision);
+                }}
+              >
+                Save my draft as revision {conflict.revision}
+              </button>
+            ) : null}
             <button type="button" className="btn-secondary" disabled={busy} onClick={() => adoptLatest(conflict)}>
               Discard my draft and use revision {conflict.revision}
             </button>
@@ -311,7 +311,7 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
         <div role="alert" className="ai-conflict">
           <p>Could not load the latest revision. Your draft is kept. Try again before saving.</p>
           <div className="form-actions">
-            <button type="button" className="btn-secondary" onClick={handleConflict}>Try again</button>
+            <button type="button" className="btn-secondary" onClick={() => handleConflict()}>Try again</button>
           </div>
         </div>
       ) : null}
@@ -378,7 +378,6 @@ export default function PolicyEditor({ policy, isAdmin, ownOrgId, onDirtyChange,
             const { document } = pendingVersion;
             setPendingVersion(null);
             loadVersion(document);
-            adoptCurrentPolicy();
           }}
           onCancel={() => setPendingVersion(null)}
         >

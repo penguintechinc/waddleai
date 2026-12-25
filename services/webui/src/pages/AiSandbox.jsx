@@ -138,7 +138,12 @@ export default function AiSandbox() {
 
       <div role="tabpanel" id={`ai-panel-${tab}`} aria-labelledby={`ai-tab-${tab}`}>
         {tab === 'policies' ? (
-          <PoliciesTab isAdmin={isAdmin} ownOrgId={user?.organization_id} onDirtyChange={setDirty} />
+          <PoliciesTab
+            isAdmin={isAdmin}
+            ownOrgId={user?.organization_id}
+            onDirtyChange={setDirty}
+            promptOpen={pendingTab !== null}
+          />
         ) : null}
         {tab === 'machines' ? <MachinesTab isAdmin={isAdmin} organizationId={user?.organization_id} /> : null}
         {tab === 'sandboxes' ? <SandboxesTab /> : null}
