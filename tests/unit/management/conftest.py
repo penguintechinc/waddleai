@@ -373,6 +373,9 @@ ROUTE_MODULES = [
     "services.management.app.api.v1.fleet_chargeback",
     "services.management.app.api.v1.proxy_keys",
     "services.management.app.api.v1.teams",
+    "services.management.app.api.v1.ai_sandbox_policies",
+    "services.management.app.api.v1.ai_sandbox_machines",
+    "services.management.app.api.v1.ai_sandbox_agent",
 ]
 
 

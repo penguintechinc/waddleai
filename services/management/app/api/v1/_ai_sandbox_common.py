@@ -73,6 +73,8 @@ MAX_POLICY_BODY_BYTES = 300 * 1024
 #: The longest ``field`` a validation error may return, so no path can be echoed unbounded.
 MAX_ERROR_FIELD_CHARS = 200
 
+_INVALID_FIELD = "Invalid request field"
+
 GLOBAL_SCOPE_KEY = "global"
 
 #: Dotted name of each settable policy field, with its attribute on ``SandboxPolicy``.
@@ -310,3 +312,60 @@ def unset_fields(layers: list[SandboxPolicy]) -> list[str]:
         if all(_is_unset(getattr(layer, attr), attr) for layer in layers)
     ]
     return sorted(names)
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def strict_text(name: str, value: object, max_len: int) -> str:
+    """A required body string, trimmed, non-empty, at most ``max_len`` long, with no control chars.
+
+    Anything else, including a non-string such as a boolean, raises ``BadFieldError``.
+    """
+    if type(value) is not str:
+        raise BadFieldError(name)
+    trimmed = value.strip()
+    if not trimmed or len(trimmed) > max_len or _CONTROL_CHARS_RE.search(trimmed):
+        raise BadFieldError(name)
+    return trimmed
+
+
+def strict_int_range(name: str, value: object, low: int, high: int) -> int | None:
+    """A body integer in ``low..high``, or None when absent. Booleans and strings are refused."""
+    result = strict_int(name, value, low)
+    if result is not None and result > high:
+        raise BadFieldError(name)
+    return result
+
+
+def bad_field(name: str) -> tuple:
+    """A fixed 400 naming one refused field. The submitted value is never echoed."""
+    return jsonify({"error": _INVALID_FIELD, "field": name[:MAX_ERROR_FIELD_CHARS]}), 400
+
+
+def org_exists(database: DB, org_id: int) -> bool:
+    """True when the organisation row exists."""
+    return database(database.organizations.id == org_id).select().first() is not None
+
+
+def team_in_org(database: DB, team_id: int, org_id: int) -> bool:
+    """True when ``team_id`` exists and belongs to ``org_id``."""
+    team = database(database.teams.id == team_id).select().first()
+    return team is not None and team.organization_id == org_id
+
+
+_MACHINE_DB_MESSAGES = {
+    409: "Request conflicts with stored state; retry",
+    503: "Machine store unavailable",
+    500: "Machine store error",
+}
+
+
+def machine_db_error(exc: SQLAlchemyError, action: str) -> tuple[Any, int]:
+    """Map a database failure on a machine route to a fixed ``(body, status)``.
+
+    ``classify_db_error`` decides the status and logs without the driver text. This keeps the
+    policy-specific message out of machine responses.
+    """
+    status, _ = classify_db_error(exc, action)
+    return jsonify({"error": _MACHINE_DB_MESSAGES[status]}), status

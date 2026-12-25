@@ -80,3 +80,32 @@ def _corrupt_stored_document(w, scope_key: str, raw: str) -> None:
         conn.exec_driver_sql(
             "UPDATE ai_sandbox_policies SET document = ? WHERE scope_key = ?", (raw, scope_key)
         )
+
+
+_AGENT = "/agent"
+
+
+async def _issue_enrollment_token(client, headers, team_id=None, **body) -> str:
+    """Mint an enrollment token through the admin API and return the one-time secret."""
+    payload = {"label": "laptop", **body}
+    if team_id is not None:
+        payload["team_id"] = team_id
+    resp = await client.post(f"{_BASE}/enrollment-tokens", headers=headers, json=payload)
+    assert resp.status_code == 201, await resp.get_data()
+    return (await resp.get_json())["data"]["token"]
+
+
+async def _enroll(client, token: str, name: str = "box-1") -> Any:
+    """Enroll a machine with a bearer enrollment token; the response is returned unread."""
+    return await client.post(
+        f"{_AGENT}/enroll",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"name": name, "platform": "linux", "module_version": "0.1.0"},
+    )
+
+
+async def _rotate(client, credential: str) -> Any:
+    """Ask for a new machine credential, authenticating with ``credential``."""
+    return await client.post(
+        f"{_AGENT}/credential/rotate", headers={"Authorization": f"Bearer {credential}"}, json={}
+    )

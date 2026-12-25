@@ -20,6 +20,8 @@ _REAL_DB_ROUTE_MODULES = (
     "teams",
     "quota_pools",
     "ai_sandbox_policies",
+    "ai_sandbox_machines",
+    "ai_sandbox_agent",
 )
 
 
