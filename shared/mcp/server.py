@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from shared.mcp.ai_sandbox_arguments import install_ai_sandbox_argument_guard
 from shared.mcp.gateway.aggregator import ExternalToolBinding
 from shared.mcp.tools import AdminTools, WaddleAITools
 
@@ -251,4 +252,5 @@ def build_admin_server(tools: AdminTools, *, instructions: str | None = None) ->
     mcp = FastMCP(ADMIN_SERVER_NAME, instructions=instructions, stateless_http=True)
     for name in sorted(ADMIN_TOOL_NAMES):
         mcp.tool(name=name)(getattr(tools, name))
+    install_ai_sandbox_argument_guard(mcp, tools)
     return mcp

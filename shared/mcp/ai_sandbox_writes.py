@@ -334,7 +334,7 @@ class AiSandboxWritesMixin(_DbHelperMixin):
                 status_code=202,
                 user_id=actor,
                 organization_id=int(machine.organization_id),
-                resource_id=sandbox_id,
+                resource_id=f"{machine_id}/{sandbox_id}",
             )
         return {
             "machine_id": machine_id,

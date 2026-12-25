@@ -1,4 +1,4 @@
-"""Fix round 1 for the AI sandbox admin tools (wire types, echo, driver errors, audit, rollback).
+"""Wire types, echo, driver errors, audit rows and rollback for the AI sandbox admin tools.
 
 Every wire-level check goes through a real MCP client session (``call_tool``) on the real
 SQLite schema. Nothing here calls the adapter directly except where a test must make a
@@ -504,7 +504,7 @@ async def test_stop_and_repeat_each_write_an_audit_row(world) -> None:
         assert not result.isError
     rows = _audit_rows(world)
     assert [r["status_code"] for r in rows] == [202, 202]
-    assert all(r["resource_id"] == "sbx-1" for r in rows)
+    assert all(r["resource_id"] == f"{world.machine_a}/sbx-1" for r in rows)
     assert all(r["path"] == "/mcp/admin/stop_ai_sandbox" for r in rows)
 
 

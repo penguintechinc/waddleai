@@ -203,11 +203,11 @@ def _aware_utc(name: str, value: object) -> datetime | None:
         raise ValueError(message)
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.utcoffset() is None:
+            raise ValueError(message)
+        return parsed.astimezone(UTC).replace(tzinfo=None)
+    except (ValueError, OverflowError):
         raise ValueError(message) from None
-    if parsed.utcoffset() is None:
-        raise ValueError(message)
-    return parsed.astimezone(UTC).replace(tzinfo=None)
 
 
 def _scope_ids(scope_type: str, org_id: object, team_id: object) -> tuple[int | None, int | None]:
