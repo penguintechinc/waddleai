@@ -235,20 +235,26 @@ def load_layers(database: DB, org_id: int, team_id: int | None) -> list[SandboxP
 
 
 _EXPECTED_CONFLICT_SQLSTATES = frozenset({"23505", "23503"})  # unique_violation, foreign_key
-_EXPECTED_CONFLICT_TEXT = ("UNIQUE constraint failed", "FOREIGN KEY constraint failed")
+_EXPECTED_MYSQL_ERRNOS = frozenset({1062, 1451, 1452})  # duplicate entry, foreign key parent/child
+_SQLITE_CONFLICT_TEXT = ("UNIQUE constraint failed", "FOREIGN KEY constraint failed")
 
 
 def _is_expected_conflict(exc: IntegrityError) -> bool:
     """True for the unique or foreign-key conflicts a write can legitimately hit.
 
-    The driver's text is matched but never logged or returned.
+    The first driver code present decides, and message text is read only when the driver gave
+    no code at all. PostgreSQL error detail can quote row values, so text must never upgrade a
+    coded error to a 409. The driver's text is never logged or returned.
     """
     orig = getattr(exc, "orig", None)
-    code = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
-    if code in _EXPECTED_CONFLICT_SQLSTATES:
-        return True
+    sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        return sqlstate in _EXPECTED_CONFLICT_SQLSTATES
+    args = getattr(orig, "args", ())
+    if args and type(args[0]) is int:  # pymysql: errno is the first argument
+        return args[0] in _EXPECTED_MYSQL_ERRNOS
     text = str(orig) if orig is not None else ""
-    return any(marker in text for marker in _EXPECTED_CONFLICT_TEXT)
+    return any(marker in text for marker in _SQLITE_CONFLICT_TEXT)
 
 
 def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
