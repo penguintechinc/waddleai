@@ -7,6 +7,8 @@ place.
 
 import asyncio
 import json
+import logging
+import re
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
@@ -14,12 +16,54 @@ from typing import Any
 from penguin_dal.db import DB
 from quart import g, jsonify, request
 
-from shared.ai_sandbox import SandboxPolicy, parse_policy
+from shared.ai_sandbox import PolicyError, SandboxPolicy, parse_policy
 from shared.auth.permissions import Permission
 from shared.utils.feature_flags import is_feature_enabled
 
+logger = logging.getLogger(__name__)
+
 #: Feature flag gating the whole AI sandbox API. Default OFF: every route answers 404 while off.
 AI_SANDBOX_FLAG = "waddleai.ai_sandbox"
+
+#: Largest accepted id or revision, the signed 32-bit range. Ids are 1..MAX_INT32, revisions 0..MAX.
+MAX_INT32 = 2**31 - 1
+
+_DIGITS_RE = re.compile(r"[0-9]{1,10}")
+
+
+class BadFieldError(ValueError):
+    """A request integer is not a strict in-range integer. Carries our field name, not the value."""
+
+    def __init__(self, name: str) -> None:
+        """Record which field was refused."""
+        super().__init__(name)
+        self.name = name
+
+
+def strict_int(name: str, value: object, low: int) -> int | None:
+    """A body value as a strict integer in ``low..MAX_INT32``, or None when absent.
+
+    Booleans, strings, floats and out-of-range values raise ``BadFieldError``. Nothing is coerced.
+    """
+    if value is None:
+        return None
+    if type(value) is not int or not low <= value <= MAX_INT32:
+        raise BadFieldError(name)
+    return value
+
+
+def query_int(name: str, low: int) -> int | None:
+    """A query-string integer as a strict value in ``low..MAX_INT32``, or None when absent."""
+    raw = request.args.get(name)
+    if raw is None or raw == "":
+        return None
+    if not _DIGITS_RE.fullmatch(raw):
+        raise BadFieldError(name)
+    value = int(raw)
+    if not low <= value <= MAX_INT32:
+        raise BadFieldError(name)
+    return value
+
 
 #: Largest accepted policy request body. Checked before validation, so an oversized body is 413.
 MAX_POLICY_BODY_BYTES = 300 * 1024
@@ -125,25 +169,60 @@ def find_policy(database: DB, scope_key: str) -> Any | None:
     return database(table.scope_key == scope_key).select().first()
 
 
-def load_layers(
-    database: DB, org_id: int | None, team_id: int | None
-) -> list[tuple[str, SandboxPolicy]]:
-    """Parse the stored policies that apply to a caller, most general first.
+class StoredPolicyError(Exception):
+    """A stored policy document no longer parses. Never skipped: the caller answers 500.
 
-    Returns ``(scope_key, policy)`` pairs for the global, org and team scopes that have a
-    policy. Scopes without a row are left out, so their fields stay unset. Synchronous: call it
+    ``scope_key`` names the row and ``path`` is the dotted location of the bad value. The
+    document itself is never carried on the exception, so it cannot leak into a log or response.
+    """
+
+    def __init__(self, scope_key: str, path: str) -> None:
+        """Record the scope and the field path of the bad value."""
+        super().__init__("stored ai sandbox policy is invalid")
+        self.scope_key = scope_key
+        self.path = path[:MAX_ERROR_FIELD_CHARS]
+
+
+class NoOrganisationError(Exception):
+    """A non-admin caller whose token carries no organisation. Answered as 403."""
+
+
+def org_filter() -> int | None:
+    """The org a read or write is confined to: the caller's org, or None for a platform admin.
+
+    A non-admin without an organisation raises ``NoOrganisationError`` here, so None can only
+    ever mean "platform admin, no filter".
+    """
+    if is_platform_admin():
+        return None
+    org_id = token_org_id()
+    if org_id is None:
+        raise NoOrganisationError
+    return org_id
+
+
+def load_layers(database: DB, org_id: int, team_id: int | None) -> list[SandboxPolicy]:
+    """Parse the stored policies that apply to a scope, most general first.
+
+    Returns the parsed policies for the global, org and (when ``team_id`` is given) team scopes
+    that have a row. A scope without a row is left out, so its fields stay unset. A row that no
+    longer parses raises ``StoredPolicyError``; the layer is never skipped. Synchronous: call it
     through ``asyncio.to_thread``.
     """
-    keys = [GLOBAL_SCOPE_KEY]
-    if org_id is not None:
-        keys.append(org_scope_key(org_id))
+    keys = [GLOBAL_SCOPE_KEY, org_scope_key(org_id)]
     if team_id is not None:
         keys.append(team_scope_key(team_id))
-    layers: list[tuple[str, SandboxPolicy]] = []
+    layers: list[SandboxPolicy] = []
     for key in keys:
         row = find_policy(database, key)
-        if row is not None:
-            layers.append((key, parse_policy(row_document(row))))
+        if row is None:
+            continue
+        try:
+            layers.append(parse_policy(row_document(row)))
+        except (PolicyError, ValueError) as exc:
+            path = getattr(exc, "path", "") or "document"
+            logger.error("stored ai sandbox policy invalid: scope_key=%s field=%s", key, path)
+            raise StoredPolicyError(key, path) from None
     return layers
 
 

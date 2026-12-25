@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from penguin_dal.db import DB
-from quart import Blueprint, jsonify, request
+from quart import Blueprint, jsonify
 from quart_schema import validate_request
 from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -38,15 +38,21 @@ from ...models_ai_sandbox import AISandboxPolicy, AISandboxPolicyRevision
 from ._ai_sandbox_common import (
     GLOBAL_SCOPE_KEY,
     MAX_ERROR_FIELD_CHARS,
+    MAX_INT32,
+    BadFieldError,
+    NoOrganisationError,
+    StoredPolicyError,
     caller_id,
     is_platform_admin,
     limit_policy_body,
     load_layers,
+    org_filter,
     org_scope_key,
+    query_int,
     require_ai_sandbox_enabled,
     row_document,
+    strict_int,
     team_scope_key,
-    token_org_id,
     unset_fields,
 )
 from ._pagination import PageRequest
@@ -56,8 +62,31 @@ logger = logging.getLogger(__name__)
 
 _NOT_FOUND = ({"error": "Not found"}, 404)
 _SCOPE_TYPES = ("global", "org", "team")
+_INVALID_FIELD = "Invalid request field"
 
 ai_sandbox_bp = Blueprint("ai_sandbox", __name__, url_prefix="/api/v1/ai-sandbox")
+
+
+@ai_sandbox_bp.errorhandler(NoOrganisationError)
+async def _no_organisation(_exc: NoOrganisationError) -> tuple:
+    """A non-admin with no organisation is refused, with the same 403 the routes use."""
+    return jsonify({"error": "Forbidden"}), 403
+
+
+@ai_sandbox_bp.errorhandler(StoredPolicyError)
+async def _stored_policy_invalid(_exc: StoredPolicyError) -> tuple:
+    """A stored document no longer parses. The layer is never skipped, so the read fails."""
+    return jsonify({"error": "stored_policy_invalid"}), 500
+
+
+def _forbidden() -> tuple[dict[str, str], int]:
+    """A 403 for a caller who lacks the platform-wide right the route needs."""
+    return {"error": "Forbidden"}, 403
+
+
+def _bad_field(name: str) -> tuple:
+    """A fixed 400 naming one refused field. The submitted value is never echoed."""
+    return jsonify({"error": _INVALID_FIELD, "field": name}), 400
 
 
 def _db() -> DB:
@@ -82,9 +111,9 @@ class PolicyWriteRequest:
 
     scope_type: str
     document: Any
-    organization_id: int | None = None
-    team_id: int | None = None
-    expected_revision: int | None = None
+    organization_id: Any = None
+    team_id: Any = None
+    expected_revision: Any = None
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -257,17 +286,6 @@ def _table(model: type) -> Table:
     return cast(Table, model.__table__)  # type: ignore[attr-defined]
 
 
-def _forbidden() -> tuple[dict[str, str], int]:
-    """A 403 for a caller with no organisation to act within."""
-    return {"error": "Forbidden"}, 403
-
-
-def _int_arg(name: str) -> int | None:
-    """Read an optional integer query argument. Raises ``ValueError`` when it is not one."""
-    raw = request.args.get(name)
-    return int(raw) if raw not in (None, "") else None
-
-
 def _scoped_policy_query(database: DB, org_id: int) -> Any:
     """Query for the policies a non-admin in ``org_id`` may read: their org's, plus global."""
     table = database.ai_sandbox_policies
@@ -281,15 +299,9 @@ def _scoped_policy_query(database: DB, org_id: int) -> Any:
 async def list_policies() -> tuple:
     """List the policies the caller may read, paginated. Admins see every organisation."""
     database = _db()
-    admin = is_platform_admin()
-    org_id = token_org_id()
+    org_id = org_filter()
     table = database.ai_sandbox_policies
-    if admin:
-        query = table.id > 0
-    elif org_id is not None:
-        query = _scoped_policy_query(database, org_id)
-    else:
-        return _forbidden()
+    query = table.id > 0 if org_id is None else _scoped_policy_query(database, org_id)
     page = PageRequest.from_request()
 
     def _read() -> tuple[int, list[Any]]:
@@ -324,14 +336,32 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
     """Create or update the policy at one scope. 201 on create, 200 on update, 409 when stale."""
     database = _db()
     if data.scope_type not in _SCOPE_TYPES:
-        return jsonify({"error": "scope_type must be global, org or team"}), 400
+        return jsonify(
+            {"error": "scope_type must be global, org or team", "field": "scope_type"}
+        ), 400
     try:
-        parse_policy(data.document)
+        body_org = strict_int("organization_id", data.organization_id, 1)
+        body_team = strict_int("team_id", data.team_id, 1)
+        expected_revision = strict_int("expected_revision", data.expected_revision, 0)
+    except BadFieldError as exc:
+        return _bad_field(exc.name)
+
+    # Scope fields must match the scope type. A mismatch is refused, never silently applied.
+    fields_match = {
+        "global": body_org is None and body_team is None,
+        "org": body_team is None,
+        "team": body_team is not None,
+    }[data.scope_type]
+    if not fields_match:
+        return _bad_field("scope_type")
+
+    try:
+        await asyncio.to_thread(parse_policy, data.document)
     except PolicyError as exc:
         return (
             jsonify(
                 {
-                    "error": str(exc)[:MAX_ERROR_FIELD_CHARS],
+                    "error": "Invalid policy document",
                     "field": exc.path[:MAX_ERROR_FIELD_CHARS],
                 }
             ),
@@ -339,31 +369,26 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
         )
 
     admin = is_platform_admin()
+    team_id: int | None = None
     if data.scope_type == "global":
         if not admin:
             return _forbidden()
         org_id = None
         scope_key = GLOBAL_SCOPE_KEY
-        team_id = None
     else:
-        if admin:
-            if data.organization_id is None:
-                return jsonify({"error": "organization_id is required"}), 400
-            org_id = data.organization_id
-        else:
-            org_id = token_org_id()
-            if org_id is None:
-                return _forbidden()
+        # A non-admin's organisation always comes from the token; any body value is ignored.
+        org_id = body_org if admin else org_filter()
+        if org_id is None:
+            return jsonify({"error": "organization_id is required"}), 400
         if data.scope_type == "org":
             scope_key = org_scope_key(org_id)
-            team_id = None
             exists = await asyncio.to_thread(_org_exists, database, org_id)
             if not exists:
                 return _NOT_FOUND
         else:
-            if data.team_id is None:
-                return jsonify({"error": "team_id is required"}), 400
-            team_id = data.team_id
+            if body_team is None:
+                return _bad_field("team_id")
+            team_id = body_team
             scope_key = team_scope_key(team_id)
             in_org = await asyncio.to_thread(_team_in_org, database, team_id, org_id)
             if not in_org:
@@ -378,7 +403,7 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
             organization_id=org_id,
             team_id=team_id,
             document=data.document,
-            expected_revision=data.expected_revision,
+            expected_revision=expected_revision,
             actor=caller_id(),
         )
     except IntegrityError:
@@ -409,10 +434,10 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
 async def delete_policy(policy_id: int) -> tuple:
     """Delete one policy, keeping its history. Missing and foreign policies both answer 404."""
     database = _db()
+    if not 1 <= policy_id <= MAX_INT32:
+        return _NOT_FOUND
     admin = is_platform_admin()
-    org_id = token_org_id()
-    if not admin and org_id is None:
-        return _forbidden()
+    org_id = org_filter()
     table = database.ai_sandbox_policies
     row = await asyncio.to_thread(lambda: database(table.id == policy_id).select().first())
     if row is None:
@@ -453,13 +478,12 @@ async def list_revisions(policy_id: int) -> tuple:
     forbidden id answers the same 404.
     """
     database = _db()
-    admin = is_platform_admin()
-    org_id = token_org_id()
-    if not admin and org_id is None:
-        return _forbidden()
+    if not 1 <= policy_id <= MAX_INT32:
+        return _NOT_FOUND
+    org_id = org_filter()
     table = database.ai_sandbox_policy_revisions
     query = table.policy_id == policy_id
-    if not admin:
+    if org_id is not None:
         query = query & ((table.organization_id == org_id) | (table.scope_key == GLOBAL_SCOPE_KEY))
     page = PageRequest.from_request()
 
@@ -503,41 +527,42 @@ async def effective_policy() -> tuple:
     database = _db()
     admin = is_platform_admin()
     try:
+        team_id = query_int("team_id", 1)
         if admin:
-            org_id = _int_arg("organization_id")
-            if org_id is None:
-                return jsonify({"error": "organization_id is required"}), 400
+            # Admins name the organisation. A non-admin's organisation is the token's, and any
+            # organization_id in the query is ignored.
+            org_id = query_int("organization_id", 1)
         else:
-            org_id = token_org_id()
-            if org_id is None:
-                return _forbidden()
-        team_id = _int_arg("team_id")
-    except ValueError:
-        return jsonify({"error": "organization_id and team_id must be integers"}), 400
+            org_id = org_filter()
+    except BadFieldError as exc:
+        return _bad_field(exc.name)
+    if org_id is None:
+        return jsonify({"error": "organization_id is required"}), 400
+    org: int = org_id
 
-    def _resolve() -> tuple[bool, list[tuple[str, Any]]]:
-        if admin and not _org_exists(database, org_id):
-            return False, []
-        if team_id is not None and not _team_in_org(database, team_id, org_id):
-            return False, []
-        return True, load_layers(database, org_id, team_id)
+    def _build() -> dict[str, Any] | None:
+        """Resolve tenancy, then parse, merge and hash. Runs off the event loop."""
+        if admin and not _org_exists(database, org):
+            return None
+        if team_id is not None and not _team_in_org(database, team_id, org):
+            return None
+        layers = load_layers(database, org, team_id)
+        org_layers = layers if team_id is None else load_layers(database, org, None)
+        document = effective_document(merge_policies(layers))
+        return {
+            "document": document,
+            "etag": policy_etag(document),
+            "unset_fields": unset_fields(org_layers),
+        }
 
-    ok, layers = await asyncio.to_thread(_resolve)
-    if not ok:
+    data = await asyncio.to_thread(_build)
+    if data is None:
         return _NOT_FOUND
-    merged = merge_policies([policy for _key, policy in layers])
-    document = effective_document(merged)
-    org_key = org_scope_key(org_id)
-    global_and_org = [policy for key, policy in layers if key in (GLOBAL_SCOPE_KEY, org_key)]
     return (
         jsonify(
             {
                 "status": "success",
-                "data": {
-                    "document": document,
-                    "etag": policy_etag(document),
-                    "unset_fields": unset_fields(global_and_org),
-                },
+                "data": data,
                 "meta": {"timestamp": datetime.utcnow().isoformat()},
             }
         ),

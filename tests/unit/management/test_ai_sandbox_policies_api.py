@@ -438,3 +438,379 @@ async def test_revisions_are_newest_first_and_paginated(
     assert resp.status_code == 200
     assert [r["revision"] for r in (await resp.get_json())["data"]] == [3, 2]
     assert (await resp.get_json())["meta"]["total"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Strict input: scope consistency, integer bounds, fixed errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_team_id", [True, "1", -1, 0, 1.0, 2**31])
+async def test_put_rejects_non_strict_team_id(
+    real_db_client, team_headers, team_world, bad_team_id
+) -> None:
+    """Booleans, strings, floats, negatives, zero and out-of-range ids are 400, not coerced."""
+    resp = await _put(
+        real_db_client,
+        _admin(team_headers),
+        {
+            "scope_type": "team",
+            "organization_id": team_world.org["a"],
+            "team_id": bad_team_id,
+            "document": _TEAM_DOC,
+        },
+    )
+    assert resp.status_code == 400
+    assert _rows(team_world, "ai_sandbox_policies") == []
+
+
+@pytest.mark.parametrize("bad_revision", [True, "1", -1, 1.0, 2**31])
+async def test_put_rejects_non_strict_expected_revision(
+    real_db_client, team_headers, team_world, bad_revision
+) -> None:
+    """expected_revision must be a strict integer in 0..2**31-1."""
+    resp = await _put(
+        real_db_client,
+        _admin(team_headers),
+        {
+            "scope_type": "org",
+            "organization_id": team_world.org["a"],
+            "document": _ORG_DOC,
+            "expected_revision": bad_revision,
+        },
+    )
+    assert resp.status_code == 400
+
+
+async def test_put_rejects_organization_id_as_boolean(
+    real_db_client, team_headers, team_world
+) -> None:
+    """A boolean organization_id is refused rather than read as org 1."""
+    resp = await _put(
+        real_db_client,
+        _admin(team_headers),
+        {"scope_type": "org", "organization_id": True, "document": _ORG_DOC},
+    )
+    assert resp.status_code == 400
+    assert _rows(team_world, "ai_sandbox_policies") == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"scope_type": "global", "organization_id": 1, "document": _GLOBAL_DOC},
+        {"scope_type": "global", "team_id": 1, "document": _GLOBAL_DOC},
+        {"scope_type": "org", "organization_id": 1, "team_id": 1, "document": _ORG_DOC},
+        {"scope_type": "team", "organization_id": 1, "document": _TEAM_DOC},
+    ],
+)
+async def test_put_rejects_disagreeing_scope_fields(
+    real_db_client, team_headers, team_world, body
+) -> None:
+    """Fields that do not belong to the scope type are 400, never silently applied."""
+    resp = await _put(real_db_client, _admin(team_headers), body)
+    assert resp.status_code == 400
+    assert _rows(team_world, "ai_sandbox_policies") == []
+
+
+async def test_non_admin_organization_id_is_ignored_for_team_scope(
+    real_db_client, rm_headers, team_world
+) -> None:
+    """A non-admin's organization_id on a team write is ignored in favour of the token's org."""
+    w = team_world
+    resp = await _put(
+        real_db_client,
+        rm_headers(user="mia", org="a"),
+        {
+            "scope_type": "team",
+            "organization_id": w.org["b"],
+            "team_id": w.t["a1"],
+            "document": _TEAM_DOC,
+        },
+    )
+    assert resp.status_code == 201
+    assert _policy_row(w, f"team:{w.t['a1']}")["organization_id"] == w.org["a"]
+
+
+async def test_invalid_document_error_is_fixed_and_names_version(
+    real_db_client, team_headers, team_world
+) -> None:
+    """The brief's invalid case: field is "version" and error is a fixed message."""
+    resp = await _put(
+        real_db_client,
+        _admin(team_headers),
+        {
+            "scope_type": "org",
+            "organization_id": team_world.org["a"],
+            "document": {"version": 2, "resources": {}},
+        },
+    )
+    body = await resp.get_json()
+    assert resp.status_code == 400
+    assert body["field"] == "version"
+    assert body["error"] == "Invalid policy document"
+
+
+# ---------------------------------------------------------------------------
+# Path and query integers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_id", ["0", "99999999999999999999999"])
+async def test_out_of_range_path_ids_are_404(real_db_client, team_headers, bad_id) -> None:
+    """Out-of-range path ids answer the standard 404, never 500."""
+    headers = _admin(team_headers)
+    assert (
+        await real_db_client.delete(f"{_BASE}/policies/{bad_id}", headers=headers)
+    ).status_code == 404
+    assert (
+        await real_db_client.get(f"{_BASE}/policies/{bad_id}/revisions", headers=headers)
+    ).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "query", ["organization_id=-1", "organization_id=99999999999", "organization_id=1&team_id=0"]
+)
+async def test_out_of_range_query_ids_are_400(real_db_client, team_headers, query) -> None:
+    """Out-of-range query integers on /effective are 400."""
+    resp = await real_db_client.get(
+        f"{_BASE}/policies/effective?{query}", headers=_admin(team_headers)
+    )
+    assert resp.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Effective: team and org tenancy, org override
+# ---------------------------------------------------------------------------
+
+
+async def test_effective_foreign_or_missing_team_is_404(
+    real_db_client, team_headers, rm_headers, team_world
+) -> None:
+    """A team outside the org, or an unknown team, is 404 for admins and members alike."""
+    w = team_world
+    admin = _admin(team_headers)
+    foreign = f"organization_id={w.org['a']}&team_id={w.t['b1']}"
+    missing = f"organization_id={w.org['a']}&team_id=999999"
+    for query in (foreign, missing):
+        assert (
+            await real_db_client.get(f"{_BASE}/policies/effective?{query}", headers=admin)
+        ).status_code == 404
+    rm = rm_headers(user="mia", org="a")
+    assert (
+        await real_db_client.get(f"{_BASE}/policies/effective?team_id={w.t['b1']}", headers=rm)
+    ).status_code == 404
+    assert (
+        await real_db_client.get(f"{_BASE}/policies/effective?team_id=999999", headers=rm)
+    ).status_code == 404
+
+
+async def test_non_admin_organization_id_override_is_ignored_on_effective(
+    real_db_client, team_headers, rm_headers, team_world
+) -> None:
+    """A non-admin asking for another org still gets their own org's merged policy."""
+    w = team_world
+    admin = _admin(team_headers)
+    await _put(
+        real_db_client,
+        admin,
+        {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC},
+    )
+    await _put(
+        real_db_client,
+        admin,
+        {
+            "scope_type": "org",
+            "organization_id": w.org["b"],
+            "document": {"version": 1, "resources": {"mem_mib": 8192}},
+        },
+    )
+    resp = await real_db_client.get(
+        f"{_BASE}/policies/effective?organization_id={w.org['b']}",
+        headers=rm_headers(user="mia", org="a"),
+    )
+    assert resp.status_code == 200
+    assert (await resp.get_json())["data"]["document"]["resources"]["mem_mib"] == 2048
+
+
+# ---------------------------------------------------------------------------
+# Delete and list visibility
+# ---------------------------------------------------------------------------
+
+
+async def test_non_admin_cannot_delete_global_policy(
+    real_db_client, team_headers, rm_headers, team_world
+) -> None:
+    """Deleting the global policy is 403 for a non-admin, and the policy survives."""
+    created = await _put(
+        real_db_client, _admin(team_headers), {"scope_type": "global", "document": _GLOBAL_DOC}
+    )
+    global_id = (await created.get_json())["data"]["id"]
+    resp = await real_db_client.delete(
+        f"{_BASE}/policies/{global_id}", headers=rm_headers(user="mia", org="a")
+    )
+    assert resp.status_code == 403
+    assert _policy_row(team_world, "global") is not None
+
+
+async def test_list_omits_foreign_org_rows(
+    real_db_client, team_headers, rm_headers, team_world
+) -> None:
+    """A non-admin's list has their org's rows and global, never another org's."""
+    w = team_world
+    admin = _admin(team_headers)
+    await _put(real_db_client, admin, {"scope_type": "global", "document": _GLOBAL_DOC})
+    await _put(
+        real_db_client,
+        admin,
+        {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC},
+    )
+    await _put(
+        real_db_client,
+        admin,
+        {"scope_type": "org", "organization_id": w.org["b"], "document": _ORG_DOC},
+    )
+    resp = await real_db_client.get(f"{_BASE}/policies", headers=rm_headers(user="mia", org="a"))
+    keys = {row["scope_key"] for row in (await resp.get_json())["data"]}
+    assert keys == {"global", f"org:{w.org['a']}"}
+
+
+# ---------------------------------------------------------------------------
+# Stored documents that no longer parse
+# ---------------------------------------------------------------------------
+
+
+def _corrupt_stored_document(w, scope_key: str, raw: str) -> None:
+    """Overwrite a stored document with text that no longer parses, bypassing the API."""
+    with w.db.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE ai_sandbox_policies SET document = ? WHERE scope_key = ?", (raw, scope_key)
+        )
+
+
+async def test_stored_invalid_policy_is_500_on_effective(
+    real_db_client, team_headers, team_world
+) -> None:
+    """A stored document that fails parsing answers 500 with a fixed code, never skips the layer."""
+    w = team_world
+    await _put(
+        real_db_client, _admin(team_headers), {"scope_type": "global", "document": _GLOBAL_DOC}
+    )
+    _corrupt_stored_document(w, "global", '{"version": 1, "resources": {"cpus": "bad"}}')
+    resp = await real_db_client.get(
+        f"{_BASE}/policies/effective?organization_id={w.org['a']}", headers=_admin(team_headers)
+    )
+    assert resp.status_code == 500
+    assert await resp.get_json() == {"error": "stored_policy_invalid"}
+
+
+def test_load_layers_returns_policies_and_raises_stored_error(team_world) -> None:
+    """load_layers returns SandboxPolicy objects; a bad stored layer raises StoredPolicyError."""
+    from services.management.app.api.v1._ai_sandbox_common import (
+        StoredPolicyError,
+        load_layers,
+    )
+    from shared.ai_sandbox import SandboxPolicy
+
+    w = team_world
+    with w.db.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO ai_sandbox_policies (scope_type, scope_key, organization_id, team_id, "
+            "document, revision, updated_by, created_at, updated_at) "
+            "VALUES ('global', 'global', NULL, NULL, ?, 1, NULL, ?, ?)",
+            ('{"version": 1}', "2026-01-01 00:00:00", "2026-01-01 00:00:00"),
+        )
+    layers = load_layers(w.db, w.org["a"], None)
+    assert layers and all(isinstance(layer, SandboxPolicy) for layer in layers)
+
+    _corrupt_stored_document(w, "global", '{"version": 1, "resources": {"cpus": "bad"}}')
+    with pytest.raises(StoredPolicyError) as excinfo:
+        load_layers(w.db, w.org["a"], None)
+    assert excinfo.value.scope_key == "global"
+    assert excinfo.value.path == "resources.cpus"
+
+
+# ---------------------------------------------------------------------------
+# Conflicts: racing writers and stale rowcounts
+# ---------------------------------------------------------------------------
+
+
+async def test_racing_create_unique_violation_is_409(
+    real_db_client, team_headers, team_world
+) -> None:
+    """A second writer creating the same scope between read and insert gives 409, not 500."""
+    w = team_world
+    org_id = w.org["a"]
+    racer_sql = (
+        "INSERT INTO ai_sandbox_policies (scope_type, scope_key, organization_id, team_id, "
+        "document, revision, updated_by, created_at, updated_at) "
+        "VALUES ('org', ?, ?, NULL, ?, 1, NULL, ?, ?)"
+    )
+    now = "2026-01-01 00:00:00"
+
+    def _race_first_insert(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("INSERT INTO AI_SANDBOX_POLICIES "):
+            cursor.execute(racer_sql, (f"org:{org_id}", org_id, '{"version": 1}', now, now))
+
+    event.listen(w.db.engine, "before_cursor_execute", _race_first_insert)
+    try:
+        resp = await _put(
+            real_db_client,
+            _admin(team_headers),
+            {"scope_type": "org", "organization_id": org_id, "document": _ORG_DOC},
+        )
+    finally:
+        event.remove(w.db.engine, "before_cursor_execute", _race_first_insert)
+    # The competing row is inserted inside the same transaction, so the unique violation rolls
+    # back both rows. Nothing is left behind.
+    assert resp.status_code == 409
+    assert _rows(w, "ai_sandbox_policies") == []
+
+
+async def test_update_rowcount_mismatch_is_409(real_db_client, team_headers, team_world) -> None:
+    """If the revision moves between read and update, the update touches no row and gives 409."""
+    w = team_world
+    headers = _admin(team_headers)
+    body = {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC}
+    assert (await _put(real_db_client, headers, body)).status_code == 201
+
+    def _bump_before_update(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE AI_SANDBOX_POLICIES "):
+            cursor.execute(
+                "UPDATE ai_sandbox_policies SET revision = revision + 1 WHERE scope_key = ?",
+                (f"org:{w.org['a']}",),
+            )
+
+    event.listen(w.db.engine, "before_cursor_execute", _bump_before_update)
+    try:
+        resp = await _put(real_db_client, headers, {**body, "document": {"version": 1}})
+    finally:
+        event.remove(w.db.engine, "before_cursor_execute", _bump_before_update)
+    assert resp.status_code == 409
+    assert _policy_row(w, f"org:{w.org['a']}")["document"] == _ORG_DOC
+
+
+async def test_delete_rowcount_mismatch_is_409(real_db_client, team_headers, team_world) -> None:
+    """A policy that changed under a delete is not removed; the caller gets 409."""
+    w = team_world
+    headers = _admin(team_headers)
+    created = await _put(
+        real_db_client,
+        headers,
+        {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC},
+    )
+    policy_id = (await created.get_json())["data"]["id"]
+
+    def _bump_before_delete(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM AI_SANDBOX_POLICIES "):
+            cursor.execute(
+                "UPDATE ai_sandbox_policies SET revision = revision + 1 WHERE id = ?", (policy_id,)
+            )
+
+    event.listen(w.db.engine, "before_cursor_execute", _bump_before_delete)
+    try:
+        resp = await real_db_client.delete(f"{_BASE}/policies/{policy_id}", headers=headers)
+    finally:
+        event.remove(w.db.engine, "before_cursor_execute", _bump_before_delete)
+    assert resp.status_code == 409
+    assert _policy_row(w, f"org:{w.org['a']}") is not None
