@@ -4,9 +4,12 @@ The flag is checked for the organisation a request resolves to, and for the cons
 only when no organisation resolves. Each test stubs ``is_feature_enabled`` per distinct id.
 """
 
+from datetime import datetime, timedelta
+
 import pytest
 
 from services.management.app.api.v1 import ai_sandbox_agent as agent
+from shared.ai_sandbox.credentials import hash_enrollment_token
 from tests.unit.management.ai_sandbox_fixtures import (  # noqa: F401
     _AGENT,
     _enroll,
@@ -121,7 +124,7 @@ async def test_revoked_machine_follows_its_organisation(
     w = team_world
     token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
     _, credential, _ = await _enrolled(real_db_client, token)
-    _set(w, "UPDATE ai_sandbox_machines SET revoked_at = :t", t=_now())
+    _set(w, "UPDATE ai_sandbox_machines SET revoked_at = :t", t=datetime.utcnow())
     before = _snapshot(w)
     _enable_only(monkeypatch, _CONSTANT_ID)
     resp = await _rotate(real_db_client, credential)
@@ -153,7 +156,119 @@ async def test_bad_enroll_body_is_503_while_off_and_400_while_on(
     assert _snapshot(w) == before
 
 
-def _now():
-    from datetime import datetime
+async def test_constant_on_does_not_open_enrollment_for_an_off_organisation(
+    real_db_client, rm_headers, team_world, monkeypatch
+) -> None:
+    """Constant id on, token organisation off: enroll answers 503 and writes nothing."""
+    w = team_world
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    _enable_only(monkeypatch, _CONSTANT_ID)
+    before = _snapshot(w)
+    resp = await _enroll(real_db_client, token)
+    assert resp.status_code == 503
+    assert await resp.get_json() == _OFF
+    assert _snapshot(w) == before
 
-    return datetime.utcnow()
+
+async def test_token_expiring_between_lookup_and_claim_is_401(
+    real_db_client, rm_headers, team_world, monkeypatch
+) -> None:
+    """The claim judges expiry at its own time. A token that expires after the lookup is refused."""
+    w = team_world
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    start = datetime.utcnow()
+
+    class _Clock:
+        now = start
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return _Clock.now
+
+    monkeypatch.setattr(agent, "datetime", _FakeDatetime)
+    real_lookup = agent._known_token_org
+
+    def _lookup_then_expire(database, token_hash):
+        found = real_lookup(database, token_hash)
+        _Clock.now = start + timedelta(seconds=10)
+        _set(
+            w,
+            "UPDATE ai_sandbox_enrollment_tokens SET expires_at = :t WHERE token_hash = :h",
+            t=start + timedelta(seconds=5),
+            h=token_hash,
+        )
+        return found
+
+    monkeypatch.setattr(agent, "_known_token_org", _lookup_then_expire)
+    resp = await _enroll(real_db_client, token)
+    assert resp.status_code == 401
+    assert await resp.get_json() == {"error": "Invalid enrollment token"}
+    assert _rows(w, "ai_sandbox_machines") == []
+    assert _rows(w, "ai_sandbox_enrollment_tokens")[0]["used_at"] is None
+
+
+@pytest.mark.parametrize("org_on", [True, False], ids=["organisation-on", "constant-on"])
+async def test_expired_machine_follows_its_organisation(
+    real_db_client, rm_headers, team_world, monkeypatch, org_on
+) -> None:
+    """A correct but expired credential identifies its organisation: 401 on, 503 off."""
+    w = team_world
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    machine_id, credential, _ = await _enrolled(real_db_client, token)
+    _set(
+        w,
+        "UPDATE ai_sandbox_machines SET credential_expires_at = :t WHERE public_id = :i",
+        t=datetime.utcnow() - timedelta(hours=1),
+        i=machine_id,
+    )
+    before = _snapshot(w)
+    _enable_only(monkeypatch, str(w.org["a"]) if org_on else _CONSTANT_ID)
+    resp = await _rotate(real_db_client, credential)
+    if org_on:
+        assert resp.status_code == 401
+        assert await resp.get_json() == {"error": "Invalid machine credential"}
+    else:
+        assert resp.status_code == 503
+        assert await resp.get_json() == _OFF
+    assert _snapshot(w) == before
+
+
+@pytest.mark.parametrize("state", ["used", "revoked", "expired"])
+@pytest.mark.parametrize("org_on", [True, False], ids=["organisation-on", "constant-on"])
+async def test_stored_token_follows_its_organisation(
+    real_db_client, rm_headers, team_world, monkeypatch, state, org_on
+) -> None:
+    """A stored token that is used, revoked or expired identifies its organisation.
+
+    Organisation on gives the uniform 401; off gives 503. Nothing is written in either case.
+    """
+    w = team_world
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    token_hash = hash_enrollment_token(token)
+    if state == "used":
+        assert (await _enroll(real_db_client, token)).status_code == 201
+    elif state == "revoked":
+        _set(
+            w,
+            "UPDATE ai_sandbox_enrollment_tokens SET revoked_at = :t WHERE token_hash = :h",
+            t=datetime.utcnow(),
+            h=token_hash,
+        )
+    else:
+        _set(
+            w,
+            "UPDATE ai_sandbox_enrollment_tokens SET expires_at = :t WHERE token_hash = :h",
+            t=datetime.utcnow() - timedelta(hours=1),
+            h=token_hash,
+        )
+    before = _snapshot(w)
+    _enable_only(monkeypatch, str(w.org["a"]) if org_on else _CONSTANT_ID)
+    resp = await _enroll(real_db_client, token)
+    if org_on:
+        assert resp.status_code == 401
+        assert await resp.get_json() == {"error": "Invalid enrollment token"}
+    else:
+        assert resp.status_code == 503
+        assert await resp.get_json() == _OFF
+    assert _snapshot(w) == before

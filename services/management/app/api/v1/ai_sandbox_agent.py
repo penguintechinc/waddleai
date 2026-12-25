@@ -183,9 +183,10 @@ def _touch_last_seen(database: Any, machine_id: int, now: datetime) -> None:
 def _lookup(database: Any, public_id: str, presented_hash: str) -> tuple[str, _Lookup | None]:
     """Read-only first step of authentication.
 
-    Returns ``("unauthorized", None)`` for a wrong or unknown secret or an expired credential,
-    ``("revoked", row)`` for a correct secret on a revoked machine, and ``("ok", row)`` otherwise.
-    A wrong secret is always ``unauthorized``, even on a revoked machine. Nothing is written.
+    Returns ``("unauthorized", None)`` for a wrong or unknown secret, ``("revoked", row)`` for a
+    correct secret on a revoked machine, ``("expired", row)`` for a correct secret whose credential
+    has expired, and ``("ok", row)`` otherwise. A wrong secret is always ``unauthorized``, even on a
+    revoked machine, so only a correct secret identifies an organisation. Nothing is written.
     Synchronous: call it through ``asyncio.to_thread``.
     """
     raw = database(database.ai_sandbox_machines.public_id == public_id).select().first()
@@ -210,7 +211,7 @@ def _lookup(database: Any, public_id: str, presented_hash: str) -> tuple[str, _L
     if row.revoked_at is not None:
         return "revoked", row
     if row.credential_expires_at <= datetime.utcnow():
-        return "unauthorized", None
+        return "expired", row
     return "ok", row
 
 
@@ -260,21 +261,17 @@ async def _refuse_unresolved(refusal: Any) -> tuple:
     return refusal()
 
 
-def _usable_token_org(database: Any, token_hash: str, now: datetime) -> int | None:
-    """Read-only: the organisation of an enrollment token that could be spent now, else None.
+def _known_token_org(database: Any, token_hash: str) -> int | None:
+    """Read-only: the organisation of a stored enrollment token in any state, else None.
 
-    Only used to choose which flag applies. The claim in ``_claim_and_enroll`` still makes the
-    real decision with its own conditional WHERE clause.
+    A used, revoked or expired token still identifies its organisation, so that organisation's
+    flag decides its answer. Only an unknown token resolves nothing. Usability is not checked
+    here: the claim in ``_claim_and_enroll`` makes that decision with its own WHERE clause.
     """
     tokens = model_table(AISandboxEnrollmentToken)
     with database.engine.connect() as conn:
         row = conn.execute(
-            select(tokens.c.organization_id).where(
-                tokens.c.token_hash == token_hash,
-                tokens.c.used_at.is_(None),
-                tokens.c.revoked_at.is_(None),
-                tokens.c.expires_at > now,
-            )
+            select(tokens.c.organization_id).where(tokens.c.token_hash == token_hash)
         ).first()
     return None if row is None else int(row.organization_id)
 
@@ -286,10 +283,10 @@ def require_machine(f: Any) -> Any:
     decorator never sets ``g.user``. The presented hash is kept on ``g`` as a private attribute
     that only the rotate route reads; no other route receives it.
 
-    Order: a read-only lookup of the credential. When it resolves an organisation (including a
-    correct credential on a revoked machine), that organisation's flag decides, with 503 before
-    any write. When nothing resolves, the constant agent id decides. Then 410 for a revoked
-    machine, otherwise promotion and the final read.
+    Order: a read-only lookup of the credential. A correct credential identifies its organisation
+    even when it is revoked or expired, and that organisation's flag decides, with 503 before any
+    write. A wrong secret or unknown id resolves nothing, so the constant agent id decides. Then
+    410 for a revoked machine, 401 for an expired one, otherwise promotion and the final read.
     """
 
     @wraps(f)
@@ -309,6 +306,8 @@ def require_machine(f: Any) -> Any:
             return _feature_disabled()
         if outcome == "revoked":
             return _machine_revoked()
+        if outcome == "expired":
+            return _invalid_credential()
         try:
             machine = await asyncio.to_thread(_commit_auth, database, row, presented_hash)
         except SQLAlchemyError as exc:
@@ -394,17 +393,18 @@ def _claim_and_enroll(
 async def enroll() -> tuple:
     """Exchange a single-use enrollment token for a machine and its first credential.
 
-    Order: a read-only lookup of the token. The flag for the token's organisation decides, or the
-    constant agent id when no usable token resolves; off gives 503 with nothing written and the
-    token untouched. Then the body is checked, so a bad body is 400 only while the flag is on. An
-    unresolved token is 401. The claim itself stays a single conditional transaction.
+    Order: a read-only lookup of the token. A stored token identifies its organisation in any
+    state (used, revoked, expired), and that organisation's flag decides; an unknown or malformed
+    token falls back to the constant agent id. Off gives 503 with nothing written and the token
+    untouched. Then the body is checked, so a bad body is 400 only while the flag is on. A token
+    that cannot be claimed is the uniform 401. The claim takes its own timestamp and remains one
+    conditional transaction.
     """
     database = require_db(db)
     token_hash = hash_enrollment_token(_bearer() or "")
-    now = datetime.utcnow()
     try:
         org_id = (
-            await asyncio.to_thread(_usable_token_org, database, token_hash, now)
+            await asyncio.to_thread(_known_token_org, database, token_hash)
             if token_hash is not None
             else None
         )
@@ -427,7 +427,9 @@ async def enroll() -> tuple:
     if token_hash is None or org_id is None:
         return _invalid_enrollment()
     try:
-        result = await asyncio.to_thread(_claim_and_enroll, database, token_hash, fields, now)
+        result = await asyncio.to_thread(
+            _claim_and_enroll, database, token_hash, fields, datetime.utcnow()
+        )
     except _RefusedError as exc:
         return jsonify({"error": exc.message}), exc.status
     except SQLAlchemyError as exc:
