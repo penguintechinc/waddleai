@@ -38,6 +38,11 @@ def _has_table(name: str) -> bool:
     return name in set(sa.inspect(op.get_bind()).get_table_names())
 
 
+def _index(table: str, column: str) -> None:
+    """Index one FK column; named ``ix_<table>_<column>`` to match the model."""
+    op.create_index(f"ix_{table}_{column}", table, [column])
+
+
 def _create_policies() -> None:
     """Create ``ai_sandbox_policies`` (one row per scope)."""
     op.create_table(
@@ -61,6 +66,8 @@ def _create_policies() -> None:
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint("scope_key", name="uq_ai_sandbox_policies_scope_key"),
     )
+    _index(_POLICIES, "organization_id")
+    _index(_POLICIES, "team_id")
 
 
 def _create_revisions() -> None:
@@ -103,6 +110,8 @@ def _create_tokens() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint("token_hash", name="uq_ai_sandbox_enrollment_tokens_hash"),
     )
+    _index(_TOKENS, "organization_id")
+    _index(_TOKENS, "team_id")
 
 
 def _create_machines() -> None:
@@ -133,6 +142,8 @@ def _create_machines() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint("public_id", name="uq_ai_sandbox_machines_public_id"),
     )
+    _index(_MACHINES, "organization_id")
+    _index(_MACHINES, "team_id")
 
 
 def _create_instances() -> None:
@@ -178,7 +189,7 @@ def _create_audit() -> None:
         sa.Column("sandbox_id", sa.String(255), nullable=False),
         sa.Column("host", sa.String(253), nullable=True),
         sa.Column("port", sa.Integer(), nullable=True),
-        sa.Column("binary_path", sa.String(255), nullable=True),
+        sa.Column("binary_path", sa.String(1024), nullable=True),
         sa.Column("allowed", sa.Boolean(), nullable=False),
         sa.Column("matched_rule", sa.String(255), nullable=True),
         sa.Column("reason", sa.String(500), nullable=True),
@@ -189,6 +200,9 @@ def _create_audit() -> None:
     )
     op.create_index(
         "ix_ai_sandbox_audit_events_org_occurred", _AUDIT, ["organization_id", "occurred_at"]
+    )
+    op.create_index(
+        "ix_ai_sandbox_audit_events_machine_received", _AUDIT, ["machine_id", "received_at"]
     )
 
 

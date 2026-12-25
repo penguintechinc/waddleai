@@ -36,6 +36,8 @@ class AISandboxPolicy(Base):
     __tablename__ = "ai_sandbox_policies"
     __table_args__ = (
         UniqueConstraint("scope_key", name="uq_ai_sandbox_policies_scope_key"),
+        Index("ix_ai_sandbox_policies_organization_id", "organization_id"),
+        Index("ix_ai_sandbox_policies_team_id", "team_id"),
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -79,6 +81,8 @@ class AISandboxEnrollmentToken(Base):
     __tablename__ = "ai_sandbox_enrollment_tokens"
     __table_args__ = (
         UniqueConstraint("token_hash", name="uq_ai_sandbox_enrollment_tokens_hash"),
+        Index("ix_ai_sandbox_enrollment_tokens_organization_id", "organization_id"),
+        Index("ix_ai_sandbox_enrollment_tokens_team_id", "team_id"),
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -99,6 +103,8 @@ class AISandboxMachine(Base):
     __tablename__ = "ai_sandbox_machines"
     __table_args__ = (
         UniqueConstraint("public_id", name="uq_ai_sandbox_machines_public_id"),
+        Index("ix_ai_sandbox_machines_organization_id", "organization_id"),
+        Index("ix_ai_sandbox_machines_team_id", "team_id"),
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -148,6 +154,7 @@ class AISandboxAuditEvent(Base):
     __table_args__ = (
         UniqueConstraint("machine_id", "event_id", name="uq_ai_sandbox_audit_events_machine_event"),
         Index("ix_ai_sandbox_audit_events_org_occurred", "organization_id", "occurred_at"),
+        Index("ix_ai_sandbox_audit_events_machine_received", "machine_id", "received_at"),
     )  # fmt: skip
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -160,7 +167,7 @@ class AISandboxAuditEvent(Base):
     sandbox_id = Column(String(255), nullable=False)
     host = Column(String(253), nullable=True)
     port = Column(Integer, nullable=True)
-    binary_path = Column(String(255), nullable=True)
+    binary_path = Column(String(1024), nullable=True)
     allowed = Column(Boolean, nullable=False)
     matched_rule = Column(String(255), nullable=True)
     reason = Column(String(500), nullable=True)

@@ -101,24 +101,44 @@ def test_upgrade_is_a_no_op_when_init_schema_already_built_the_tables(scratch) -
     assert _present(url) == set(_TABLES)
 
 
-def _model_columns(table: str) -> dict[str, tuple[bool, str]]:
-    """Map column name to (expected nullable, SQL type class name) from the ORM model."""
+def _type_key(col_type: sa.types.TypeEngine) -> tuple[str, int | None]:
+    """Normalise a model or reflected type to (category, length).
+
+    SQLite reflects ``String(n)`` as ``VARCHAR(n)`` and ``Boolean`` as ``BOOLEAN``, so categories
+    are compared rather than class names. Lengths must match exactly.
+    """
+    if isinstance(col_type, sa.String):
+        return ("string", col_type.length)
+    for cls, name in (
+        (sa.Integer, "int"),
+        (sa.Boolean, "bool"),
+        (sa.DateTime, "datetime"),
+        (sa.JSON, "json"),
+    ):
+        if isinstance(col_type, cls):
+            return (name, None)
+    return (type(col_type).__name__, None)
+
+
+def _model_columns(table: str) -> dict[str, tuple[bool, tuple[str, int | None]]]:
+    """Map column name to (expected nullable, normalised type) from the ORM model."""
     return {
-        c.name: (c.nullable and not c.primary_key, type(c.type).__name__)
+        c.name: (c.nullable and not c.primary_key, _type_key(c.type))
         for c in Base.metadata.tables[table].columns
     }
 
 
 @pytest.mark.parametrize("table", _TABLES)
-def test_migrated_columns_and_nullability_match_the_models(scratch, table) -> None:
-    """Drift guard: same column names and nullability as the SQLAlchemy model."""
+def test_migrated_columns_types_and_nullability_match_the_models(scratch, table) -> None:
+    """Drift guard: same column names, types, lengths and nullability as the model."""
     url, _engine = scratch
     command.upgrade(_cfg(url), REV)
     migrated = {c["name"]: c for c in sa.inspect(_fresh(url)).get_columns(table)}
     expected = _model_columns(table)
     assert set(migrated) == set(expected), table
-    for name, (nullable, _type) in expected.items():
+    for name, (nullable, type_key) in expected.items():
         assert migrated[name]["nullable"] == nullable, (table, name)
+        assert _type_key(migrated[name]["type"]) == type_key, (table, name)
 
 
 @pytest.mark.parametrize("table", _TABLES)
@@ -134,12 +154,46 @@ def test_migrated_unique_constraints_and_indexes_match_the_models(scratch, table
         if isinstance(c, sa.UniqueConstraint)
     }
     got_uq = {(u["name"], tuple(u["column_names"])) for u in insp.get_unique_constraints(table)}
-    assert want_uq <= got_uq, (table, want_uq, got_uq)
+    assert want_uq == got_uq, (table, want_uq, got_uq)
     want_ix = {(i.name, tuple(c.name for c in i.columns), bool(i.unique)) for i in model.indexes}
     got_ix = {
         (i["name"], tuple(i["column_names"]), bool(i["unique"])) for i in insp.get_indexes(table)
     }
     assert want_ix == got_ix, (table, want_ix, got_ix)
+
+
+_LOOKUP_INDEXES = (
+    ("ai_sandbox_audit_events", ("machine_id", "received_at")),
+    ("ai_sandbox_policies", ("organization_id",)),
+    ("ai_sandbox_policies", ("team_id",)),
+    ("ai_sandbox_enrollment_tokens", ("organization_id",)),
+    ("ai_sandbox_enrollment_tokens", ("team_id",)),
+    ("ai_sandbox_machines", ("organization_id",)),
+    ("ai_sandbox_machines", ("team_id",)),
+)
+
+
+@pytest.mark.parametrize(("table", "columns"), _LOOKUP_INDEXES)
+def test_lookup_indexes_exist_in_model_and_migration(scratch, table, columns) -> None:
+    """Team deletes and per-org/per-machine reads need these; both schemas must have them."""
+    url, _engine = scratch
+    command.upgrade(_cfg(url), REV)
+    model_cols = {tuple(c.name for c in i.columns) for i in Base.metadata.tables[table].indexes}
+    got_cols = {tuple(i["column_names"]) for i in sa.inspect(_fresh(url)).get_indexes(table)}
+    assert columns in model_cols, (table, "model")
+    assert columns in got_cols, (table, "migration")
+
+
+def test_binary_path_is_1024_characters_in_model_and_migration(scratch) -> None:
+    """Executable paths can exceed 255 characters; both schemas allow 1024."""
+    url, _engine = scratch
+    command.upgrade(_cfg(url), REV)
+    model_type = Base.metadata.tables["ai_sandbox_audit_events"].c.binary_path.type
+    got_type = {
+        c["name"]: c["type"] for c in sa.inspect(_fresh(url)).get_columns("ai_sandbox_audit_events")
+    }["binary_path"]
+    assert model_type.length == 1024
+    assert got_type.length == 1024
 
 
 @pytest.mark.parametrize("table", _TABLES)

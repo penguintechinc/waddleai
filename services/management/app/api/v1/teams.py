@@ -281,7 +281,10 @@ async def delete_team(team_id: int):
     access, error = await authorize_team(_db(), team_id, Permission.TEAM_DELETE)
     if error is not None or access is None:
         return error
-    stale = await asyncio.to_thread(team_svc.delete_team, _db(), access.team)
+    try:
+        stale = await asyncio.to_thread(team_svc.delete_team, _db(), access.team)
+    except TeamError as exc:
+        return _error(exc)
     await invalidate_user_auth_cache(_db(), stale)
     return {"message": "Team deleted"}
 
