@@ -15,7 +15,9 @@ from services.management.app.api.v1._ai_sandbox_common import (
 
 _RANGES = [
     ("\x80", "\x9f"),  # C1 controls
-    ("\u200b", "\u200f"),  # zero-width space and marks, LRM and RLM
+    ("\u061c", "\u061c"),  # Arabic letter mark
+    ("\u200b", "\u200b"),  # zero-width space
+    ("\u200e", "\u200f"),  # LRM and RLM
     ("\u2028", "\u202e"),  # line and paragraph separators, bidi embeddings and overrides
     ("\u2060", "\u2069"),  # word joiner, invisible operators, bidi isolates
 ]

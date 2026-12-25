@@ -350,6 +350,25 @@ def require_machine(f: Any) -> Any:
     return decorated_function
 
 
+def _token_claimable(database: Any, token_hash: str, now: datetime) -> bool:
+    """Read-only: True when the stored token is unused, unrevoked and not yet expired.
+
+    Mirrors the WHERE clause of ``_claim_and_enroll``. It only decides which answer a bad body
+    gets, so a race with a concurrent claim is harmless: the claim itself still decides.
+    """
+    tokens = model_table(AISandboxEnrollmentToken)
+    with database.engine.connect() as conn:
+        row = conn.execute(
+            select(tokens.c.id).where(
+                tokens.c.token_hash == token_hash,
+                tokens.c.used_at.is_(None),
+                tokens.c.revoked_at.is_(None),
+                tokens.c.expires_at > now,
+            )
+        ).first()
+    return row is not None
+
+
 def _claim_and_enroll(
     database: Any,
     token_hash: str,
@@ -440,6 +459,8 @@ async def enroll() -> tuple:
     flag_id = str(org_id) if org_id is not None else _AGENT_FLAG_DISTINCT_ID
     if not await _flag_enabled(flag_id):
         return _feature_disabled()
+    if token_hash is None or org_id is None:
+        return _enroll_failure()
     body, refusal = await _read_json_object()
     fields: dict[str, str] = {}
     if body is not None:
@@ -451,10 +472,16 @@ async def enroll() -> tuple:
             }
         except BadFieldError as exc:
             refusal = bad_field(exc.name)
-    if token_hash is None or org_id is None:
-        return _enroll_failure()
     if refusal is not None:
-        return refusal
+        # A bad body names its field only for a token that could still be claimed. Otherwise it
+        # is a failed claim, so it spends the same bucket as a bad token.
+        try:
+            claimable = await asyncio.to_thread(
+                _token_claimable, database, token_hash, datetime.utcnow()
+            )
+        except SQLAlchemyError as exc:
+            return machine_db_error(exc, "enrollment")
+        return refusal if claimable else _enroll_failure()
     try:
         result = await asyncio.to_thread(
             _claim_and_enroll, database, token_hash, fields, datetime.utcnow()

@@ -274,10 +274,13 @@ def classify_db_error(exc: SQLAlchemyError, action: str) -> tuple[int, str]:
 
 #: Characters a stored text value may not carry: C0 and DEL controls, C1 controls, lone surrogates
 #: (a JSON ``\\ud800`` escape decodes to one that no database driver can store), bidirectional
-#: overrides and isolates, zero-width spaces and marks, and the byte order mark. The bidi and
-#: zero-width ranges stop text that reads differently from how it is stored.
+#: overrides and isolates, zero-width spaces and direction marks (U+200B, U+200E, U+200F, U+061C),
+#: and the byte order mark. Zero-width non-joiner and joiner (U+200C, U+200D) are not listed:
+#: Persian, Indic and Sinhala scripts and joined emoji need them. The bidi and zero-width ranges
+#: stop text that reads differently from how it is stored.
 UNSAFE_CHARS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff]"
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f"
+    r"\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff]"
 )
 
 

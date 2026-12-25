@@ -49,6 +49,20 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
     return errors;
   }
 
+  /**
+   * The server answers 404 for an unknown or foreign id alike, so the message names the field that was
+   * sent. With both an organisation and a team sent, either may be the wrong one, so both fields say so.
+   */
+  function notFoundErrors() {
+    const teamSent = teamInput.trim() !== '';
+    if (sendOrganization && teamSent) {
+      const both = 'Either the organization or the team was not found. Check both IDs.';
+      return { organization_id: both, team_id: both };
+    }
+    if (sendOrganization) return { organization_id: 'No such organization.' };
+    return { team_id: 'No such team in this organization.' };
+  }
+
   async function create(event) {
     event.preventDefault();
     const errors = validate();
@@ -65,7 +79,8 @@ export default function EnrollmentDialog({ organizationId, sendOrganization, onC
       });
       setToken(created.token);
     } catch (err) {
-      if (SERVER_FIELDS.includes(err.field)) setFieldErrors({ [err.field]: err.message });
+      if (err.status === 404 && (sendOrganization || teamInput.trim())) setFieldErrors(notFoundErrors());
+      else if (SERVER_FIELDS.includes(err.field)) setFieldErrors({ [err.field]: err.message });
       else setError(errorText(err));
     } finally {
       setBusy(false);

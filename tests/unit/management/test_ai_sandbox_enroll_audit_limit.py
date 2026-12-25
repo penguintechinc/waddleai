@@ -5,8 +5,15 @@ is a failed claim, so it spends the failure bucket like a bad token. A valid tok
 400 with the field name and is never limited.
 """
 
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import update
+
 from services.management.app import audit
 from services.management.app.api.v1 import ai_sandbox_agent as agent
+from services.management.app.api.v1._ai_sandbox_common import model_table
+from services.management.app.models_ai_sandbox import AISandboxEnrollmentToken
 from services.management.app.services.rate_limiter import (
     RateLimiterConfig,
     RequestRateLimiter,
@@ -72,3 +79,59 @@ async def test_valid_token_with_bad_body_keeps_400_and_is_never_limited(
     assert refused.status_code == 400
     assert (await refused.get_json())["field"] == "name"
     assert (await _enroll(real_db_client, token)).status_code == 201
+
+
+def _oversized_body() -> dict[str, str]:
+    """A dict body larger than the 2 MiB application limit, with a valid shape otherwise."""
+    return {"name": "x" * (2 * 1024 * 1024 + 16), "platform": "linux", "module_version": "0.1.0"}
+
+
+async def test_junk_token_with_oversized_body_is_limited_not_413(real_db_client) -> None:
+    """An unknown token never reads the body: an oversized one is a failed claim (401, then 429)."""
+    reset_enroll_rate_limiter(_tight_limiter())
+    statuses = [
+        (await _enroll_with(real_db_client, "not-a-real-token", _oversized_body())).status_code
+        for _ in range(3)
+    ]
+    assert statuses == [401, 401, 429]
+
+
+async def test_no_token_with_oversized_body_is_limited_not_413(real_db_client) -> None:
+    """A request with no bearer token and an oversized body spends the same failure bucket."""
+    reset_enroll_rate_limiter(_tight_limiter())
+    statuses = [
+        (await real_db_client.post(f"{_AGENT}/enroll", json=_oversized_body())).status_code
+        for _ in range(3)
+    ]
+    assert statuses == [401, 401, 429]
+
+
+def _set_token_state(team_world, token: str, state: str) -> None:
+    """Put a stored enrollment token into a used, expired or revoked state, in the database."""
+    now = datetime.utcnow()
+    values = {
+        "used": {"used_at": now},
+        "expired": {"expires_at": now - timedelta(hours=1)},
+        "revoked": {"revoked_at": now},
+    }[state]
+    tokens = model_table(AISandboxEnrollmentToken)
+    with team_world.db.engine.begin() as conn:
+        conn.execute(
+            update(tokens)
+            .where(tokens.c.token_hash == agent.hash_enrollment_token(token))
+            .values(**values)
+        )
+
+
+@pytest.mark.parametrize("state", ["used", "expired", "revoked"])
+async def test_unusable_token_with_bad_body_is_limited(
+    real_db_client, rm_headers, team_world, state
+) -> None:
+    """A token that cannot be claimed is a failed claim even with a bad body: 401, then 429."""
+    reset_enroll_rate_limiter(_tight_limiter())
+    token = await _issue_enrollment_token(real_db_client, rm_headers(org="a"))
+    _set_token_state(team_world, token, state)
+    statuses = [
+        (await _enroll_with(real_db_client, token, _bad_body())).status_code for _ in range(3)
+    ]
+    assert statuses == [401, 401, 429]

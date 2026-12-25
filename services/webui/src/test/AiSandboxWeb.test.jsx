@@ -208,3 +208,48 @@ describe('U4: a late Open the existing policy reply does not move the discard ta
     expect(screen.queryByText('Policy org:12')).toBeNull();
   });
 });
+
+describe('C: a 404 on enrollment names the field that may be wrong', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('an admin with no team gets "No such organization" at the organisation field', async () => {
+    renderAs('admin', defaultRoutes({
+      [`POST ${BASE}/enrollment-tokens`]: fail(404, { error: 'Not found' }),
+    }));
+    const dialog = await openMachines();
+    await fillLabel(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create token' }));
+    const alert = await within(dialog).findByText('No such organization.');
+    const orgGroup = within(dialog).getByLabelText(/^Organization ID/).closest('.form-group');
+    expect(orgGroup).toContainElement(alert);
+  });
+
+  it('a team on a non-admin request gets "No such team in this organization" at the team field', async () => {
+    renderAs('resource_manager', defaultRoutes({
+      [`POST ${BASE}/enrollment-tokens`]: fail(404, { error: 'Not found' }),
+    }));
+    const dialog = await openMachines();
+    await fillLabel(dialog);
+    fireEvent.change(within(dialog).getByLabelText('Team ID (optional)'), { target: { value: '4' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create token' }));
+    const alert = await within(dialog).findByText('No such team in this organization.');
+    const teamGroup = within(dialog).getByLabelText('Team ID (optional)').closest('.form-group');
+    expect(teamGroup).toContainElement(alert);
+  });
+
+  it('an admin with a team gets one message at both fields, because either id may be the wrong one', async () => {
+    renderAs('admin', defaultRoutes({
+      [`POST ${BASE}/enrollment-tokens`]: fail(404, { error: 'Not found' }),
+    }));
+    const dialog = await openMachines();
+    await fillLabel(dialog);
+    fireEvent.change(within(dialog).getByLabelText('Team ID (optional)'), { target: { value: '4' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create token' }));
+    const texts = await within(dialog).findAllByText(
+      'Either the organization or the team was not found. Check both IDs.',
+    );
+    expect(texts).toHaveLength(2);
+  });
+});
