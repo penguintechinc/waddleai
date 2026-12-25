@@ -140,18 +140,6 @@ def _feature_disabled() -> tuple[Any, int]:
     return jsonify({"error": "feature_disabled"}), 503
 
 
-def _agent_enabled(f: Any) -> Any:
-    """Answer 503 ``feature_disabled`` while the flag is off, before any credential is read."""
-
-    @wraps(f)
-    async def decorated_function(*args: Any, **kwargs: Any) -> Any:
-        if not await _flag_enabled(_AGENT_FLAG_DISTINCT_ID):
-            return _feature_disabled()
-        return await f(*args, **kwargs)
-
-    return decorated_function
-
-
 def _promote(database: Any, machine_id: int, presented_hash: str, now: datetime) -> bool:
     """Make the pending credential current in one conditional write.
 
@@ -262,33 +250,65 @@ def _commit_auth(database: Any, row: _Lookup, presented_hash: str) -> dict[str, 
     }
 
 
+async def _refuse_unresolved(refusal: Any) -> tuple:
+    """Answer for a request that resolved no organisation.
+
+    The constant agent id decides: off gives 503 ``feature_disabled``, on gives the refusal.
+    """
+    if not await _flag_enabled(_AGENT_FLAG_DISTINCT_ID):
+        return _feature_disabled()
+    return refusal()
+
+
+def _usable_token_org(database: Any, token_hash: str, now: datetime) -> int | None:
+    """Read-only: the organisation of an enrollment token that could be spent now, else None.
+
+    Only used to choose which flag applies. The claim in ``_claim_and_enroll`` still makes the
+    real decision with its own conditional WHERE clause.
+    """
+    tokens = model_table(AISandboxEnrollmentToken)
+    with database.engine.connect() as conn:
+        row = conn.execute(
+            select(tokens.c.organization_id).where(
+                tokens.c.token_hash == token_hash,
+                tokens.c.used_at.is_(None),
+                tokens.c.revoked_at.is_(None),
+                tokens.c.expires_at > now,
+            )
+        ).first()
+    return None if row is None else int(row.organization_id)
+
+
 def require_machine(f: Any) -> Any:
     """Authenticate a machine by its credential, then set ``g.machine``.
 
     ``g.machine`` is a plain mapping of the machine's identity. It never holds a hash, and this
-    decorator never sets ``g.user``. The presented credential hash is passed to the route as the
-    ``presented_hash`` keyword, so the route can require the same credential at its write.
-    Order: flag (global), credential, revoked check, flag for the machine's organisation, then
-    any write.
+    decorator never sets ``g.user``. The presented hash is kept on ``g`` as a private attribute
+    that only the rotate route reads; no other route receives it.
+
+    Order: a read-only lookup of the credential. When it resolves an organisation (including a
+    correct credential on a revoked machine), that organisation's flag decides, with 503 before
+    any write. When nothing resolves, the constant agent id decides. Then 410 for a revoked
+    machine, otherwise promotion and the final read.
     """
 
     @wraps(f)
     async def decorated_function(*args: Any, **kwargs: Any) -> Any:
         parsed = parse_machine_credential(_bearer() or "")
         if parsed is None:
-            return _invalid_credential()
+            return await _refuse_unresolved(_invalid_credential)
         public_id, presented_hash = parsed
         database = require_db(db)
         try:
             outcome, row = await asyncio.to_thread(_lookup, database, public_id, presented_hash)
         except SQLAlchemyError as exc:
             return machine_db_error(exc, "machine auth")
-        if outcome == "unauthorized" or row is None:
-            return _invalid_credential()
-        if outcome == "revoked":
-            return _machine_revoked()
+        if row is None:
+            return await _refuse_unresolved(_invalid_credential)
         if not await _flag_enabled(str(row.organization_id)):
             return _feature_disabled()
+        if outcome == "revoked":
+            return _machine_revoked()
         try:
             machine = await asyncio.to_thread(_commit_auth, database, row, presented_hash)
         except SQLAlchemyError as exc:
@@ -298,9 +318,10 @@ def require_machine(f: Any) -> Any:
         if machine == "unauthorized":
             return _invalid_credential()
         g.machine = machine
-        return await f(*args, presented_hash=presented_hash, **kwargs)
+        g._presented_credential_hash = presented_hash
+        return await f(*args, **kwargs)
 
-    return _agent_enabled(decorated_function)
+    return decorated_function
 
 
 def _claim_and_enroll(
@@ -370,12 +391,28 @@ def _claim_and_enroll(
 
 
 @ai_sandbox_agent_bp.route("/enroll", methods=["POST"])
-@_agent_enabled
 async def enroll() -> tuple:
     """Exchange a single-use enrollment token for a machine and its first credential.
 
-    The body is checked before the token is spent, so a refused body leaves the token unused.
+    Order: a read-only lookup of the token. The flag for the token's organisation decides, or the
+    constant agent id when no usable token resolves; off gives 503 with nothing written and the
+    token untouched. Then the body is checked, so a bad body is 400 only while the flag is on. An
+    unresolved token is 401. The claim itself stays a single conditional transaction.
     """
+    database = require_db(db)
+    token_hash = hash_enrollment_token(_bearer() or "")
+    now = datetime.utcnow()
+    try:
+        org_id = (
+            await asyncio.to_thread(_usable_token_org, database, token_hash, now)
+            if token_hash is not None
+            else None
+        )
+    except SQLAlchemyError as exc:
+        return machine_db_error(exc, "enrollment")
+    flag_id = str(org_id) if org_id is not None else _AGENT_FLAG_DISTINCT_ID
+    if not await _flag_enabled(flag_id):
+        return _feature_disabled()
     body = await request.get_json(silent=True)
     if not isinstance(body, dict):
         return bad_field("body")
@@ -387,13 +424,10 @@ async def enroll() -> tuple:
         }
     except BadFieldError as exc:
         return bad_field(exc.name)
-    token_hash = hash_enrollment_token(_bearer() or "")
-    if token_hash is None:
+    if token_hash is None or org_id is None:
         return _invalid_enrollment()
     try:
-        result = await asyncio.to_thread(
-            _claim_and_enroll, require_db(db), token_hash, fields, datetime.utcnow()
-        )
+        result = await asyncio.to_thread(_claim_and_enroll, database, token_hash, fields, now)
     except _RefusedError as exc:
         return jsonify({"error": exc.message}), exc.status
     except SQLAlchemyError as exc:
@@ -405,7 +439,7 @@ async def enroll() -> tuple:
 
 @ai_sandbox_agent_bp.route("/credential/rotate", methods=["POST"])
 @require_machine
-async def rotate_credential(presented_hash: str) -> tuple:
+async def rotate_credential() -> tuple:
     """Issue a pending credential. The presented credential is the one that must still be current.
 
     A caller that presented its pending credential has just promoted it, so this call stores the
@@ -413,6 +447,7 @@ async def rotate_credential(presented_hash: str) -> tuple:
     which an unused pending credential is refused.
     """
     machine = g.machine
+    presented_hash: str = g._presented_credential_hash
     credential, credential_hash = new_machine_credential(machine["public_id"])
     try:
         stored = await asyncio.to_thread(

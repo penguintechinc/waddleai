@@ -415,7 +415,7 @@ async def test_require_machine_sets_plain_machine_context_only(
 
     @probe.route("/probe", methods=["GET"])
     @require_machine
-    async def _probe(presented_hash):
+    async def _probe():
         return jsonify({"machine": dict(g.machine), "has_user": hasattr(g, "user")})
 
     async with probe.test_client() as client:
