@@ -197,11 +197,6 @@ def test_shared_package_inits_do_not_reexport_hooks() -> None:
 _PROBE = """
 import importlib, json, sys
 sys.path.insert(0, sys.argv[1])
-# Offline tokenizer shim, present only in the local test setup; CI has real tiktoken.
-try:
-    import fake_tiktoken_plugin  # noqa: F401
-except ImportError:
-    pass
 hook_modules = json.loads(sys.argv[2])
 sandbox_modules = json.loads(sys.argv[3])
 for name in ("shared.ai_sandbox", "shared.mcp.ai_sandbox_adapter", *sandbox_modules):
@@ -223,7 +218,6 @@ def test_fresh_interpreter_loads_no_hook_module() -> None:
     sandbox route reaches through a neutral helper. Parent-package initialisation loads no
     hooks module today, so no baseline subtraction is needed. If a future change makes package
     initialisation load one, compare against a parent-package-only baseline instead.
-    The subprocess inherits the environment, so the tokenizer shim on PYTHONPATH applies.
     """
     hook_modules = sorted(_module_name(p) for p in _hook_files())
     sandbox_modules = sorted(
