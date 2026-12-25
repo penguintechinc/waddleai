@@ -68,8 +68,12 @@ async def test_missing_and_foreign_policy_responses_are_identical(
     )
     foreign_id = (await created.get_json())["data"]["id"]
     headers = rm_headers(org="a")
-    missing = await real_db_client.delete(f"{_BASE}/policies/999999", headers=headers)
-    foreign = await real_db_client.delete(f"{_BASE}/policies/{foreign_id}", headers=headers)
+    missing = await real_db_client.delete(
+        f"{_BASE}/policies/999999?expected_revision=1", headers=headers
+    )
+    foreign = await real_db_client.delete(
+        f"{_BASE}/policies/{foreign_id}?expected_revision=1", headers=headers
+    )
     assert missing.status_code == foreign.status_code == 404
     assert await missing.get_data() == await foreign.get_data()
     missing_rev = await real_db_client.get(f"{_BASE}/policies/999999/revisions", headers=headers)
@@ -129,7 +133,7 @@ async def test_revision_write_failure_leaves_policy_unchanged(
         resp = await _put(
             real_db_client,
             headers,
-            {**body, "document": {"version": 1, "resources": {"cpus": 2}}},
+            {**body, "document": {"version": 1, "resources": {"cpus": 2}}, "expected_revision": 1},
         )
     finally:
         event.remove(w.db.engine, "before_cursor_execute", _fail_revision_insert)
@@ -413,7 +417,8 @@ async def test_non_admin_cannot_delete_global_policy(
     )
     global_id = (await created.get_json())["data"]["id"]
     resp = await real_db_client.delete(
-        f"{_BASE}/policies/{global_id}", headers=rm_headers(user="mia", org="a")
+        f"{_BASE}/policies/{global_id}?expected_revision=1",
+        headers=rm_headers(user="mia", org="a"),
     )
     assert resp.status_code == 403
     assert _policy_row(team_world, "global") is not None
@@ -557,7 +562,9 @@ async def test_delete_rowcount_mismatch_is_409(real_db_client, team_headers, tea
 
     event.listen(w.db.engine, "before_cursor_execute", _bump_before_delete)
     try:
-        resp = await real_db_client.delete(f"{_BASE}/policies/{policy_id}", headers=headers)
+        resp = await real_db_client.delete(
+            f"{_BASE}/policies/{policy_id}?expected_revision=1", headers=headers
+        )
     finally:
         event.remove(w.db.engine, "before_cursor_execute", _bump_before_delete)
     assert resp.status_code == 409

@@ -324,7 +324,7 @@ async def test_delete_audit_failure_keeps_policy_and_writes_no_tombstone(
     result = await _call(
         _tools(world),
         "manage_ai_sandbox_policy",
-        {"action": "delete", "scope_type": "global"},
+        {"action": "delete", "scope_type": "global", "expected_revision": 1},
     )
     assert result.isError
     assert _count(world, "ai_sandbox_policies") == policies_before

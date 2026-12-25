@@ -74,6 +74,8 @@ ai_sandbox_machines = sa.Table(
     sa.Column("last_seen_at", sa.DateTime),
     sa.Column("revoked_at", sa.DateTime),
     sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("applied_etag", sa.String(255)),
+    sa.Column("last_error", sa.String(500)),
 )
 
 ai_sandbox_instances = sa.Table(

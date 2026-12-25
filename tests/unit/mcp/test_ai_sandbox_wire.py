@@ -339,7 +339,9 @@ async def test_delete_rolls_back_when_tombstone_insert_fails(world) -> None:
     before = _policy_rows(world)
     _force_insert_abort(world, "ai_sandbox_policy_revisions")
     result = await _call(
-        tools, "manage_ai_sandbox_policy", {"action": "delete", "scope_type": "global"}
+        tools,
+        "manage_ai_sandbox_policy",
+        {"action": "delete", "scope_type": "global", "expected_revision": 1},
     )
     assert result.isError
     assert _policy_rows(world) == before
@@ -471,7 +473,11 @@ async def test_delete_writes_an_audit_row(world) -> None:
         "manage_ai_sandbox_policy",
         {"action": "put", "scope_type": "global", "document": GOOD_DOC},
     )
-    await _call(tools, "manage_ai_sandbox_policy", {"action": "delete", "scope_type": "global"})
+    await _call(
+        tools,
+        "manage_ai_sandbox_policy",
+        {"action": "delete", "scope_type": "global", "expected_revision": 1},
+    )
     last = _audit_rows(world)[-1]
     assert last["status_code"] == 200
     assert last["organization_id"] is None

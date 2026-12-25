@@ -27,9 +27,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from shared.ai_sandbox import (
     PolicyError,
     effective_document,
+    layers_etag,
     merge_policies,
     parse_policy,
-    policy_etag,
 )
 from shared.ai_sandbox.layers import unset_fields
 from shared.auth.permissions import Permission
@@ -218,14 +218,14 @@ def _write_policy(
             revision = 1
             status = 201
         else:
-            expected = existing["revision"] if expected_revision is None else expected_revision
-            if expected != existing["revision"]:
+            # An update must name the revision it replaces. Missing, null and 0 only create.
+            if expected_revision in (None, 0) or expected_revision != existing["revision"]:
                 return 409, None
             policy_id = int(existing["id"])
             revision = int(existing["revision"]) + 1
             result = conn.execute(
                 update(policies)
-                .where(policies.c.id == policy_id, policies.c.revision == expected)
+                .where(policies.c.id == policy_id, policies.c.revision == expected_revision)
                 .values(document=document, revision=revision, updated_by=actor, updated_at=now)
             )
             if result.rowcount != 1:
@@ -247,17 +247,19 @@ def _write_policy(
     return status, _policy_out(_RowView(row))
 
 
-def _delete_policy(database: DB, row: Any, actor: int | None) -> bool:
+def _delete_policy(database: DB, row: Any, actor: int | None, expected_revision: int) -> bool:
     """Remove a policy and record its tombstone, in one transaction.
 
-    The delete is conditional on the revision just read. Returns False when that revision
-    moved on, so the caller can answer 409. Synchronous: run it in a thread.
+    The delete is conditional on the revision the caller named. Returns False when that
+    revision is not the stored one, so the caller can answer 409. Synchronous: run it in a thread.
     """
     policies = model_table(AISandboxPolicy)
     revisions = model_table(AISandboxPolicyRevision)
     with database.engine.begin() as conn:
         result = conn.execute(
-            delete(policies).where(policies.c.id == row.id, policies.c.revision == row.revision)
+            delete(policies).where(
+                policies.c.id == row.id, policies.c.revision == expected_revision
+            )
         )
         if result.rowcount != 1:
             return False
@@ -415,10 +417,20 @@ async def put_policy(data: PolicyWriteRequest) -> tuple:
 @require_scope(Permission.AI_SANDBOX_POLICY_WRITE)
 @require_ai_sandbox_enabled
 async def delete_policy(policy_id: int) -> tuple:
-    """Delete one policy, keeping its history. Missing and foreign policies both answer 404."""
+    """Delete one policy, keeping its history. Needs ``expected_revision``; stale is 409.
+
+    The revision is checked before the lookup, so a bad request gets the same 400 whether the
+    policy exists, is missing or is foreign. Missing and foreign policies both answer 404.
+    """
     database = require_db(db)
     if not 1 <= policy_id <= MAX_INT32:
         return _NOT_FOUND
+    try:
+        expected_revision = query_int("expected_revision", 1)
+    except BadFieldError as exc:
+        return bad_field(exc.name)
+    if expected_revision is None:
+        return bad_field("expected_revision")
     admin = is_platform_admin()
     org_id = org_filter()
     table = database.ai_sandbox_policies
@@ -431,7 +443,9 @@ async def delete_policy(policy_id: int) -> tuple:
         if row.organization_id != org_id:
             return _NOT_FOUND
     try:
-        deleted = await asyncio.to_thread(_delete_policy, database, row, caller_id())
+        deleted = await asyncio.to_thread(
+            _delete_policy, database, row, caller_id(), expected_revision
+        )
     except SQLAlchemyError as exc:
         status, message = classify_db_error(exc, "policy delete")
         return jsonify({"error": message}), status
@@ -536,7 +550,7 @@ async def effective_policy() -> tuple:
         document = effective_document(merge_policies(layers))
         return {
             "document": document,
-            "etag": policy_etag(document),
+            "etag": layers_etag(layers),
             "unset_fields": unset_fields(org_layers),
         }
 

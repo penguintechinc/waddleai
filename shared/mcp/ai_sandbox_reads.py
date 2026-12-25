@@ -19,6 +19,7 @@ from shared.ai_sandbox import (
     parse_policy,
     policy_etag,
 )
+from shared.ai_sandbox.applied import etag_from_stored, policy_current
 from shared.ai_sandbox.layers import unset_fields
 from shared.mcp.adapters import _DbHelperMixin
 from shared.mcp.ai_sandbox_errors import AiSandboxStoredPolicyError
@@ -161,22 +162,58 @@ class AiSandboxReadsMixin(_DbHelperMixin):
                 .mappings()
                 .all()
             )
-        items = [
-            {
-                "machine_id": r["public_id"],
-                "name": r["name"],
-                "platform": r["platform"],
-                "module_version": r["module_version"],
-                "organization_id": int(r["organization_id"]),
-                "team_id": None if r["team_id"] is None else int(r["team_id"]),
-                "status": machine_status(r, now),
-                "last_seen_at": iso(r["last_seen_at"]),
-                "created_at": iso(r["created_at"]),
-                "revoked_at": iso(r["revoked_at"]),
-            }
-            for r in rows
-        ]
+            etags = self._pair_etags(conn, rows)
+        items = []
+        for r in rows:
+            pair = (int(r["organization_id"]), None if r["team_id"] is None else int(r["team_id"]))
+            revoked = r["revoked_at"] is not None
+            items.append(
+                {
+                    "machine_id": r["public_id"],
+                    "name": r["name"],
+                    "platform": r["platform"],
+                    "module_version": r["module_version"],
+                    "organization_id": pair[0],
+                    "team_id": pair[1],
+                    "status": machine_status(r, now),
+                    "last_seen_at": iso(r["last_seen_at"]),
+                    "created_at": iso(r["created_at"]),
+                    "revoked_at": iso(r["revoked_at"]),
+                    "applied_etag": r["applied_etag"],
+                    "last_error": r["last_error"],
+                    "policy_current": policy_current(
+                        r["applied_etag"], etags.get(pair), revoked=revoked
+                    ),
+                }
+            )
         return {"total": int(total), "items": items}
+
+    @staticmethod
+    def _pair_etags(conn: Any, rows: Any) -> dict[tuple[int, int | None], str | None]:
+        """One effective etag per (organisation, team) among rows that applied one, read once each.
+
+        The layers are the global, org and team policies in that order, the same ones the HTTP
+        list reads. An invalid stored layer gives None for that pair, never an error.
+        """
+        pairs = {
+            (int(r["organization_id"]), None if r["team_id"] is None else int(r["team_id"]))
+            for r in rows
+            if r["applied_etag"] is not None and r["revoked_at"] is None
+        }
+        t = ai_sandbox_policies
+        etags: dict[tuple[int, int | None], str | None] = {}
+        for org_id, team_id in pairs:
+            keys = [GLOBAL_SCOPE_KEY, f"org:{org_id}"]
+            if team_id is not None:
+                keys.append(f"team:{team_id}")
+            stored = {
+                row.scope_key: row.document
+                for row in conn.execute(
+                    sa.select(t.c.scope_key, t.c.document).where(t.c.scope_key.in_(keys))
+                )
+            }
+            etags[(org_id, team_id)] = etag_from_stored([stored[k] for k in keys if k in stored])
+        return etags
 
     @guard_driver_errors
     async def list_sandboxes(

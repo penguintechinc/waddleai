@@ -139,7 +139,7 @@ async def test_delete_missing_policy_is_not_found(world) -> None:
     """Delete missing policy is not found."""
     with pytest.raises(AiSandboxNotFoundError):
         await _tools(world).manage_ai_sandbox_policy(
-            action="delete", scope_type="org", org_id=world.org_b
+            action="delete", scope_type="org", org_id=world.org_b, expected_revision=1
         )
 
 

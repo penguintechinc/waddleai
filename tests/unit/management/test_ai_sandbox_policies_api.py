@@ -47,7 +47,8 @@ async def test_update_appends_revision(real_db_client, team_headers, team_world)
     body = {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC}
     assert (await _put(real_db_client, headers, body)).status_code == 201
     second = {**_ORG_DOC, "resources": {"mem_mib": 4096}}
-    assert (await _put(real_db_client, headers, {**body, "document": second})).status_code == 200
+    second_body = {**body, "document": second, "expected_revision": 1}
+    assert (await _put(real_db_client, headers, second_body)).status_code == 200
     policy = _policy_row(w, f"org:{w.org['a']}")
     assert policy["revision"] == 2
     revs = [r for r in _rows(w, "ai_sandbox_policy_revisions") if r["policy_id"] == policy["id"]]
@@ -63,7 +64,9 @@ async def test_delete_keeps_history(real_db_client, team_headers, team_world) ->
     body = {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC}
     created = await _put(real_db_client, headers, body)
     policy_id = (await created.get_json())["data"]["id"]
-    resp = await real_db_client.delete(f"{_BASE}/policies/{policy_id}", headers=headers)
+    resp = await real_db_client.delete(
+        f"{_BASE}/policies/{policy_id}?expected_revision=1", headers=headers
+    )
     assert resp.status_code == 200
     assert _policy_row(w, f"org:{w.org['a']}") is None
     tombs = [r for r in _rows(w, "ai_sandbox_policy_revisions") if r["policy_id"] == policy_id]
@@ -159,7 +162,9 @@ async def test_revisions_are_newest_first_and_paginated(
     policy_id = (await created.get_json())["data"]["id"]
     for i in range(2):
         doc = {"version": 1, "resources": {"mem_mib": 1024 + i}}
-        assert (await _put(real_db_client, admin, {**body, "document": doc})).status_code == 200
+        revision = 1 + i
+        bump = {**body, "document": doc, "expected_revision": revision}
+        assert (await _put(real_db_client, admin, bump)).status_code == 200
     resp = await real_db_client.get(
         f"{_BASE}/policies/{policy_id}/revisions?limit=2", headers=admin
     )

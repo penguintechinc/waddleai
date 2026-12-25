@@ -148,8 +148,12 @@ async def test_sync_reads_layers_per_request(
     await _publish_policies(real_db_client, team_world, team_headers)
     _, credential = await _machine_for(real_db_client, rm_headers(org="a"))
     first = await _sync(real_db_client, credential)
-    edited = {"scope_type": "org", "organization_id": team_world.org["a"],
-              "document": {"version": 1, "resources": {"mem_mib": 1024}}}  # fmt: skip
+    edited = {
+        "scope_type": "org",
+        "organization_id": team_world.org["a"],
+        "document": {"version": 1, "resources": {"mem_mib": 1024}},
+        "expected_revision": 1,
+    }
     assert (await _put(real_db_client, team_headers("boss"), edited)).status_code == 200
     second = await _sync(real_db_client, credential)
     assert second.status_code == 200

@@ -61,7 +61,7 @@ async def _five_routes(real_db_client, headers, w) -> list:
             headers,
             {"scope_type": "org", "organization_id": w.org["a"], "document": _ORG_DOC},
         ),
-        await real_db_client.delete(f"{_BASE}/policies/1", headers=headers),
+        await real_db_client.delete(f"{_BASE}/policies/1?expected_revision=1", headers=headers),
         await real_db_client.get(f"{_BASE}/policies/1/revisions", headers=headers),
         await real_db_client.get(
             f"{_BASE}/policies/effective?organization_id={w.org['a']}", headers=headers
@@ -153,7 +153,9 @@ async def test_delete_db_error_is_500_without_text(
     event.listen(w.db.engine, "before_cursor_execute", _fail)
     with caplog.at_level(logging.ERROR):
         try:
-            resp = await real_db_client.delete(f"{_BASE}/policies/{policy_id}", headers=headers)
+            resp = await real_db_client.delete(
+                f"{_BASE}/policies/{policy_id}?expected_revision=1", headers=headers
+            )
         finally:
             event.remove(w.db.engine, "before_cursor_execute", _fail)
     assert resp.status_code == 500

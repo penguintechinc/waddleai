@@ -20,6 +20,7 @@ from penguin_dal.db import DB
 from quart import jsonify, request
 from sqlalchemy import insert, update
 
+from shared.ai_sandbox.applied import layers_etag, policy_current
 from shared.ai_sandbox.credentials import new_enrollment_token
 from shared.auth.permissions import Permission
 
@@ -27,9 +28,11 @@ from ...extensions import db
 from ...models_ai_sandbox import AISandboxEnrollmentToken, AISandboxMachine
 from ._ai_sandbox_common import (
     BadFieldError,
+    StoredPolicyError,
     bad_field,
     caller_id,
     is_platform_admin,
+    load_keyed_layers,
     machine_db_errors,
     model_table,
     org_exists,
@@ -100,8 +103,12 @@ def _machine_status(row: Any, now: datetime) -> str:
     return "stale" if last_contact < now - STALE_AFTER else "active"
 
 
-def _machine_out(row: Any, now: datetime) -> dict[str, Any]:
-    """The public shape of a machine. Never a credential hash."""
+def _machine_out(row: Any, now: datetime, effective_etag: str | None = None) -> dict[str, Any]:
+    """The public shape of a machine. Never a credential hash.
+
+    ``effective_etag`` is the etag of the policy that applies to the machine's scope, or None
+    when it could not be computed. ``policy_current`` is judged from it.
+    """
     return {
         "machine_id": row.public_id,
         "name": row.name,
@@ -113,7 +120,35 @@ def _machine_out(row: Any, now: datetime) -> dict[str, Any]:
         "last_seen_at": _iso(row.last_seen_at),
         "created_at": _iso(row.created_at),
         "revoked_at": _iso(row.revoked_at),
+        "applied_etag": row.applied_etag,
+        "last_error": row.last_error,
+        "policy_current": policy_current(
+            row.applied_etag, effective_etag, revoked=row.revoked_at is not None
+        ),
     }
+
+
+def _scope_pair(row: Any) -> tuple[int, int | None]:
+    """The (organisation, team) pair whose effective policy decides a machine's current state."""
+    return int(row.organization_id), None if row.team_id is None else int(row.team_id)
+
+
+def _effective_etag(database: DB, org_id: int, team_id: int | None) -> str | None:
+    """The effective policy etag for one (organisation, team), or None if a layer is invalid."""
+    try:
+        keyed = load_keyed_layers(database, org_id, team_id)
+    except StoredPolicyError:
+        return None
+    return layers_etag([policy for _, policy in keyed])
+
+
+def _effective_etags(database: DB, rows: list[Any]) -> dict[tuple[int, int | None], str | None]:
+    """One effective etag per distinct (organisation, team) among the rows that applied one.
+
+    A revoked machine and a machine that never reported need no etag, so they add no read.
+    """
+    pairs = {_scope_pair(r) for r in rows if r.applied_etag is not None and r.revoked_at is None}
+    return {pair: _effective_etag(database, pair[0], pair[1]) for pair in pairs}
 
 
 def _insert_token(
@@ -303,12 +338,14 @@ async def list_machines() -> tuple:
     page = PageRequest.from_request()
     table = database.ai_sandbox_machines
 
-    def _read() -> tuple[int, list[Any]]:
+    def _read() -> tuple[int, list[Any], dict[tuple[int, int | None], str | None]]:
         total = database(query).count()
-        return total, list(database(query).select(limitby=page.limitby, orderby=table.id))
+        rows = list(database(query).select(limitby=page.limitby, orderby=table.id))
+        return total, rows, _effective_etags(database, rows)
 
-    total, rows = await asyncio.to_thread(_read)
-    return _ok([_machine_out(r, now) for r in rows], 200, {"total": total, **page.meta(total)})
+    total, rows, etags = await asyncio.to_thread(_read)
+    out = [_machine_out(r, now, etags.get(_scope_pair(r))) for r in rows]
+    return _ok(out, 200, {"total": total, **page.meta(total)})
 
 
 @ai_sandbox_bp.route("/machines/<uuid:machine_id>/revoke", methods=["POST"])

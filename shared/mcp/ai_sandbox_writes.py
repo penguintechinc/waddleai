@@ -158,9 +158,10 @@ class AiSandboxWritesMixin(_DbHelperMixin):
                 action = "created"
                 status = 201
             else:
-                expected = existing["revision"] if expected_revision is None else expected_revision
-                if expected != existing["revision"]:
+                # An update must name the revision it replaces. Missing, null and 0 only create.
+                if expected_revision in (None, 0) or expected_revision != existing["revision"]:
                     raise AiSandboxConflictError(_REVISION_CONFLICT)
+                expected = expected_revision
                 policy_id = int(existing["id"])
                 revision = int(existing["revision"]) + 1
                 result = conn.execute(
@@ -199,13 +200,16 @@ class AiSandboxWritesMixin(_DbHelperMixin):
         self, scope_key: str, expected_revision: int | None, actor: int | None
     ) -> dict[str, Any]:
         """Remove the policy and write a tombstone and an audit row. Conditional on the revision."""
+        if expected_revision is None or expected_revision < 1:
+            # A delete must name the revision it removes, as the HTTP route requires.
+            raise ValueError("expected_revision is required to delete a policy")
         t = ai_sandbox_policies
         rev = ai_sandbox_policy_revisions
         with self._engine.begin() as conn:
             row = conn.execute(sa.select(t).where(t.c.scope_key == scope_key)).mappings().first()
             if row is None:
                 raise AiSandboxNotFoundError("policy not found")
-            if expected_revision is not None and expected_revision != row["revision"]:
+            if expected_revision != row["revision"]:
                 raise AiSandboxConflictError(_REVISION_CONFLICT)
             deleted = conn.execute(
                 t.delete().where(t.c.id == row["id"], t.c.revision == row["revision"])
