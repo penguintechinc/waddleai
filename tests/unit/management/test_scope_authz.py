@@ -93,6 +93,10 @@ _B_TIER_SCOPES = {
     # Not part of the OIDC-scope migration (new feature, model-access-policy
     # design spec §8) but enumerated by the same generic route scan below.
     Permission.MODEL_ACCESS_POLICY_WRITE.value,
+    # AI sandbox (WaddleAI gVisor sandbox policy and machine management, schema task 2).
+    Permission.AI_SANDBOX_READ.value,
+    Permission.AI_SANDBOX_POLICY_WRITE.value,
+    Permission.AI_SANDBOX_MACHINE_WRITE.value,
 }
 
 # The complete set of migrated route scopes -- the route enumeration below
@@ -122,6 +126,8 @@ _MIGRATED_SCOPES = _B_TIER_SCOPES | {
     # Team-layer routes authorize via ``_team_authz.authorize_team`` on live membership
     # instead, so they carry no ``_required_scopes`` -- ``test_teams_routes.py`` enumerates them.
     Permission.TEAM_ORG_ADMIN.value,
+    # AI sandbox global policy and cross-org access: admin only.
+    Permission.AI_SANDBOX_ADMIN.value,
 }
 
 _EXPECTED_ROUTE_COUNT = 146  # audited require_role call sites, both migration waves,

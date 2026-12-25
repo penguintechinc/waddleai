@@ -119,6 +119,16 @@ class Permission(Enum):
     MODEL_ACCESS_POLICY_DELETE = "model_access_policy:delete"  # admin only
 
     # ------------------------------------------------------------------
+    # AI sandbox (gVisor sandbox policies and enrolled machines, WaddleAI). Read and the two
+    # write scopes are admin + resource_manager; AI_SANDBOX_ADMIN is admin only and covers the
+    # global policy and cross-org access.
+    # ------------------------------------------------------------------
+    AI_SANDBOX_READ = "ai_sandbox:read"  # admin + resource_manager
+    AI_SANDBOX_POLICY_WRITE = "ai_sandbox_policy:write"  # admin + resource_manager
+    AI_SANDBOX_MACHINE_WRITE = "ai_sandbox_machine:write"  # admin + resource_manager
+    AI_SANDBOX_ADMIN = "ai_sandbox:admin"  # admin only: global policy and cross-org access
+
+    # ------------------------------------------------------------------
     # Admin-exclusive cross-org "bypass" scopes (audit-2026-09-14 wave-2
     # authz reconciliation). Each expresses the "an admin may act on / see
     # ANY org's resource" privilege that used to be a bare `role == "admin"`

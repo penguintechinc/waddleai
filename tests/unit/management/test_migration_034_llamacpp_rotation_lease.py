@@ -32,7 +32,7 @@ def test_chain_034_follows_033_and_is_head() -> None:
     """034 revises 033 and is the single head."""
     script = ScriptDirectory.from_config(_cfg("sqlite://"))
     assert script.get_revision(REV).down_revision == PREV
-    assert script.get_heads() == [REV]
+    assert script.get_heads() == ["035_ai_sandbox"]
 
 
 def test_upgrade_downgrade_and_guards(tmp_path, monkeypatch) -> None:

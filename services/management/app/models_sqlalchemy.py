@@ -1908,3 +1908,8 @@ def init_schema(database_url: str):
             conn.commit()
 
     return engine
+
+
+# AI sandbox tables share ``Base``; imported last so ``Base`` exists when the module loads and
+# either module can be imported first (see models_ai_sandbox). Registers them for init_schema().
+from . import models_ai_sandbox  # noqa: E402, F401

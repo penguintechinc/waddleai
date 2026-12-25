@@ -99,6 +99,10 @@ ROLE_PERMISSIONS = {
         Permission.SECURITY_POLICY_ADMIN,
         Permission.MODEL_ACCESS_POLICY_WRITE,
         Permission.MODEL_ACCESS_POLICY_DELETE,
+        Permission.AI_SANDBOX_READ,
+        Permission.AI_SANDBOX_POLICY_WRITE,
+        Permission.AI_SANDBOX_MACHINE_WRITE,
+        Permission.AI_SANDBOX_ADMIN,
         # Admin-exclusive cross-org bypass scopes (audit-2026-09-14 wave-2) --
         # held by admin and NO other role, by design (see Permission enum note).
         Permission.APIKEY_ADMIN,
@@ -153,6 +157,9 @@ ROLE_PERMISSIONS = {
         Permission.USAGE_READ_BY_USER,
         Permission.USER_MANAGE,
         Permission.MODEL_ACCESS_POLICY_WRITE,
+        Permission.AI_SANDBOX_READ,
+        Permission.AI_SANDBOX_POLICY_WRITE,
+        Permission.AI_SANDBOX_MACHINE_WRITE,
     },
     Role.REPORTER: {
         Permission.SYSTEM_HEALTH,
