@@ -11,7 +11,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
-from shared.ai_sandbox.document import Endpoint, SandboxPolicy, canonical_endpoints
+from shared.ai_sandbox.document import (
+    Endpoint,
+    SandboxPolicy,
+    canonical_endpoints,
+    host_subset,
+)
 
 
 def _segments(path: str) -> tuple[str, tuple[str, ...]]:
@@ -48,29 +53,14 @@ def _intersect_paths(left: tuple[str, ...], right: tuple[str, ...]) -> tuple[str
     return tuple(sorted(kept))
 
 
-def _host_subset(inner: str, outer: str) -> bool:
-    """Return True if every host matched by ``inner`` is matched by ``outer``.
-
-    Hosts are exact names or ``*.domain`` wildcards that match any name ending in
-    ``.domain``. ``*.x.com`` does not match ``x.com``.
-    """
-    if not outer.startswith("*."):
-        return inner == outer
-    outer_domain = outer[2:]
-    if inner.startswith("*."):
-        inner_domain = inner[2:]
-        return inner_domain == outer_domain or inner_domain.endswith("." + outer_domain)
-    return inner.endswith("." + outer_domain)
-
-
 def _intersect_hosts(a: str, b: str) -> str | None:
     """Return the narrower of two host patterns, or None if they share no host.
 
     Two suffix patterns are either nested or disjoint, so the narrower pattern is exact.
     """
-    if _host_subset(a, b):
+    if host_subset(a, b):
         return a
-    if _host_subset(b, a):
+    if host_subset(b, a):
         return b
     return None
 
@@ -144,8 +134,10 @@ def _combine(a: SandboxPolicy, b: SandboxPolicy) -> SandboxPolicy:
 def merge_policies(layers: Sequence[SandboxPolicy]) -> SandboxPolicy:
     """Merge policy layers, most general first, so that no layer can widen another.
 
-    An empty sequence yields a policy where every field is unset. The result keeps
-    ``None`` for fields that no layer set, so merging is associative.
+    An unset field (``None``) means that scope sets no limit, so a lower scope may set
+    it. Merging therefore only tightens fields that some layer has set. An empty
+    sequence yields a policy where every field is unset. The result keeps ``None`` for
+    fields that no layer set, so merging is associative.
     """
     merged = SandboxPolicy()
     for layer in layers:

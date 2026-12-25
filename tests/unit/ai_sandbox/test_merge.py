@@ -1,62 +1,245 @@
-"""Tests for tighten-only merging of sandbox policies."""
+"""Tests for tighten-only merging of sandbox policies.
+
+gshell evaluates endpoints in order and takes allow_private from the first entry that
+matches (host, port, program). The reference matcher below does the same, and checks
+the merged result against the intended most-restrictive semantics: a triple is allowed
+if every layer that sets endpoints allows it, and may reach private addresses only if
+every matching entry in every such layer allows private.
+"""
 
 from __future__ import annotations
 
 import random
+from typing import Any
 
-from shared.ai_sandbox.document import Endpoint, SandboxPolicy, parse_policy
+from shared.ai_sandbox.document import (
+    SandboxPolicy,
+    effective_document,
+    parse_policy,
+    policy_etag,
+)
 from shared.ai_sandbox.merge import merge_policies
 
-Probe = tuple[str, int, str, bool]
+Probe = tuple[str, int, str]
+Entry = dict[str, Any]
+
+_HOSTS = ["a.com", "*.a.com", "api.a.com", "x.a.com", "*.x.a.com", "*.b.com", "evil.com"]
+_PORTS = [443, 80]
+_BINARIES: list[list[str]] = [
+    [],
+    ["/usr/bin/git"],
+    ["/usr/bin/curl"],
+    ["/usr/bin/git", "/usr/bin/curl"],
+]
+_PROBE_HOSTS = ["a.com", "api.a.com", "x.a.com", "x.x.a.com", "y.x.a.com", "x.b.com", "b.com"]
+_PROBE_PROGS = ["/usr/bin/git", "/usr/bin/curl", "/usr/bin/wget"]
 
 
-def test_randomised_merge_never_widens_any_layer() -> None:
-    """A seeded random merge never allows a probe that any restricting layer forbids."""
-    hosts = ["a.com", "*.a.com", "api.a.com", "*.x.a.com", "evil.com", "*.b.com"]
-    ports = [443, 80]
-    bins = [[], ["/usr/bin/git"], ["/usr/bin/curl"], ["/usr/bin/git", "/usr/bin/curl"]]
-    probe_hosts = ["a.com", "api.a.com", "x.a.com", "x.x.a.com", "x.b.com", "evil.com", "b.com"]
-    probe_progs = ["/usr/bin/git", "/usr/bin/curl", "/usr/bin/wget"]
+def _host_matches(pattern: str, host: str) -> bool:
+    """Match one host pattern against a concrete host."""
+    if pattern.startswith("*."):
+        return host.endswith(pattern[1:])
+    return host == pattern
 
-    def matches(entry: Endpoint, host: str, port: int, prog: str, private: bool) -> bool:
-        if entry.port != port:
-            return False
-        if entry.host.startswith("*."):
-            if not host.endswith(entry.host[1:]):
-                return False
-        elif entry.host != host:
-            return False
-        if entry.binaries and prog not in entry.binaries:
-            return False
-        return entry.allow_private or not private
 
-    def allows(endpoints: tuple[Endpoint, ...], probe: Probe) -> bool:
-        return any(matches(e, *probe) for e in endpoints)
+def _entry_matches(entry: Entry, probe: Probe) -> bool:
+    """Return True if an effective entry matches a probe on host, port, and program."""
+    host, port, prog = probe
+    if entry["port"] != port or not _host_matches(entry["host"], host):
+        return False
+    return not entry["binaries"] or prog in entry["binaries"]
 
-    rng = random.Random(20261224)  # noqa: S311 - seeded test data, not crypto
+
+def _gshell_first_match(entries: list[Entry], probe: Probe) -> tuple[bool, bool]:
+    """Return (allowed, private) as gshell does: the first matching entry decides."""
+    for entry in entries:
+        if _entry_matches(entry, probe):
+            return True, bool(entry["allow_private"])
+    return False, False
+
+
+def _intended(entries: list[Entry], probe: Probe) -> tuple[bool, bool]:
+    """Return (allowed, private) under the most-restrictive rule, independent of order."""
+    matches = [e for e in entries if _entry_matches(e, probe)]
+    allowed = bool(matches)
+    return allowed, allowed and all(e["allow_private"] for e in matches)
+
+
+def _random_endpoints(rng: random.Random) -> list[dict[str, Any]]:
+    """Generate a random layer's endpoint list with overlaps, wildcards, and mixed flags."""
+    return [
+        {
+            "host": rng.choice(_HOSTS),
+            "port": rng.choice(_PORTS),
+            "binaries": list(rng.choice(_BINARIES)),
+            "allow_private": rng.random() < 0.5,
+        }
+        for _ in range(rng.randint(0, 4))
+    ]
+
+
+def _random_layers(rng: random.Random) -> list[SandboxPolicy]:
+    """Generate two or three random policy layers, each setting endpoints."""
+    return [
+        parse_policy({"version": 1, "network": {"endpoints": _random_endpoints(rng)}})
+        for _ in range(rng.randint(2, 3))
+    ]
+
+
+def test_randomised_merge_matches_most_restrictive_first_match_semantics() -> None:
+    """Merged gshell behaviour equals the intended semantics and never widens any layer."""
+    rng = random.Random(20261224)  # noqa: S311 - seeded test data, not cryptographic
     for _ in range(300):
-        layers: list[SandboxPolicy] = []
-        for _layer in range(rng.randint(2, 3)):
-            eps = [
-                {
-                    "host": rng.choice(hosts),
-                    "port": rng.choice(ports),
-                    "binaries": rng.choice(bins),
-                    "allow_private": rng.random() < 0.5,
-                }
-                for _ in range(rng.randint(0, 3))
-            ]
-            layers.append(parse_policy({"version": 1, "network": {"endpoints": eps}}))
+        layers = _random_layers(rng)
         merged = merge_policies(layers)
         if merged.endpoints is None:
             continue
-        for host in probe_hosts:
-            for port in ports:
-                for prog in probe_progs:
-                    for private in (False, True):
-                        probe = (host, port, prog, private)
-                        if not allows(merged.endpoints, probe):
-                            continue
-                        for layer in layers:
-                            if layer.endpoints is not None:
-                                assert allows(layer.endpoints, probe), (probe, layers)
+        merged_entries: list[Entry] = effective_document(merged)["network"]["endpoints"]
+        layer_entries = [
+            effective_document(layer)["network"]["endpoints"]
+            for layer in layers
+            if layer.endpoints is not None
+        ]
+        for host in _PROBE_HOSTS:
+            for port in _PORTS:
+                for prog in _PROBE_PROGS:
+                    probe = (host, port, prog)
+                    got = _gshell_first_match(merged_entries, probe)
+                    assert got == _intended(merged_entries, probe), (probe, merged_entries)
+                    for entries in layer_entries:
+                        allowed, private = _intended(entries, probe)
+                        assert not got[0] or allowed, (probe, entries)
+                        assert not got[1] or private, (probe, entries)
+
+
+def test_randomised_self_merge_is_idempotent() -> None:
+    """Merging a policy with itself gives the same effective document and etag."""
+    rng = random.Random(7)  # noqa: S311 - seeded test data
+    for _ in range(200):
+        layer = _random_layers(rng)[0]
+        once = effective_document(layer)
+        twice = effective_document(merge_policies([layer, layer]))
+        assert once == twice
+        assert policy_etag(once) == policy_etag(twice)
+
+
+def test_randomised_merge_is_associative() -> None:
+    """Flat and pairwise merges produce identical canonical policies."""
+    rng = random.Random(11)  # noqa: S311 - seeded test data
+    for _ in range(200):
+        a, b, c = (_random_layers(rng)[0] for _ in range(3))
+        assert merge_policies([a, b, c]) == merge_policies([merge_policies([a, b]), c])
+
+
+def _endpoints(doc: dict[str, Any]) -> list[Entry]:
+    """Return the effective endpoint list of a single-layer document."""
+    return effective_document(parse_policy({"version": 1, **doc}))["network"]["endpoints"]
+
+
+def _ep(host: str, *bins: str, port: int = 443, private: bool = False) -> dict[str, Any]:
+    """Build a raw endpoint dict."""
+    return {"host": host, "port": port, "binaries": list(bins), "allow_private": private}
+
+
+def test_single_layer_restricted_overlap_is_listed_first() -> None:
+    """Within one layer, a false entry sorts before an overlapping true wildcard."""
+    eps = [_ep("*.a.com", private=True), _ep("api.a.com", private=False)]
+    entries = _endpoints({"network": {"endpoints": eps}})
+    assert entries[0]["host"] == "api.a.com" and entries[0]["allow_private"] is False
+    assert _gshell_first_match(entries, ("api.a.com", 443, "/usr/bin/git")) == (True, False)
+    assert _gshell_first_match(entries, ("x.a.com", 443, "/usr/bin/git")) == (True, True)
+
+
+def test_single_layer_any_program_does_not_widen_restricted_program() -> None:
+    """A private any-program entry cannot make a restricted private-false entry private."""
+    eps = [_ep("a.com", "/usr/bin/git", private=True), _ep("a.com", private=False)]
+    entries = _endpoints({"network": {"endpoints": eps}})
+    assert _gshell_first_match(entries, ("a.com", 443, "/usr/bin/git")) == (True, False)
+
+
+def test_merged_restricted_overlap_is_listed_first() -> None:
+    """A merge keeps the restricted entry ahead of the broader private wildcard."""
+    first = {"network": {"endpoints": [_ep("*.a.com", private=True)]}}
+    second = {
+        "network": {"endpoints": [_ep("*.a.com", private=True), _ep("api.a.com", private=False)]}
+    }
+    layers = [parse_policy({"version": 1, **d}) for d in (first, second)]
+    entries = effective_document(merge_policies(layers))["network"]["endpoints"]
+    assert _gshell_first_match(entries, ("api.a.com", 443, "/usr/bin/git")) == (True, False)
+    assert _gshell_first_match(entries, ("x.a.com", 443, "/usr/bin/git")) == (True, True)
+
+
+def test_unset_field_lets_a_lower_scope_set_it() -> None:
+    """An unset field sets no limit, so a lower scope may set it."""
+    lower = parse_policy({"version": 1, "network": {"endpoints": [_ep("a.com")]}})
+    assert merge_policies([SandboxPolicy(), lower]) == lower
+
+
+def test_subsumed_same_flag_entries_are_removed() -> None:
+    """An entry covered by another entry with the same allow_private is dropped."""
+    eps = [
+        _ep("*.a.com", "/usr/bin/git"),
+        _ep("api.a.com", "/usr/bin/git"),
+        _ep("*.a.com"),
+    ]
+    entries = _endpoints({"network": {"endpoints": eps}})
+    assert entries == [{"host": "*.a.com", "port": 443, "binaries": [], "allow_private": False}]
+
+
+def test_different_flag_entries_are_never_removed() -> None:
+    """A private entry is not dropped because a false entry covers it, or vice versa."""
+    eps = [_ep("*.a.com", private=True), _ep("api.a.com", private=False)]
+    assert len(_endpoints({"network": {"endpoints": eps}})) == 2
+
+
+def test_same_host_port_flag_entries_union_their_programs() -> None:
+    """Entries with the same host, port and flag union their program lists exactly."""
+    eps = [_ep("a.com", "/usr/bin/git"), _ep("a.com", "/usr/bin/curl")]
+    entries = _endpoints({"network": {"endpoints": eps}})
+    assert entries == [
+        {
+            "host": "a.com",
+            "port": 443,
+            "binaries": ["/usr/bin/curl", "/usr/bin/git"],
+            "allow_private": False,
+        }
+    ]
+
+
+def test_any_program_absorbs_a_restricted_list_in_the_same_group() -> None:
+    """An any-program entry absorbs restricted entries with the same host, port and flag."""
+    eps = [_ep("a.com", "/usr/bin/git"), _ep("a.com")]
+    assert _endpoints({"network": {"endpoints": eps}}) == [
+        {"host": "a.com", "port": 443, "binaries": [], "allow_private": False}
+    ]
+
+
+def test_adversarial_merge_stays_bounded_and_fast() -> None:
+    """A 200 x 200 exact-host times wildcard merge stays within the input size.
+
+    Without grouping, the pairwise product yields about 40k distinct entries and the
+    quadratic subsumption pass never finishes.
+    """
+    left = parse_policy(
+        {
+            "version": 1,
+            "network": {
+                "endpoints": [
+                    {"host": f"h{i}.a.com", "port": 443, "binaries": []} for i in range(200)
+                ]
+            },
+        }
+    )
+    right = parse_policy(
+        {
+            "version": 1,
+            "network": {
+                "endpoints": [
+                    {"host": "*.a.com", "port": 443, "binaries": [f"/usr/bin/p{j}"]}
+                    for j in range(200)
+                ]
+            },
+        }
+    )
+    merged = merge_policies([left, right])
+    assert merged.endpoints is not None and len(merged.endpoints) <= 400

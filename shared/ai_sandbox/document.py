@@ -27,6 +27,20 @@ RESOURCE_DEFAULTS: Mapping[str, int] = {
     "nofile": 65536,
 }
 
+#: Upper bound accepted for each resource field.
+RESOURCE_MAXIMA: Mapping[str, int] = {
+    "cpus": 1024,
+    "mem_mib": 16777216,
+    "pids_max": 4194304,
+    "nofile": 1048576,
+}
+
+#: Maximum number of endpoints in one stored document.
+MAX_ENDPOINTS = 500
+
+#: Maximum length of a host name, in characters.
+MAX_HOST_LENGTH = 253
+
 _TOP_LEVEL_KEYS = frozenset(
     {"version", "network", "filesystem", "env", "credentials", "mcp_servers", "resources"}
 )
@@ -36,10 +50,10 @@ _FILESYSTEM_KEYS = frozenset({"read_only", "read_write", "deny"})
 _ENV_KEYS = frozenset({"pass_through"})
 _RESOURCE_KEYS = frozenset(RESOURCE_DEFAULTS)
 
-_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_HOST_RE = re.compile(rf"^(?:\*\.)?{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
+_HOST_RE = re.compile(rf"(?:\*\.)?{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
 
 
 class PolicyError(ValueError):
@@ -118,12 +132,14 @@ def _string(value: object, path: str) -> str:
     return value
 
 
-def _int(value: object, path: str) -> int:
-    """Require a positive integer. ``bool`` is rejected even though it subclasses ``int``."""
+def _int(value: object, path: str, maximum: int) -> int:
+    """Require an integer from 1 to ``maximum``. ``bool`` is rejected."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise PolicyError(path, "must be an integer")
     if value < 1:
         raise PolicyError(path, "must be at least 1")
+    if value > maximum:
+        raise PolicyError(path, f"must be at most {maximum}")
     return value
 
 
@@ -137,7 +153,7 @@ def _bool(value: object, path: str) -> bool:
 def _name(value: object, path: str) -> str:
     """Require a secret or MCP server name."""
     text = _string(value, path)
-    if not _NAME_RE.match(text):
+    if not _NAME_RE.fullmatch(text):
         raise PolicyError(path, "invalid name")
     return text
 
@@ -145,18 +161,27 @@ def _name(value: object, path: str) -> str:
 def _env_name(value: object, path: str) -> str:
     """Require an environment variable name."""
     text = _string(value, path)
-    if not _ENV_NAME_RE.match(text):
+    if not _ENV_NAME_RE.fullmatch(text):
         raise PolicyError(path, "invalid environment variable name")
     return text
 
 
 def _host(value: object, path: str) -> str:
-    """Normalise and validate a host or ``*.`` wildcard host."""
-    text = _string(value, path).lower()
+    """Normalise and validate a host or ``*.`` wildcard host.
+
+    The host must be ASCII before lowercasing, is limited to 253 characters, and a
+    wildcard over all-numeric labels (such as ``*.0.1``) is rejected.
+    """
+    raw = _string(value, path)
+    if not raw.isascii():
+        raise PolicyError(path, "host must be ASCII")
+    text = raw.lower()
     if text.endswith("."):
         text = text[:-1]
-    if not _HOST_RE.match(text):
+    if len(text) > MAX_HOST_LENGTH or not _HOST_RE.fullmatch(text):
         raise PolicyError(path, "invalid host")
+    if text.startswith("*.") and all(label.isdigit() for label in text[2:].split(".")):
+        raise PolicyError(path, "wildcard over numeric labels is not allowed")
     return text
 
 
@@ -167,6 +192,12 @@ def _port(value: object, path: str) -> int:
     if not 1 <= value <= 65535:
         raise PolicyError(path, "must be between 1 and 65535")
     return value
+
+
+def _no_double_slash(text: str, path: str) -> None:
+    """Reject ``//`` before normalisation can collapse it."""
+    if "//" in text:
+        raise PolicyError(path, "must not contain '//'")
 
 
 def _segments_ok(rest: str, path: str) -> None:
@@ -183,6 +214,7 @@ def _absolute_path(value: object, path: str) -> str:
     text = _string(value, path)
     if not text.startswith("/") or "\x00" in text:
         raise PolicyError(path, "must be an absolute path")
+    _no_double_slash(text, path)
     if len(text) > 1 and text.endswith("/"):
         text = text[:-1]
     _segments_ok(text[1:], path)
@@ -194,6 +226,7 @@ def _sandbox_path(value: object, path: str) -> str:
     text = _string(value, path)
     if "\x00" in text:
         raise PolicyError(path, "must not contain NUL")
+    _no_double_slash(text, path)
     if text.startswith("~/"):
         if len(text) > 2 and text.endswith("/"):
             text = text[:-1]
@@ -234,14 +267,84 @@ def _endpoint(value: object, path: str) -> Endpoint:
 def _endpoints(value: object, path: str) -> tuple[Endpoint, ...]:
     """Validate the endpoint list and return it in canonical order without duplicates."""
     items = _list(value, path)
+    if len(items) > MAX_ENDPOINTS:
+        raise PolicyError(path, f"at most {MAX_ENDPOINTS} endpoints are allowed")
     parsed = {_endpoint(v, _index(path, i)) for i, v in enumerate(items)}
     return canonical_endpoints(parsed)
 
 
+def host_subset(inner: str, outer: str) -> bool:
+    """Return True if every host matched by pattern ``inner`` is matched by ``outer``.
+
+    Hosts are exact names or ``*.domain`` wildcards that match any name ending in
+    ``.domain``. ``*.x.com`` does not match ``x.com``.
+    """
+    if not outer.startswith("*."):
+        return inner == outer
+    outer_domain = outer[2:]
+    if inner.startswith("*."):
+        inner_domain = inner[2:]
+        return inner_domain == outer_domain or inner_domain.endswith("." + outer_domain)
+    return inner.endswith("." + outer_domain)
+
+
+def _covers(outer: Endpoint, inner: Endpoint) -> bool:
+    """Return True if ``outer`` allows everything ``inner`` allows, with the same flag.
+
+    Only entries with the same ``allow_private`` may remove one another. Dropping a
+    covered entry then never changes the outcome of a first-match lookup.
+    """
+    if outer.allow_private != inner.allow_private or outer.port != inner.port:
+        return False
+    if not host_subset(inner.host, outer.host):
+        return False
+    if not outer.binaries:
+        return True
+    return bool(inner.binaries) and set(inner.binaries) <= set(outer.binaries)
+
+
+def _endpoint_order(e: Endpoint) -> tuple[bool, str, int, tuple[str, ...]]:
+    """Sort key that lists restricted (allow_private false) entries first.
+
+    gshell takes allow_private from the first matching entry, so false entries must
+    come before any overlapping true entry.
+    """
+    return (e.allow_private, e.host, e.port, e.binaries)
+
+
 def canonical_endpoints(endpoints: set[Endpoint] | list[Endpoint]) -> tuple[Endpoint, ...]:
-    """Return endpoints de-duplicated and sorted by (host, port, binaries, allow_private)."""
-    unique = set(endpoints)
-    return tuple(sorted(unique, key=lambda e: (e.host, e.port, e.binaries, e.allow_private)))
+    """Return endpoints in canonical form.
+
+    Entries with the same (allow_private, host, port) are combined by taking the union of
+    their program lists. An any-program entry absorbs the others, and a restricted list
+    is never turned into any. The union is exact, so the allowed set is unchanged. An
+    entry is then removed when another entry with the same ``allow_private`` covers it.
+    The result is sorted with restricted entries first.
+    """
+    programs: dict[tuple[bool, str, int], set[str] | None] = {}
+    for e in endpoints:
+        key = (e.allow_private, e.host, e.port)
+        if key not in programs:
+            programs[key] = set(e.binaries) if e.binaries else None
+            continue
+        current = programs[key]
+        if current is None:
+            continue
+        if e.binaries:
+            current.update(e.binaries)
+        else:
+            programs[key] = None
+    combined = [
+        Endpoint(
+            host=host,
+            port=port,
+            binaries=tuple(sorted(bins)) if bins is not None else (),
+            allow_private=private,
+        )
+        for (private, host, port), bins in programs.items()
+    ]
+    kept = [e for e in combined if not any(o != e and _covers(o, e) for o in combined)]
+    return tuple(sorted(kept, key=_endpoint_order))
 
 
 def _network(value: object, path: str) -> tuple[Endpoint, ...] | None:
@@ -279,7 +382,11 @@ def _env(value: object, path: str) -> tuple[str, ...] | None:
 def _resources(value: object, path: str) -> dict[str, int]:
     """Validate the ``resources`` section and return the fields that are set."""
     doc = _mapping(value, path, _RESOURCE_KEYS)
-    return {key: _int(doc[key], _join(path, key)) for key in RESOURCE_DEFAULTS if key in doc}
+    return {
+        key: _int(doc[key], _join(path, key), RESOURCE_MAXIMA[key])
+        for key in RESOURCE_DEFAULTS
+        if key in doc
+    }
 
 
 def parse_policy(document: object) -> SandboxPolicy:
@@ -290,17 +397,19 @@ def parse_policy(document: object) -> SandboxPolicy:
             The error names the offending field path.
     """
     try:
-        encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError) as exc:
-        raise PolicyError("", "document must be JSON-serialisable") from exc
-    if len(encoded.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+        encoded = json.dumps(
+            document, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise PolicyError("", "document must be JSON-serialisable UTF-8") from exc
+    if len(encoded) > MAX_DOCUMENT_BYTES:
         raise PolicyError("", "document exceeds 256 KiB")
 
     doc = _mapping(document, "", _TOP_LEVEL_KEYS)
     if "version" not in doc:
         raise PolicyError("version", "is required")
-    if isinstance(doc["version"], bool) or doc["version"] != 1:
-        raise PolicyError("version", "must be 1")
+    if type(doc["version"]) is not int or doc["version"] != 1:
+        raise PolicyError("version", "must be the integer 1")
 
     endpoints = None
     if "network" in doc:
@@ -366,6 +475,7 @@ def effective_document(policy: SandboxPolicy) -> dict[str, Any]:
             "read_only": _sorted_or_empty(policy.read_only),
             "read_write": _sorted_or_empty(policy.read_write),
             "deny": _sorted_or_empty(policy.deny),
+            "protect_git_hooks": True,
         },
         "env": {"pass_through": _sorted_or_empty(policy.env_pass_through)},
         "credentials": _sorted_or_empty(policy.credentials),
@@ -380,14 +490,11 @@ def effective_document(policy: SandboxPolicy) -> dict[str, Any]:
             "enforce_tls_sni": True,
             "enforce_binary_identity": True,
             "guest_landlock": True,
-            "filesystem.protect_git_hooks": True,
         },
     }
 
 
 def policy_etag(document: Mapping[str, Any]) -> str:
     """Return the SHA-256 hex digest of the canonical JSON form of ``document``."""
-    canonical = json.dumps(
-        document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    )
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

@@ -47,6 +47,7 @@ def test_parse_full_document_round_trips_through_effective_document() -> None:
         "read_only": ["/usr"],
         "read_write": ["/var/cache"],
         "deny": ["~/.ssh"],
+        "protect_git_hooks": True,
     }
     assert out["env"] == {"pass_through": ["TERM"]}
     assert out["credentials"] == ["anthropic"]
@@ -56,8 +57,8 @@ def test_parse_full_document_round_trips_through_effective_document() -> None:
         "enforce_tls_sni": True,
         "enforce_binary_identity": True,
         "guest_landlock": True,
-        "filesystem.protect_git_hooks": True,
     }
+    assert out["filesystem"]["protect_git_hooks"] is True
 
 
 def test_disjoint_binaries_drop_endpoint_not_widen() -> None:
@@ -199,3 +200,114 @@ def test_merge_is_associative() -> None:
     flat = merge_policies(layers)
     nested = merge_policies([merge_policies(layers[:2]), layers[2]])
     assert flat == nested
+
+
+def _doc(**sections: object) -> dict[str, object]:
+    """Build a version-1 document with the given sections."""
+    return {"version": 1, **sections}
+
+
+@pytest.mark.parametrize(
+    "doc,path",
+    [
+        (_doc(credentials=["x\n"]), "credentials[0]"),
+        (_doc(mcp_servers=["safe-fetch\n"]), "mcp_servers[0]"),
+        (_doc(env={"pass_through": ["PATH\n"]}), "env.pass_through[0]"),
+        (_doc(network={"endpoints": [ep("a.com\n")]}), "network.endpoints[0].host"),
+        (_doc(network={"endpoints": [ep("a.com\nevil.com")]}), "network.endpoints[0].host"),
+    ],
+)
+def test_trailing_newline_is_rejected(doc: dict[str, object], path: str) -> None:
+    """Regex validation uses fullmatch, so a trailing newline never passes."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy(doc)
+    assert err.value.path == path
+
+
+def test_non_ascii_host_is_rejected_before_lowercasing() -> None:
+    """Hosts must be ASCII, so Unicode case folding cannot change their meaning."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(network={"endpoints": [ep("\u0130.com")]}))
+    assert err.value.path == "network.endpoints[0].host"
+
+
+def test_wildcard_over_numeric_labels_is_rejected() -> None:
+    """A wildcard whose domain is all numeric, such as *.0.1, is an IP-like pattern."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(network={"endpoints": [ep("*.0.1")]}))
+    assert err.value.path == "network.endpoints[0].host"
+
+
+def test_host_longer_than_253_characters_is_rejected() -> None:
+    """DNS names are capped at 253 characters."""
+    long_host = ".".join(["a" * 60] * 5) + ".com"
+    assert len(long_host) > 253
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(network={"endpoints": [ep(long_host)]}))
+    assert err.value.path == "network.endpoints[0].host"
+
+
+@pytest.mark.parametrize("version", [1.0, True, "1"])
+def test_version_must_be_the_integer_one(version: object) -> None:
+    """Only the integer 1 is accepted, not 1.0, True, or a string."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy({"version": version})
+    assert err.value.path == "version"
+
+
+@pytest.mark.parametrize("path", ["//", "/work//app", "/work/app//", "~//x"])
+def test_double_slash_is_rejected_not_normalised(path: str) -> None:
+    """A path containing // is rejected rather than silently collapsed."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(filesystem={"read_only": [path]}))
+    assert err.value.path == "filesystem.read_only[0]"
+
+
+def test_more_than_500_endpoints_is_rejected() -> None:
+    """A document may hold at most 500 endpoints."""
+    eps = [ep(f"h{i}.example.com") for i in range(501)]
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(network={"endpoints": eps}))
+    assert err.value.path == "network.endpoints"
+
+
+def test_exactly_500_endpoints_is_accepted() -> None:
+    """The 500-endpoint limit is inclusive."""
+    eps = [ep(f"h{i}.example.com") for i in range(500)]
+    assert len(parse_policy(_doc(network={"endpoints": eps})).endpoints or ()) == 500
+
+
+@pytest.mark.parametrize(
+    "resource,value",
+    [("cpus", 1025), ("mem_mib", 16777217), ("pids_max", 4194305), ("nofile", 1048577)],
+)
+def test_resource_maxima_are_enforced(resource: str, value: int) -> None:
+    """Each resource has an upper bound; one above it is rejected."""
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(resources={resource: value}))
+    assert err.value.path == f"resources.{resource}"
+
+
+@pytest.mark.parametrize(
+    "resource,value",
+    [("cpus", 1024), ("mem_mib", 16777216), ("pids_max", 4194304), ("nofile", 1048576)],
+)
+def test_resource_maxima_are_inclusive(resource: str, value: int) -> None:
+    """Each maximum is itself accepted."""
+    assert getattr(parse_policy(_doc(resources={resource: value})), resource) == value
+
+
+def test_deeply_nested_input_raises_policy_error() -> None:
+    """Pathological nesting must not escape as RecursionError."""
+    nested: list[object] = []
+    for _ in range(100_000):
+        nested = [nested]
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(credentials=nested))
+    assert err.value.path == ""
+
+
+def test_lone_surrogate_raises_policy_error_from_parse() -> None:
+    """A string that cannot be UTF-8 encoded is rejected by parse_policy itself."""
+    with pytest.raises(PolicyError):
+        parse_policy(_doc(filesystem={"read_only": ["/\ud800"]}))
