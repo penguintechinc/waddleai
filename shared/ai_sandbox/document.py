@@ -38,6 +38,9 @@ RESOURCE_MAXIMA: Mapping[str, int] = {
 #: Maximum number of endpoints in one stored document.
 MAX_ENDPOINTS = 500
 
+#: Maximum number of programs named by one endpoint.
+MAX_PROGRAMS_PER_ENDPOINT = 200
+
 #: Maximum length of a host name, in characters.
 MAX_HOST_LENGTH = 253
 
@@ -252,7 +255,12 @@ def _endpoint(value: object, path: str) -> Endpoint:
         raise PolicyError(_join(path, "port"), "is required")
     binaries: tuple[str, ...] = ()
     if "binaries" in doc:
-        binaries = _string_list(doc["binaries"], _join(path, "binaries"), _absolute_path)
+        binaries_path = _join(path, "binaries")
+        if len(_list(doc["binaries"], binaries_path)) > MAX_PROGRAMS_PER_ENDPOINT:
+            raise PolicyError(
+                binaries_path, f"at most {MAX_PROGRAMS_PER_ENDPOINT} programs per endpoint"
+            )
+        binaries = _string_list(doc["binaries"], binaries_path, _absolute_path)
     private = False
     if "allow_private" in doc:
         private = _bool(doc["allow_private"], _join(path, "allow_private"))
@@ -308,7 +316,11 @@ def _candidate_hosts(host: str) -> list[str]:
     return [host, *("*." + ".".join(labels[i:]) for i in range(1, len(labels)))]
 
 
-def _is_covered(atom: _Atom, index: dict[tuple[bool, int, str], set[str | None]]) -> bool:
+def _is_covered(
+    atom: _Atom,
+    index: dict[tuple[bool, int, str], set[str | None]],
+    candidates: list[str],
+) -> bool:
     """Return True if another atom with the same flag and port covers ``atom``.
 
     A covering atom has a host that covers this host, and a program equal to this program
@@ -316,7 +328,7 @@ def _is_covered(atom: _Atom, index: dict[tuple[bool, int, str], set[str | None]]
     the maximal atoms alone.
     """
     flag, host, port, prog = atom
-    for candidate in _candidate_hosts(host):
+    for candidate in candidates:
         progs = index.get((flag, port, candidate))
         if not progs:
             continue
@@ -347,9 +359,10 @@ def canonical_endpoints(endpoints: set[Endpoint] | list[Endpoint]) -> tuple[Endp
     index: dict[tuple[bool, int, str], set[str | None]] = {}
     for flag, host, port, prog in atoms:
         index.setdefault((flag, port, host), set()).add(prog)
+    candidates = {host: _candidate_hosts(host) for host in {atom[1] for atom in atoms}}
     groups: dict[tuple[bool, str, int], set[str] | None] = {}
     for atom in atoms:
-        if _is_covered(atom, index):
+        if _is_covered(atom, index, candidates[atom[1]]):
             continue
         flag, host, port, prog = atom
         key = (flag, host, port)

@@ -311,3 +311,36 @@ def test_lone_surrogate_raises_policy_error_from_parse() -> None:
     """A string that cannot be UTF-8 encoded is rejected by parse_policy itself."""
     with pytest.raises(PolicyError):
         parse_policy(_doc(filesystem={"read_only": ["/\ud800"]}))
+
+
+def test_more_than_200_programs_per_endpoint_is_rejected() -> None:
+    """An endpoint may name at most 200 programs."""
+    bins = [f"/usr/bin/p{i}" for i in range(201)]
+    with pytest.raises(PolicyError) as err:
+        parse_policy(_doc(network={"endpoints": [ep("example.com", *bins)]}))
+    assert err.value.path == "network.endpoints[0].binaries"
+
+
+def test_exactly_200_programs_per_endpoint_is_accepted() -> None:
+    """The 200-program limit is inclusive."""
+    bins = [f"/usr/bin/p{i}" for i in range(200)]
+    endpoint = parse_policy(_doc(network={"endpoints": [ep("example.com", *bins)]})).endpoints
+    assert endpoint is not None and len(endpoint[0].binaries) == 200
+
+
+def test_candidate_hosts_are_computed_once_per_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covering hosts are derived once per host, not once per program."""
+    from shared.ai_sandbox import document
+
+    calls: list[str] = []
+    real = document._candidate_hosts
+
+    def counting(host: str) -> list[str]:
+        """Record the host and delegate to the real function."""
+        calls.append(host)
+        return real(host)
+
+    monkeypatch.setattr(document, "_candidate_hosts", counting)
+    bins = [f"/usr/bin/p{i}" for i in range(50)]
+    parse_policy(_doc(network={"endpoints": [ep("api.example.com", *bins)]}))
+    assert calls == ["api.example.com"]

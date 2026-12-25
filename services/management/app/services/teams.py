@@ -160,15 +160,16 @@ def _refuse_while_machines_live(conn: Any, team_id: int) -> None:
         )
 
 
-def _unbind_sandbox_for_team(conn: Any, team_id: int) -> None:
+def _unbind_sandbox_for_team(conn: Any, team_id: int, changed_by: int | None) -> None:
     """Detach the AI sandbox rows that point at ``team_id``, before the team itself goes.
 
     No-op when the team has no sandbox rows, and it never reads the feature flag, because rows
     can outlive the flag. Order: refuse while a live machine exists; delete the team's
     enrollment tokens so nothing new can enroll; re-check, because an enrollment may have raced
     the token delete; detach only the revoked machines (live ones never reach here) so their audit
-    history survives; then tombstone and delete the team policy, if any. Runs on ``conn`` so the
-    whole delete is one transaction, which is why it uses SQLAlchemy Core rather than the DAL.
+    history survives; then tombstone (recording ``changed_by``) and delete the team policy, if
+    any. Runs on ``conn`` so the whole delete is one transaction, which is why it uses SQLAlchemy
+    Core rather than the DAL.
     """
     _refuse_while_machines_live(conn, team_id)
     tokens = AISandboxEnrollmentToken.__table__
@@ -191,35 +192,44 @@ def _unbind_sandbox_for_team(conn: Any, team_id: int) -> None:
             revision=policy["revision"] + 1,
             document=policy["document"],
             deleted=True,
-            changed_by=None,  # delete_team has no actor; the route does not pass one
+            changed_by=changed_by,
             created_at=datetime.utcnow(),
         )
     )
     conn.execute(delete(policies).where(policies.c.id == policy["id"]))
 
 
-def delete_team(database: DB, team: Any) -> list[int]:
+def delete_team(database: DB, team: Any, *, changed_by: int | None = None) -> list[int]:
     """Delete ``team``; return the members it staled.
 
     Runs as one transaction on one connection (``database.engine.begin()``), so a failure at any
     step rolls back every earlier step. The team's AI sandbox rows are handled first (see
     ``_unbind_sandbox_for_team``), which can raise ``TeamError`` 409 before anything is written.
-    Then keys are unbound, memberships and quotas dropped, and the team row deleted.
+    Then keys are unbound, memberships and quotas dropped, and the team row deleted. A database
+    ``IntegrityError`` (for example a row that appeared between the checks and the final delete)
+    rolls the whole block back and is reported as ``TeamError`` 409 asking the caller to retry.
+    ``changed_by`` is the acting user id, recorded on the policy's deleted revision.
 
     Only SQLAlchemy Core statements on this connection belong in this block: a penguin-dal
     call here would open a second connection outside the rollback and can lock SQLite.
     """
     stale = member_user_ids(database, team.id)
     tables = database.metadata.tables
-    with database.engine.begin() as conn:
-        _unbind_sandbox_for_team(conn, team.id)
-        api_keys = tables["api_keys"]
-        conn.execute(update(api_keys).where(api_keys.c.team_id == team.id).values(team_id=None))
-        for name in ("team_members", "quota_user_reservation", "quota_team_pool"):
-            table = tables[name]
-            conn.execute(delete(table).where(table.c.team_id == team.id))
-        teams_table = tables["teams"]
-        conn.execute(delete(teams_table).where(teams_table.c.id == team.id))
+    try:
+        with database.engine.begin() as conn:
+            _unbind_sandbox_for_team(conn, team.id, changed_by)
+            api_keys = tables["api_keys"]
+            conn.execute(update(api_keys).where(api_keys.c.team_id == team.id).values(team_id=None))
+            for name in ("team_members", "quota_user_reservation", "quota_team_pool"):
+                table = tables[name]
+                conn.execute(delete(table).where(table.c.team_id == team.id))
+            teams_table = tables["teams"]
+            conn.execute(delete(teams_table).where(teams_table.c.id == team.id))
+    except IntegrityError as exc:
+        raise TeamError(
+            "The team could not be deleted because it changed while deleting; retry the request",
+            409,
+        ) from exc
     return stale
 
 

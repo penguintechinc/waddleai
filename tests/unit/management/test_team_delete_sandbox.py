@@ -10,6 +10,7 @@ from datetime import datetime
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.exc import IntegrityError
 
 from services.management.app.models_ai_sandbox import AISandboxMachine
 from services.management.app.services import teams as team_svc
@@ -116,6 +117,11 @@ def _snapshot(w) -> dict:
         "policies": sorted(
             int(r.revision) for r in db(db.ai_sandbox_policies.team_id == w.t["a1"]).select()
         ),
+        "machines": sorted(
+            (int(r.id), r.team_id)
+            for r in db(db.ai_sandbox_machines.organization_id == w.org["a"]).select()
+        ),
+        "revisions": int(db(db.ai_sandbox_policy_revisions.id > 0).count()),
     }
 
 
@@ -256,3 +262,42 @@ async def test_route_answers_409_while_a_machine_is_live(
     assert resp.status_code == 409
     assert "revoke" in (await resp.get_json())["error"].lower()
     assert _snapshot(w) == before
+
+
+def test_final_delete_failure_rolls_back_every_write(fk_world) -> None:
+    """A failing ``DELETE FROM teams`` leaves every sandbox, key, member and quota row unchanged."""
+    w = fk_world
+    _add_key(w, "mia", "a1", "k-mia")
+    _seed_quotas(w)
+    _policy(w, "a1", revision=2)
+    _token(w, "a1", digest="t-unused", used=False)
+    machine_id = _machine(w, "a1", revoked=True, public_id="old-3")
+    before = _snapshot(w)
+
+    def _fail_final_delete(conn, cursor, statement, params, context, executemany):
+        """Fail the last statement of delete_team, after every earlier write has run."""
+        if statement.lstrip().upper().startswith("DELETE FROM TEAMS"):
+            raise IntegrityError(statement, params, Exception("forced failure"))
+
+    event.listen(w.db.engine, "before_cursor_execute", _fail_final_delete)
+    try:
+        with pytest.raises(TeamError) as exc:
+            delete_team(w.db, w.db.teams[w.t["a1"]])
+    finally:
+        event.remove(w.db.engine, "before_cursor_execute", _fail_final_delete)
+
+    assert exc.value.status == 409
+    assert "retry" in str(exc.value).lower()
+    after = _snapshot(w)
+    assert after == before
+    assert w.db.ai_sandbox_machines[machine_id].team_id == w.t["a1"]
+    assert w.db(w.db.ai_sandbox_policy_revisions.policy_id > 0).count() == 0
+
+
+def test_delete_records_the_actor_on_the_tombstone(fk_world) -> None:
+    """The caller's user id becomes ``changed_by`` on the deleted revision."""
+    w = fk_world
+    policy_id = _policy(w, "a1", revision=1)
+    delete_team(w.db, w.db.teams[w.t["a1"]], changed_by=w.u["olive"])
+    (tomb,) = w.db(w.db.ai_sandbox_policy_revisions.policy_id == policy_id).select()
+    assert (tomb.revision, tomb.deleted, tomb.changed_by) == (2, True, w.u["olive"])

@@ -271,6 +271,12 @@ async def update_team(team_id: int, data: UpdateTeamRequest):
     return {"message": "Team updated"}
 
 
+def _caller_id() -> int | None:
+    """Return the authenticated caller's user id, or None when the token carries none."""
+    value = g.user.get("user_id") or g.user.get("id")
+    return int(value) if value is not None else None
+
+
 @api_v1_bp.route("/teams/<int:team_id>", methods=["DELETE"])
 @tag(["Teams"])
 @security_scheme(_BEARER_AUTH)
@@ -282,7 +288,9 @@ async def delete_team(team_id: int):
     if error is not None or access is None:
         return error
     try:
-        stale = await asyncio.to_thread(team_svc.delete_team, _db(), access.team)
+        stale = await asyncio.to_thread(
+            lambda: team_svc.delete_team(_db(), access.team, changed_by=_caller_id())
+        )
     except TeamError as exc:
         return _error(exc)
     await invalidate_user_auth_cache(_db(), stale)
