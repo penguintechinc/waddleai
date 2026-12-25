@@ -139,3 +139,14 @@ def test_machine_list_description_marks_last_error_untrusted() -> None:
     assert "last_error" in listing
     assert "untrusted" in listing
     assert "policy_current" in listing
+
+
+async def test_recreated_scope_is_not_removed_by_an_old_revision(service, world) -> None:
+    """After a delete and a recreate, a stale delete naming the old revision must conflict."""
+    await _put(service, world.org_a, None)
+    await _delete(service, world.org_a, 1)
+    recreated = await _put(service, world.org_a, None)
+    assert recreated["policy"]["revision"] == 3
+    with pytest.raises(AiSandboxConflictError):
+        await _delete(service, world.org_a, 1)
+    assert (await _put_current(service, world.org_a)) == 3

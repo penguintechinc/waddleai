@@ -12,6 +12,7 @@ from tests.unit.management.ai_sandbox_fixtures import (
     _TEAM_DOC,
     _admin,
     _flag_on,  # noqa: F401
+    _live_policy,
     _policy_row,
     _put,
     _rows,
@@ -49,7 +50,7 @@ async def test_update_appends_revision(real_db_client, team_headers, team_world)
     second = {**_ORG_DOC, "resources": {"mem_mib": 4096}}
     second_body = {**body, "document": second, "expected_revision": 1}
     assert (await _put(real_db_client, headers, second_body)).status_code == 200
-    policy = _policy_row(w, f"org:{w.org['a']}")
+    policy = _live_policy(w, f"org:{w.org['a']}")
     assert policy["revision"] == 2
     revs = [r for r in _rows(w, "ai_sandbox_policy_revisions") if r["policy_id"] == policy["id"]]
     assert sorted(r["revision"] for r in revs) == [1, 2]
@@ -74,11 +75,11 @@ async def test_delete_keeps_history(real_db_client, team_headers, team_world) ->
     assert tombs[-1]["organization_id"] == w.org["a"]
     assert tombs[-1]["scope_key"] == f"org:{w.org['a']}"
     assert tombs[-1]["document"] is None
-    # Recreating the scope makes a new policy at revision 1; the old history stays.
+    # Recreating the scope continues after the tombstone (revision 2): revision 3.
     again = await _put(real_db_client, headers, body)
     assert again.status_code == 201
     assert (await again.get_json())["data"]["id"] != policy_id
-    assert (await again.get_json())["data"]["revision"] == 1
+    assert (await again.get_json())["data"]["revision"] == 3
 
 
 async def test_effective_merges_global_org_team(real_db_client, team_headers, team_world) -> None:

@@ -7,6 +7,7 @@ client as a fixed message.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -15,9 +16,9 @@ import sqlalchemy as sa
 from shared.ai_sandbox import (
     PolicyError,
     effective_document,
+    layers_etag,
     merge_policies,
     parse_policy,
-    policy_etag,
 )
 from shared.ai_sandbox.applied import etag_from_stored, policy_current
 from shared.ai_sandbox.layers import unset_fields
@@ -41,6 +42,22 @@ from shared.mcp.ai_sandbox_tables import (
     ai_sandbox_machines,
     ai_sandbox_policies,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _log_invalid_layers(keys: list[str], stored: dict[str, Any]) -> None:
+    """Log which stored policy will not parse, by scope key only.
+
+    Field paths and values come from the stored document, so neither is logged.
+    """
+    for key in keys:
+        if key not in stored:
+            continue
+        try:
+            parse_policy(json_value(stored[key]))
+        except (PolicyError, ValueError):
+            logger.warning("ai sandbox stored policy %s will not parse; its etag is null", key)
 
 
 class AiSandboxReadsMixin(_DbHelperMixin):
@@ -108,7 +125,7 @@ class AiSandboxReadsMixin(_DbHelperMixin):
         document = effective_document(merge_policies(layers))
         return {
             "document": document,
-            "etag": policy_etag(document),
+            "etag": layers_etag(layers),
             "unset_fields": unset_fields(org_layers),
         }
 
@@ -212,7 +229,10 @@ class AiSandboxReadsMixin(_DbHelperMixin):
                     sa.select(t.c.scope_key, t.c.document).where(t.c.scope_key.in_(keys))
                 )
             }
-            etags[(org_id, team_id)] = etag_from_stored([stored[k] for k in keys if k in stored])
+            etag = etag_from_stored([stored[k] for k in keys if k in stored])
+            if etag is None:
+                _log_invalid_layers(keys, stored)
+            etags[(org_id, team_id)] = etag
         return etags
 
     @guard_driver_errors

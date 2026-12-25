@@ -97,7 +97,9 @@ def test_free_text_cleaning_replaces_unsafe_characters_and_cuts_visibly() -> Non
     assert v._free_text("host", "", 253) is None
     assert v._free_text("host", None, 253) is None
     assert v._free_text("host", "x" * 300, 253) == "x" * 252 + "…"
-    assert len(v._free_text("host", "x" * 300, 253)) == 253
+    cut = v._free_text("host", "x" * 300, 253)
+    assert cut is not None
+    assert len(cut) == 253
     with pytest.raises(BadFieldError) as info:
         v._free_text("host", 5, 253)
     assert info.value.name == "host"
@@ -107,16 +109,12 @@ def test_clean_error_replaces_control_characters_and_truncates() -> None:
     """Control characters become '?', and the text is cut to 500 characters."""
     assert v._clean_error(None) is None
     assert v._clean_error("a\nb\x00c") == "a?b?c"
-    assert len(v._clean_error("x" * 900)) == 500
+    clipped = v._clean_error("x" * 900)
+    assert clipped is not None
+    assert len(clipped) == 500
     with pytest.raises(BadFieldError) as info:
         v._clean_error(["not", "text"])
     assert info.value.name == "last_error"
-
-
-def test_optional_text_passes_none_through() -> None:
-    """An absent optional text is None, not an error."""
-    assert v._optional_text("f", None, 5) is None
-    assert v._optional_text("f", "ok", 5) == "ok"
 
 
 # ----------------------------------------------------------------------- validate_status
@@ -125,11 +123,29 @@ def test_optional_text_passes_none_through() -> None:
 def test_validate_status_accepts_a_full_report() -> None:
     """A well-formed report returns its etag, parsed rows and cleaned error."""
     applied, rows, last_error = v.validate_status(
-        {"applied_etag": "abc", "sandboxes": [_sandbox()], "last_error": "boom"}
+        {"applied_etag": "a" * 64, "sandboxes": [_sandbox()], "last_error": "boom"}
     )
-    assert applied == "abc"
+    assert applied == "a" * 64
     assert rows[0]["sandbox_id"] == "s1" and rows[0]["state"] == "running"
     assert last_error == "boom"
+
+
+@pytest.mark.parametrize(
+    "etag",
+    ["a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "", 7, ["a" * 64]],
+    ids=["short", "long", "upper", "non-hex", "newline", "empty", "int", "list"],
+)
+def test_validate_status_refuses_an_etag_that_is_not_a_policy_digest(etag) -> None:
+    """applied_etag is a SHA-256 hex digest or null; anything else names the field."""
+    with pytest.raises(BadFieldError) as exc:
+        v.validate_status({"applied_etag": etag, "sandboxes": []})
+    assert exc.value.name == "applied_etag"
+
+
+def test_validate_status_accepts_a_null_etag() -> None:
+    """A machine that has applied nothing yet reports null, which stays allowed."""
+    applied, _rows, _err = v.validate_status({"applied_etag": None, "sandboxes": []})
+    assert applied is None
 
 
 def test_validate_status_rejects_a_non_list_and_a_non_object_row() -> None:

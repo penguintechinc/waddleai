@@ -163,6 +163,8 @@ async def test_status_prunes_stopped_rows_past_retention(
             id="agent-too-long",
         ),
         pytest.param(_status("x" * 256), "applied_etag", id="etag-too-long"),
+        pytest.param(_status("a" * 63), "applied_etag", id="etag-not-a-digest"),
+        pytest.param(_status("A" * 64), "applied_etag", id="etag-uppercase"),
         pytest.param({"applied_etag": None}, "sandboxes", id="missing-list"),
     ],
 )
@@ -303,6 +305,7 @@ async def test_audit_dropped_is_counted_and_logged(real_db_client, rm_headers, c
         resp = await _post(real_db_client, _AUDIT, credential, _audit_body(dropped=7))
     assert resp.status_code == 200
     after = REGISTRY.get_sample_value("waddleai_ai_sandbox_audit_dropped_total")
+    assert after is not None
     assert after - before == 7
     assert any("dropped" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
 

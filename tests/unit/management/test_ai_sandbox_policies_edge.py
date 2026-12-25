@@ -17,6 +17,7 @@ from tests.unit.management.ai_sandbox_fixtures import (
     _admin,
     _corrupt_stored_document,
     _flag_on,  # noqa: F401
+    _live_policy,
     _policy_row,
     _put,
     _rows,
@@ -93,7 +94,7 @@ async def test_stale_revision_is_409(real_db_client, team_headers, team_world) -
     assert (await _put(real_db_client, headers, body)).status_code == 201
     stale = {**body, "expected_revision": 5}
     assert (await _put(real_db_client, headers, stale)).status_code == 409
-    assert _policy_row(w, f"org:{w.org['a']}")["revision"] == 1
+    assert _live_policy(w, f"org:{w.org['a']}")["revision"] == 1
     fresh = {**body, "expected_revision": 1}
     assert (await _put(real_db_client, headers, fresh)).status_code == 200
 
@@ -314,7 +315,7 @@ async def test_non_admin_organization_id_is_ignored_for_team_scope(
         },
     )
     assert resp.status_code == 201
-    assert _policy_row(w, f"team:{w.t['a1']}")["organization_id"] == w.org["a"]
+    assert _live_policy(w, f"team:{w.t['a1']}")["organization_id"] == w.org["a"]
 
 
 async def test_invalid_document_error_is_fixed_and_names_version(
@@ -540,7 +541,7 @@ async def test_update_rowcount_mismatch_is_409(real_db_client, team_headers, tea
     finally:
         event.remove(w.db.engine, "before_cursor_execute", _bump_before_update)
     assert resp.status_code == 409
-    assert _policy_row(w, f"org:{w.org['a']}")["document"] == _ORG_DOC
+    assert _live_policy(w, f"org:{w.org['a']}")["document"] == _ORG_DOC
 
 
 async def test_delete_rowcount_mismatch_is_409(real_db_client, team_headers, team_world) -> None:

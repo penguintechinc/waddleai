@@ -16,7 +16,7 @@ from quart import Response, g, jsonify, make_response, request
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from shared.ai_sandbox import effective_document, merge_policies, policy_etag
+from shared.ai_sandbox import effective_document, layers_etag, merge_policies
 
 from ...extensions import db
 from ...models_ai_sandbox import AISandboxInstance
@@ -49,8 +49,9 @@ def _build_sync(
 ) -> dict[str, Any]:
     """Read the layers and the stop list, then merge and hash. Runs off the event loop."""
     keyed = load_keyed_layers(database, organization_id, team_id)
-    document = effective_document(merge_policies([policy for _, policy in keyed]))
-    digest = policy_etag(document)
+    layers = [policy for _, policy in keyed]
+    document = effective_document(merge_policies(layers))
+    digest = layers_etag(layers)
     instances = model_table(AISandboxInstance)
     with database.engine.connect() as conn:
         rows = conn.execute(

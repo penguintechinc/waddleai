@@ -52,6 +52,17 @@ def _validate_document(document: dict[str, Any]) -> None:
         raise PolicyError(path, "invalid policy document") from None
 
 
+def _next_revision(conn: sa.Connection, rev: Any, scope_key: str) -> int:
+    """Return one past the highest revision recorded for ``scope_key``, tombstones included.
+
+    Read inside the create transaction. A scope with no history starts at 1.
+    """
+    top = conn.execute(
+        sa.select(sa.func.max(rev.c.revision)).where(rev.c.scope_key == scope_key)
+    ).scalar()
+    return int(top or 0) + 1
+
+
 class AiSandboxWritesMixin(_DbHelperMixin):
     """The write tools' queries. Mixed into ``DbAiSandboxAdminService``."""
 
@@ -126,7 +137,7 @@ class AiSandboxWritesMixin(_DbHelperMixin):
         expected_revision: int | None,
         actor: int | None,
     ) -> dict[str, Any]:
-        """Create at revision 1 or update at the expected revision, with revision and audit rows."""
+        """Create after the highest recorded revision, or update at the expected revision."""
         t = ai_sandbox_policies
         rev = ai_sandbox_policy_revisions
         now = utc_now()
@@ -137,6 +148,7 @@ class AiSandboxWritesMixin(_DbHelperMixin):
             if existing is None:
                 if expected_revision not in (None, 0):
                     raise AiSandboxConflictError(_REVISION_CONFLICT)
+                revision = _next_revision(conn, rev, scope_key)
                 result = conn.execute(
                     t.insert().values(
                         scope_type=scope_type,
@@ -144,7 +156,7 @@ class AiSandboxWritesMixin(_DbHelperMixin):
                         organization_id=org_id,
                         team_id=team_id,
                         document=document,
-                        revision=1,
+                        revision=revision,
                         updated_by=actor,
                         created_at=now,
                         updated_at=now,
@@ -154,7 +166,6 @@ class AiSandboxWritesMixin(_DbHelperMixin):
                 if pk is None:
                     raise RuntimeError("policy insert returned no key")
                 policy_id = int(pk[0])
-                revision = 1
                 action = "created"
                 status = 201
             else:
@@ -216,7 +227,7 @@ class AiSandboxWritesMixin(_DbHelperMixin):
             )
             if deleted.rowcount != 1:
                 raise AiSandboxConflictError(_REVISION_CONFLICT)
-            tombstone = int(row["revision"]) + 1
+            tombstone = expected_revision + 1
             conn.execute(
                 rev.insert().values(
                     policy_id=int(row["id"]),

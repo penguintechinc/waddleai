@@ -13,6 +13,7 @@ from tests.unit.management.ai_sandbox_fixtures import (
     _ORG_DOC,
     _admin,
     _flag_on,  # noqa: F401
+    _live_policy,
     _policy_row,
     _put,
     _rows,
@@ -178,3 +179,28 @@ async def test_delete_revision_is_checked_before_lookup(
     foreign = await real_db_client.delete(f"{_BASE}/policies/{foreign_id}", headers=headers)
     assert foreign.status_code == 400
     assert (await foreign.get_json()) == (await missing.get_json())
+
+
+async def test_recreated_scope_continues_past_deleted_revisions_http(
+    real_db_client, team_headers, team_world
+) -> None:
+    """A recreated scope continues after its tombstone; an old revision number matches nothing.
+
+    Revisions 1 (create), 2 (update) and 3 (tombstone) exist for the scope. The recreate must
+    be revision 4, so a stale ``expected_revision=1`` cannot overwrite the new policy.
+    """
+    w = team_world
+    headers = _admin(team_headers)
+    scope = f"org:{w.org['a']}"
+    policy_id = (await (await _put(real_db_client, headers, _org_body(w))).get_json())["data"]["id"]
+    assert (
+        await _put(real_db_client, headers, _org_body(w, expected_revision=1))
+    ).status_code == 200
+    url = f"{_BASE}/policies/{policy_id}?expected_revision=2"
+    assert (await real_db_client.delete(url, headers=headers)).status_code == 200
+    assert (await _put(real_db_client, headers, _org_body(w))).status_code == 201
+    assert _live_policy(w, scope)["revision"] == 4
+    recreated = {"version": 1, "resources": {"mem_mib": 7}}
+    stale = _org_body(w, document=recreated, expected_revision=1)
+    assert (await _put(real_db_client, headers, stale)).status_code == 409
+    assert _live_policy(w, scope)["document"] != recreated

@@ -302,3 +302,24 @@ def test_delete_records_the_actor_on_the_tombstone(fk_world) -> None:
     delete_team(w.db, w.db.teams[w.t["a1"]], changed_by=w.u["olive"])
     (tomb,) = w.db(w.db.ai_sandbox_policy_revisions.policy_id == policy_id).select()
     assert (tomb.revision, tomb.deleted, tomb.changed_by) == (2, True, w.u["olive"])
+
+
+def test_recreating_a_deleted_team_scope_continues_after_its_tombstone(fk_world) -> None:
+    """The team tombstone (revision 4) counts, so a recreate of the scope is revision 5."""
+    from services.management.app.api.v1.ai_sandbox_policies import _write_policy
+
+    w = fk_world
+    _policy(w, "a1", revision=3)
+    delete_team(w.db, w.db.teams[w.t["a1"]])
+    status, policy = _write_policy(
+        w.db,
+        scope_type="team",
+        scope_key=f"team:{w.t['a1']}",
+        organization_id=w.org["a"],
+        team_id=None,
+        document={"egress": ["example.com"]},
+        expected_revision=None,
+        actor=None,
+    )
+    assert status == 201
+    assert policy is not None and policy["revision"] == 5

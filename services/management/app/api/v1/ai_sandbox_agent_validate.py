@@ -5,6 +5,7 @@ Nothing here touches the database or the request. Structured fields are strict: 
 cleaned instead, so odd values never reject a batch. ``TooLargeError`` marks a list over its cap.
 """
 
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,7 +27,7 @@ MAX_AHEAD = timedelta(hours=24)
 
 _STATES = frozenset({"running", "stopped"})
 _MAX_LAST_ERROR = 500
-_MAX_ETAG = 255
+_ETAG_FORMAT = re.compile(r"[0-9a-f]{64}")
 _ELLIPSIS = "…"
 
 
@@ -78,12 +79,6 @@ def _sandbox_id(name: str, value: object) -> str:
     return value
 
 
-def _optional_text(name: str, value: object, max_len: int) -> str | None:
-    if value is None:
-        return None
-    return strict_text(name, value, max_len)
-
-
 def _free_text(name: str, value: object, max_len: int) -> str | None:
     """Free text from the sandboxed process: scrubbed, emptied to None, and cut visibly.
 
@@ -102,6 +97,19 @@ def _free_text(name: str, value: object, max_len: int) -> str | None:
     return cleaned
 
 
+def _applied_etag(value: object) -> str | None:
+    """The etag a machine reports as applied: null, or exactly one policy etag.
+
+    A policy etag is the SHA-256 hex digest, so anything else is refused with 400 naming the
+    field. The value comes from the machine, so it is never trusted as more than a string.
+    """
+    if value is None:
+        return None
+    if type(value) is not str or not _ETAG_FORMAT.fullmatch(value):
+        raise BadFieldError("applied_etag")
+    return value
+
+
 def _clean_error(value: object) -> str | None:
     """A reported error: unsafe characters become '?', and the text is cut to 500 characters."""
     if value is None:
@@ -116,7 +124,7 @@ def validate_status(body: dict[str, Any]) -> tuple[str | None, list[dict[str, An
 
     Sandboxes are checked in order, and a repeated sandbox id is a 400 at the later index.
     """
-    applied = _optional_text("applied_etag", body.get("applied_etag"), _MAX_ETAG)
+    applied = _applied_etag(body.get("applied_etag"))
     sandboxes = body.get("sandboxes")
     if not isinstance(sandboxes, list):
         raise BadFieldError("sandboxes")

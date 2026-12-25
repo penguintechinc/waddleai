@@ -78,6 +78,13 @@ def _policy_row(w, scope_key: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def _live_policy(w, scope_key: str) -> dict[str, Any]:
+    """The stored policy row for ``scope_key``; the test fails if the row is missing."""
+    row = _policy_row(w, scope_key)
+    assert row is not None, f"no stored policy for {scope_key}"
+    return row
+
+
 def _corrupt_stored_document(w, scope_key: str, raw: str) -> None:
     """Overwrite a stored document with text that no longer parses, bypassing the API."""
     with w.db.engine.begin() as conn:

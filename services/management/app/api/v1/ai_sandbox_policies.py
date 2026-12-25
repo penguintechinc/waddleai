@@ -3,7 +3,9 @@
 Policies are JSON documents at three scopes: ``global``, ``org:<id>`` and ``team:<id>``. A lower
 scope may only tighten the policy above it. Each write runs in one transaction that also appends
 a revision row, so a policy and its history never disagree. A delete writes a tombstone revision
-and removes the policy row; recreating the scope starts again at revision 1.
+and removes the policy row. Recreating the scope continues after the highest revision that
+the scope ever recorded, tombstones included, so an old revision number never matches a new
+policy.
 
 Access: ``ai_sandbox:read`` reads, ``ai_sandbox_policy:write`` writes. Non-admins are confined to
 their own organisation. A global write needs the platform-wide ``ai_sandbox:admin`` scope.
@@ -21,7 +23,7 @@ from typing import Any, cast
 from penguin_dal.db import DB
 from quart import Blueprint, jsonify
 from quart_schema import validate_request
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.ai_sandbox import (
@@ -160,6 +162,17 @@ def _scope_mismatch(scope_type: str, body_org: int | None, body_team: int | None
     return None
 
 
+def _next_revision(conn: Any, revisions: Any, scope_key: str) -> int:
+    """Return one past the highest revision recorded for ``scope_key``, tombstones included.
+
+    Read inside the create transaction. A scope with no history starts at 1.
+    """
+    top = conn.execute(
+        select(func.max(revisions.c.revision)).where(revisions.c.scope_key == scope_key)
+    ).scalar()
+    return int(top or 0) + 1
+
+
 class _RowView:
     """Attribute view over a SQLAlchemy mapping, so one shape serves both read paths."""
 
@@ -201,6 +214,7 @@ def _write_policy(
         if existing is None:
             if expected_revision not in (None, 0):
                 return 409, None
+            revision = _next_revision(conn, revisions, scope_key)
             result = conn.execute(
                 insert(policies).values(
                     scope_type=scope_type,
@@ -208,14 +222,13 @@ def _write_policy(
                     organization_id=organization_id,
                     team_id=team_id,
                     document=document,
-                    revision=1,
+                    revision=revision,
                     updated_by=actor,
                     created_at=now,
                     updated_at=now,
                 )
             )
             policy_id = int(result.inserted_primary_key[0])
-            revision = 1
             status = 201
         else:
             # An update must name the revision it replaces. Missing, null and 0 only create.
@@ -268,7 +281,7 @@ def _delete_policy(database: DB, row: Any, actor: int | None, expected_revision:
                 policy_id=int(row.id),
                 organization_id=row.organization_id,
                 scope_key=row.scope_key,
-                revision=int(row.revision) + 1,
+                revision=expected_revision + 1,
                 document=None,
                 deleted=True,
                 changed_by=actor,
