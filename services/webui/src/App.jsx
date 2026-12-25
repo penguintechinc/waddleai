@@ -14,6 +14,7 @@ import UsageAnalytics from './pages/UsageAnalytics';
 import Routing from './pages/Routing';
 import Memory from './pages/Memory';
 import Hooks from './pages/Hooks';
+import AiSandbox from './pages/AiSandbox';
 import Integrations from './pages/Integrations';
 import GpuFleetOverview from './pages/GpuFleetOverview';
 import GpuFleetDeployments from './pages/GpuFleetDeployments';
@@ -54,6 +55,7 @@ function App() {
                         <Route path="/routing" element={<Routing />} />
                         <Route path="/memory" element={<Memory />} />
                         <Route path="/hooks" element={<Hooks />} />
+                        <Route path="/ai-sandbox" element={<AiSandbox />} />
                         <Route path="/integrations" element={<Integrations />} />
                         <Route path="/gpu-fleet" element={<GpuFleetOverview />} />
                         <Route path="/gpu-fleet/deployments" element={<GpuFleetDeployments />} />
