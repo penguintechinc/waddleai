@@ -87,6 +87,8 @@ switches on. This is the form the module enforces.
 | Document size | 256 KiB (`262144` bytes) |
 | Policy write body | 300 KiB |
 | Endpoints in `network` | 500 |
+| Paths in each filesystem list (`read_only`, `read_write`, `deny`) | 500 |
+| Length of one filesystem path | 4096 characters |
 | Programs per endpoint | 200 |
 | Resource defaults | 4 CPUs, 4096 MiB memory, 1024 PIDs, 65536 open files |
 | Resource maxima | 1024 CPUs, 16777216 MiB memory, 4194304 PIDs, 1048576 open files |
@@ -220,14 +222,15 @@ Oversized requests return one of three shapes:
 
 - Machine routes, including enrollment, return `413` with
   `{"error": "Request body too large", "max_bytes": <limit>}`.
-- A policy write over 300 KiB returns `413` with `{"error": "Request body too large"}`. It has no
-  `max_bytes` field.
+- A policy write over 300 KiB returns `413` with `{"error": "Request body too large"}`. This write
+  limit is below the application limit, and the response has no `max_bytes` field.
 - Other bodies over the application limit (`MANAGEMENT_MAX_BODY_BYTES`, default 2 MiB) return
   `413` with `{"error": "Payload Too Large", "message": ...}`.
 
-Audit events are pruned when the machine that wrote them uploads audit events again. At that point, WaddleAI
-deletes that machine's events whose `received_at` is older than `AI_SANDBOX_AUDIT_RETENTION_DAYS`
-days (default 30, maximum 3650). Events from a machine that never uploads again are not pruned.
+Audit events are pruned when the machine that wrote them uploads audit events again. At that point,
+WaddleAI deletes that machine's events whose `received_at` is older than
+`AI_SANDBOX_AUDIT_RETENTION_DAYS` days (default 30, maximum 3650). Events from a machine that never
+uploads audit events again are not pruned.
 
 ## Machine states
 
@@ -265,11 +268,111 @@ one. The module behaviour is as follows (it depends on the unreleased module):
 - At its next check-in, the module sees `410` and stops its running sandboxes.
 - It refuses new sandboxes until an administrator re-enrolls the machine or unenrolls it.
 
+Revoke machines **before** turning the `waddleai.ai_sandbox` flag off. While the flag is off, the
+revoke route returns `404`, and deleting a team that still has live machines returns `409`. To revoke
+while the flag is off, turn it on again first.
+
+Disabling an organization does not stop its machines. They keep syncing, and an unused enrollment
+token still enrolls. Revoke the organization's machines to stop them.
+
 To confirm that a sandbox has stopped before revoking, do the following in order:
 
 1. Request the stop.
 2. Wait until the sandbox list shows the sandbox as `stopped`.
 3. Revoke the machine.
+
+## Machine API contract
+
+These are the bodies the `penguin-ai-sandbox` module sends and receives. They are taken from the
+WaddleAI routes. Success responses use the envelope `{"status": "success", "data": ..., "meta": {...}}`.
+The enrollment and rotation responses carry the credential and send `Cache-Control: no-store`.
+
+A refused field returns `400` with `{"error": "Invalid request field", "field": "<name>"}`. The
+submitted value is never echoed.
+
+### Enroll
+
+`POST /api/v1/ai-sandbox/agent/enroll`, authenticated with the enrollment token as a bearer token.
+
+- Request: `name`, `platform` and `module_version`. Each is a non-empty string of at most 255
+  characters, with no control characters.
+- Response `201`: `data` holds `machine_id`, `credential` (shown once) and `expires_at` (90 days later).
+
+### Rotate
+
+`POST /api/v1/ai-sandbox/agent/credential/rotate`, authenticated with the current credential.
+
+- Response `200`: `data` holds `credential` (the new pending credential), `expires_at` and
+  `activate_by`. `activate_by` is the current credential's expiry, the deadline for first use of the
+  pending credential.
+- The old credential keeps working until the new one is first used. Then it stops at once.
+- If the response is lost, rotate again with the old credential. It is still current.
+- If an enroll response is lost, the token is spent. An administrator must issue a new token.
+
+### Sync
+
+`GET /api/v1/ai-sandbox/agent/sync`, authenticated with the credential. Send the `ETag` value in
+`If-None-Match`. An unchanged response is `304`.
+
+- Response `200`: `data` holds `policy` (full form, see above), `etag` (policy hash only),
+  `poll_interval_s` (300), `max_stale_s` (604800) and `stop_sandbox_ids` (sorted).
+- Error `500` with `{"error": "stored_policy_invalid"}` when a stored layer no longer parses.
+
+### Status
+
+`POST /api/v1/ai-sandbox/agent/status`. The body is a complete snapshot.
+
+- Request: `applied_etag` (`null` or 64 lowercase hexadecimal characters), `last_error` (`null` or
+  text) and `sandboxes`, a list of objects with `sandbox_id`, `agent`, `state` (`running` or
+  `stopped`) and `started_at`.
+- Refused, and the whole report is rejected: a bad `applied_etag`, `state` or `sandbox_id`; a
+  `started_at` without an offset or more than 24 hours ahead; a repeated `sandbox_id`; an empty or
+  over-long `agent`. The `400` names the first bad field.
+- Cleaned, and the report is accepted: `last_error` has each unsafe character replaced with `?`, and
+  is cut to 500 characters. Unsafe characters are control characters and invisible or bidirectional
+  formatting characters.
+- More than 200 sandboxes returns `413` with `{"error": "Too many sandboxes in one report"}`.
+- Response `200`: `data` holds `recorded`, the number of sandboxes stored.
+
+### Audit
+
+`POST /api/v1/ai-sandbox/agent/audit`.
+
+- Request: `events` and `dropped`. `dropped` is an integer from 0 to 2147483647. The machine counts
+  the events it discarded.
+- Each event needs the keys `event_id`, `occurred_at`, `sandbox_id`, `host`, `port`, `allowed` and
+  `reason`. `host` and `reason` may be `null`.
+- Refused, and the whole upload is rejected: `event_id` that is not a canonical lowercase UUID;
+  `occurred_at` without an offset or more than 24 hours ahead; a bad `sandbox_id`; `port` outside
+  1 to 65535; `allowed` that is not a boolean; and a missing key.
+- Cleaned, and the event is kept: `host` (up to 253 characters), `binary_path` (up to 1024), `matched_rule`
+  (up to 255) and `reason` (up to 500). Unsafe characters become `?`. Longer text is cut, and the last
+  character is an ellipsis. An empty value is stored as `null`.
+- More than 500 events returns `413` with `{"error": "Too many events in one upload"}`.
+- Response `200`: `data` holds `accepted` and `duplicates`. An event ID already stored is a duplicate,
+  so resending it is safe.
+
+### Machine behaviour per response
+
+The module, not the WaddleAI API, decides what to do with each answer. These are the module's rules.
+
+- `401`: re-enroll the machine.
+- `410`: stop running sandboxes and refuse new ones.
+- `503` (including `feature_disabled`) and `500` (`stored_policy_invalid`): keep the last good policy.
+  The offline limit keeps counting.
+- `409`: retry later.
+- `413`: split audit uploads only. A status report is never split.
+- `429`: wait for the `Retry-After` interval.
+
+### Endpoint and path rules
+
+- A connection may reach a private address only if every matching network entry allows it. WaddleAI
+  sends entries with `allow_private` set to `false` first. Keep that order.
+- Filesystem paths: `deny` always wins. Between `read_only` and `read_write`, the deepest matching
+  path wins. For the same path, `read_only` wins.
+- A scope that sets only `read_only` does not stop a lower scope from adding `read_write` below or
+  beside it. To set a read-only ceiling, also set `read_write` (`[]` is valid).
+- `/` does not cover `~/...` paths.
 
 ## Operator notes
 

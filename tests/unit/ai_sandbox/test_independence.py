@@ -6,12 +6,12 @@ source and fail on any import edge between the two:
 * the AST edge checks discover every sandbox file and every hooks file by path, so a new file
   under ``shared``, ``services`` or ``proxy`` is covered without editing a list;
 * the package check fails when a ``shared`` package ``__init__`` re-exports hook code;
-* a fresh interpreter imports the sandbox package and the MCP sandbox adapter and must load no
-  hook module.
+* a fresh interpreter imports every sandbox source module found by path and must load no hook
+  module.
 
 Accepted edge: ``models_sqlalchemy.py`` registers all ORM models, so ``api/v1/hooks.py`` loads
 ``models_ai_sandbox`` through it. The static checks do not follow that edge because
-``models_sqlalchemy`` is not a sandbox file, and the fresh-interpreter probe does not load it.
+``models_sqlalchemy`` is not a sandbox file.
 
 ``shared/mcp/adapters.py`` and ``shared/mcp/tools.py`` are not classified as either side (neither
 path has ``ai_sandbox`` or a hooks name), so the static checks do not read them. ``adapters.py``
@@ -214,8 +214,8 @@ def test_fresh_interpreter_loads_no_hook_module() -> None:
 
     The probe imports the sandbox package, the MCP sandbox adapter and every sandbox source file
     under services, including the ``api/v1/ai_sandbox_*`` route modules. The route modules are
-    imported through the application package, so the check covers any hook import that a
-    sandbox route reaches through a neutral helper. Parent-package initialisation loads no
+    imported through the application package, so the check covers any hook import that runs at
+    import time. Parent-package initialisation loads no
     hooks module today, so no baseline subtraction is needed. If a future change makes package
     initialisation load one, compare against a parent-package-only baseline instead.
     """
