@@ -15,7 +15,7 @@ import secrets
 import uuid
 
 #: Prefix of an enrollment token: ``wase_<secret>``.
-ENROLLMENT_TOKEN_PREFIX = "wase_"  # noqa: S105 -- a public prefix, not a secret
+ENROLLMENT_TOKEN_PREFIX = "wase_"  # noqa: S105  # nosec B105 - a public prefix, not a secret
 
 #: Prefix of a machine credential: ``wasm_<public_id>.<secret>``.
 MACHINE_CREDENTIAL_PREFIX = "wasm_"  # noqa: S105 -- a public prefix, not a secret
