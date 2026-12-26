@@ -18,6 +18,8 @@ deployable independently. An organisation can run either one, or both.
 - Either can be deployed without the other.
 - penguind is expected to run a blend of system-space and user-space components.
 - penguind ships with only its core framework modules. It pulls its config, then installs or removes modules to match.
+- gVisor was chosen over OpenShell and microVMs for flexibility, low overhead and few moving parts.
+- The default is host-proxied mode: the computer's own tools, mounted read-only, with no image to build.
 
 ## Goals
 
@@ -156,6 +158,21 @@ running ones continue. An enrolled machine never falls back to unmanaged mode.
 - Merged AM28 docs place coding-agent sandboxes on Kata; they need the change drafted in
   `docs/am28-kata-sandbox-v05`.
 
+## Host tools and version managers
+
+- Image mode is optional. A new daemon, manifest section or image step needs a reason that host-proxied mode cannot meet.
+- Egress rules match the real executable path. rustup, nvm and pyenv run tools from versioned folders, so a rule for the
+  launcher (`~/.cargo/bin/cargo`) does not match the program that connects.
+- At launch, the module finds installed versions under the read-only mount and adds their paths to rules that already
+  allow that program. Nobody lists versions by hand, and no host or new program is added, so this does not widen a
+  managed policy.
+- The tool's home variable (`RUSTUP_HOME`) points at the mount, unless policy, a pass-through or the user sets it.
+- A path the sandbox can write to is never trusted. The prototype does not check later read-write mounts or a workdir
+  that covers a trusted folder; stage 3 must refuse them or drop the affected paths.
+- New versions are installed on the computer, not in the sandbox. Two computers can therefore differ; image mode is the
+  answer where they must match.
+- rustup support is prototyped in `experiments`, branch `feature/rustup-host-mode`. nvm and pyenv are stage 3 work.
+
 ## Stages
 
 1. **WaddleAI:** data model, API, OpenAPI, enrollment, web page, CLI and MCP tools. Base `release/v0.5.X`.
@@ -171,6 +188,8 @@ Each stage has its own plan and PR. The prototype keeps working until stage 3 is
 - A local overlay that tries to widen a managed policy is rejected with a clear message.
 - A policy change in WaddleAI reaches an enrolled machine and its live sandboxes within one poll interval.
 - Audit events survive a restart of penguind and of the user component.
+- With only the default policy, `cargo` started through rustup reaches crates.io, and a copy placed under `/root` does not.
+- A trusted tool folder that is also mounted read-write is not trusted.
 - A machine credential cannot read another machine's data or call any other WaddleAI API.
 
 ## Left to the builder
