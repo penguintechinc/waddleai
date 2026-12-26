@@ -301,24 +301,29 @@ administrator or resource-manager login (`waddleai login`).
 
 | Command | Route |
 |---|---|
-| `policy list` | `GET /policies` |
+| `policy list [--page N] [--limit N]` | `GET /policies` |
 | `policy set --scope global\|org\|team [--org ID] [--team ID] --file PATH [--expected-revision N]` | `PUT /policies` |
 | `policy delete ID --expected-revision N` | `DELETE /policies/{id}` |
-| `policy history ID` | `GET /policies/{id}/revisions` |
+| `policy history ID [--page N] [--limit N]` | `GET /policies/{id}/revisions` |
 | `policy effective [--org ID] [--team ID]` | `GET /policies/effective` |
-| `machine list` / `machine revoke ID` | `GET /machines` / `POST /machines/{id}/revoke` |
+| `machine list [--page N] [--limit N]` / `machine revoke ID` | `GET /machines` / `POST /machines/{id}/revoke` |
 | `token create --label L [--team ID] [--expires-in-hours N] [--org ID]` | `POST /enrollment-tokens` |
-| `token list` / `token revoke ID` | `GET` / `DELETE /enrollment-tokens/{id}` |
-| `sandbox list` / `sandbox stop MACHINE_ID SANDBOX_ID` | `GET /sandboxes` / `POST .../stop` |
-| `audit [--machine ID] [--allowed BOOL] [--since T] [--until T]` | `GET /audit` |
+| `token list [--page N] [--limit N]` / `token revoke ID` | `GET /enrollment-tokens` / `DELETE /enrollment-tokens/{id}` |
+| `sandbox list [--page N] [--limit N]` / `sandbox stop MACHINE_ID SANDBOX_ID` | `GET /sandboxes` / `POST .../stop` |
+| `audit [--machine ID] [--allowed BOOL] [--since T] [--until T] [--page N] [--limit N]` | `GET /audit` |
 
 - `policy set --file -` reads the policy document from standard input.
 - Updates and deletes need the revision you are replacing. Pass `--expected-revision`, as
   described under Policy routes and revisions. A stale value returns `409`.
-- Administrators pass `--org` for `token create` and `policy effective`. Other roles leave it out.
+- Administrators pass `--org` for `token create`, `policy effective`, and `policy set --scope org`
+  or `--scope team`. Other roles leave it out.
+- List commands accept `--page` (from 1) and `--limit` (from 1 to 1000, server default 100). When
+  you omit them, the server's first page is returned.
 - `token create` prints the enrollment token to standard output, once. Notes, such as the token ID
   and its expiry, go to standard error. Store the token then, since it cannot be shown again.
-- A `400` error names the field that was refused.
+- A `400` error names the field that was refused when the problem is one field. Other `400` errors
+  do not name a field.
+- An ID that is empty or is `.` or `..` is refused before any request is sent.
 
 ## Operator notes
 

@@ -6,7 +6,7 @@
 
 use std::io::Read;
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
 use crate::api_client::ApiClient;
@@ -52,7 +52,33 @@ pub enum AiSandboxCommand {
         /// Events before this time (ISO 8601).
         #[arg(long)]
         until: Option<String>,
+        #[command(flatten)]
+        paging: Paging,
     },
+}
+
+/// Page and page size for a list command. Omitted values leave the server default in place.
+#[derive(Debug, Default, Clone, Copy, Args)]
+pub struct Paging {
+    /// Page to fetch, starting at 1. Omit for the first page.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    pub page: Option<i64>,
+    /// Rows per page, from 1 to 1000. Omit for the server default (100).
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..=1000))]
+    pub limit: Option<i64>,
+}
+
+impl Paging {
+    fn query(self) -> Vec<(&'static str, String)> {
+        let mut q = Vec::new();
+        if let Some(p) = self.page {
+            q.push(("page", p.to_string()));
+        }
+        if let Some(l) = self.limit {
+            q.push(("limit", l.to_string()));
+        }
+        q
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -75,7 +101,10 @@ impl PolicyScope {
 #[derive(Debug, Subcommand)]
 pub enum PolicyCommand {
     /// List the policies you may read.
-    List,
+    List {
+        #[command(flatten)]
+        paging: Paging,
+    },
     /// Create or update the policy at one scope from a JSON file ("-" reads stdin).
     Set {
         #[arg(long, value_enum)]
@@ -101,7 +130,11 @@ pub enum PolicyCommand {
         expected_revision: i64,
     },
     /// Show a policy's revision history, newest first.
-    History { id: i64 },
+    History {
+        id: i64,
+        #[command(flatten)]
+        paging: Paging,
+    },
     /// Show the merged policy for an organization, optionally narrowed to a team.
     Effective {
         /// Organization ID (required for administrators).
@@ -116,7 +149,10 @@ pub enum PolicyCommand {
 #[derive(Debug, Subcommand)]
 pub enum MachineCommand {
     /// List machines.
-    List,
+    List {
+        #[command(flatten)]
+        paging: Paging,
+    },
     /// Revoke a machine. Its credentials stop working at once.
     Revoke {
         /// Machine ID (UUID).
@@ -128,6 +164,7 @@ pub enum MachineCommand {
 pub enum TokenCommand {
     /// Create a single-use enrollment token. The token is printed once, to stdout.
     Create {
+        /// Label for the token, so you can recognise it later in `token list`.
         #[arg(long)]
         label: String,
         /// Team the enrolled machine joins.
@@ -141,7 +178,10 @@ pub enum TokenCommand {
         org: Option<i64>,
     },
     /// List enrollment tokens. Tokens themselves are never shown again.
-    List,
+    List {
+        #[command(flatten)]
+        paging: Paging,
+    },
     /// Revoke an enrollment token.
     Revoke { id: i64 },
 }
@@ -149,7 +189,10 @@ pub enum TokenCommand {
 #[derive(Debug, Subcommand)]
 pub enum SandboxCommand {
     /// List sandboxes.
-    List,
+    List {
+        #[command(flatten)]
+        paging: Paging,
+    },
     /// Ask a machine to stop one running sandbox. The machine acts at its next sync.
     Stop {
         /// Machine ID (UUID).
@@ -186,17 +229,34 @@ fn encode_segment(raw: &str) -> String {
     out
 }
 
-/// Reads a policy document from a file, or from stdin when `file` is "-".
-fn read_document(file: &str) -> Result<Value> {
+/// Encodes an ID taken from the command line for use as one path segment. An empty ID, or a
+/// dot segment, would change the route, so it is refused before any request is sent.
+fn path_id(raw: &str, what: &str) -> Result<String> {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return Err(CliError::InvalidInput(format!(
+            "{what} must be an ID, not empty, \".\" or \"..\""
+        )));
+    }
+    Ok(encode_segment(raw))
+}
+
+/// Parses a policy document read from `file`, or from `stdin` when `file` is "-". Parse errors
+/// never echo the document's content.
+fn read_source(file: &str, stdin: &mut dyn Read) -> Result<Value> {
     let raw = if file == "-" {
         let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
+        stdin.read_to_string(&mut buf)?;
         buf
     } else {
-        std::fs::read_to_string(file)?
+        std::fs::read_to_string(file)
+            .map_err(|e| CliError::InvalidInput(format!("cannot read policy file {file}: {e}")))?
     };
     serde_json::from_str(&raw)
         .map_err(|e| CliError::InvalidInput(format!("policy document is not valid JSON: {e}")))
+}
+
+fn read_document(file: &str) -> Result<Value> {
+    read_source(file, &mut std::io::stdin())
 }
 
 pub async fn run(api: &ApiClient, action: AiSandboxCommand) -> Result<()> {
@@ -214,23 +274,29 @@ pub async fn execute(api: &ApiClient, action: AiSandboxCommand) -> Result<Render
     match action {
         AiSandboxCommand::Policy { action } => policy(api, action).await,
         AiSandboxCommand::Machine { action } => match action {
-            MachineCommand::List => json_out(&api.get_json(&format!("{BASE}/machines")).await?),
+            MachineCommand::List { paging } => json_out(
+                &api.get_json_query(&format!("{BASE}/machines"), &paging.query())
+                    .await?,
+            ),
             MachineCommand::Revoke { id } => {
-                let path = format!("{BASE}/machines/{}/revoke", encode_segment(&id));
+                let path = format!("{BASE}/machines/{}/revoke", path_id(&id, "machine ID")?);
                 json_out(&api.post_json_empty(&path).await?)
             }
         },
         AiSandboxCommand::Token { action } => token(api, action).await,
         AiSandboxCommand::Sandbox { action } => match action {
-            SandboxCommand::List => json_out(&api.get_json(&format!("{BASE}/sandboxes")).await?),
+            SandboxCommand::List { paging } => json_out(
+                &api.get_json_query(&format!("{BASE}/sandboxes"), &paging.query())
+                    .await?,
+            ),
             SandboxCommand::Stop {
                 machine_id,
                 sandbox_id,
             } => {
                 let path = format!(
                     "{BASE}/machines/{}/sandboxes/{}/stop",
-                    encode_segment(&machine_id),
-                    encode_segment(&sandbox_id)
+                    path_id(&machine_id, "machine ID")?,
+                    path_id(&sandbox_id, "sandbox ID")?
                 );
                 json_out(&api.post_json_empty(&path).await?)
             }
@@ -240,8 +306,9 @@ pub async fn execute(api: &ApiClient, action: AiSandboxCommand) -> Result<Render
             allowed,
             since,
             until,
+            paging,
         } => {
-            let mut q = Vec::new();
+            let mut q = paging.query();
             if let Some(v) = machine {
                 q.push(("machine_id", v));
             }
@@ -261,7 +328,10 @@ pub async fn execute(api: &ApiClient, action: AiSandboxCommand) -> Result<Render
 
 async fn policy(api: &ApiClient, action: PolicyCommand) -> Result<Rendered> {
     match action {
-        PolicyCommand::List => json_out(&api.get_json(&format!("{BASE}/policies")).await?),
+        PolicyCommand::List { paging } => json_out(
+            &api.get_json_query(&format!("{BASE}/policies"), &paging.query())
+                .await?,
+        ),
         PolicyCommand::Set {
             scope,
             org,
@@ -294,8 +364,8 @@ async fn policy(api: &ApiClient, action: PolicyCommand) -> Result<Rendered> {
             let q = [("expected_revision", expected_revision.to_string())];
             json_out(&api.delete_json_query(&path, &q).await?)
         }
-        PolicyCommand::History { id } => json_out(
-            &api.get_json(&format!("{BASE}/policies/{id}/revisions"))
+        PolicyCommand::History { id, paging } => json_out(
+            &api.get_json_query(&format!("{BASE}/policies/{id}/revisions"), &paging.query())
                 .await?,
         ),
         PolicyCommand::Effective { org, team } => {
@@ -355,7 +425,10 @@ async fn token(api: &ApiClient, action: TokenCommand) -> Result<Rendered> {
                 )),
             })
         }
-        TokenCommand::List => json_out(&api.get_json(&format!("{BASE}/enrollment-tokens")).await?),
+        TokenCommand::List { paging } => json_out(
+            &api.get_json_query(&format!("{BASE}/enrollment-tokens"), &paging.query())
+                .await?,
+        ),
         TokenCommand::Revoke { id } => json_out(
             &api.delete_json(&format!("{BASE}/enrollment-tokens/{id}"))
                 .await?,
@@ -364,339 +437,5 @@ async fn token(api: &ApiClient, action: TokenCommand) -> Result<Rendered> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use wiremock::matchers::{body_json, method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    fn client(server: &MockServer) -> ApiClient {
-        ApiClient::new(server.uri(), Some("at-test".into())).expect("client")
-    }
-
-    async fn reply(server: &MockServer, m: &str, p: &str, body: Value) {
-        Mock::given(method(m))
-            .and(path(p))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(server)
-            .await;
-    }
-
-    fn temp_file(name: &str, contents: &str) -> String {
-        let file = std::env::temp_dir().join(format!(
-            "waddleai-ai-sandbox-{name}-{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&file, contents).expect("write temp file");
-        file.to_string_lossy().into_owned()
-    }
-
-    const MACHINE: &str = "8f14e45f-ceea-4b6e-9f5e-0c2a7d9e1b2c";
-
-    #[tokio::test]
-    async fn policy_list_gets_the_policies() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "GET",
-            "/api/v1/ai-sandbox/policies",
-            json!({"data": []}),
-        )
-        .await;
-        let out = execute(
-            &client(&server),
-            AiSandboxCommand::Policy {
-                action: PolicyCommand::List,
-            },
-        )
-        .await
-        .expect("list");
-        assert!(out.stdout.contains("\"data\""));
-    }
-
-    #[tokio::test]
-    async fn policy_set_puts_the_file_document_with_scope_and_expected_revision() {
-        let server = MockServer::start().await;
-        let file = temp_file("set", r#"{"version":1,"env":{"pass_through":[]}}"#);
-        Mock::given(method("PUT"))
-            .and(path("/api/v1/ai-sandbox/policies"))
-            .and(body_json(json!({
-                "scope_type": "org",
-                "document": {"version": 1, "env": {"pass_through": []}},
-                "organization_id": 3,
-                "expected_revision": 2
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let cmd = AiSandboxCommand::Policy {
-            action: PolicyCommand::Set {
-                scope: PolicyScope::Org,
-                org: Some(3),
-                team: None,
-                file: file.clone(),
-                expected_revision: Some(2),
-            },
-        };
-        execute(&client(&server), cmd).await.expect("set");
-        let _ = std::fs::remove_file(file);
-    }
-
-    #[tokio::test]
-    async fn policy_delete_sends_expected_revision_as_a_query_parameter() {
-        let server = MockServer::start().await;
-        Mock::given(method("DELETE"))
-            .and(path("/api/v1/ai-sandbox/policies/7"))
-            .and(query_param("expected_revision", "4"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": 7}})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let cmd = AiSandboxCommand::Policy {
-            action: PolicyCommand::Delete {
-                id: 7,
-                expected_revision: 4,
-            },
-        };
-        execute(&client(&server), cmd).await.expect("delete");
-    }
-
-    #[tokio::test]
-    async fn policy_history_gets_the_revisions() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "GET",
-            "/api/v1/ai-sandbox/policies/7/revisions",
-            json!({"data": []}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Policy {
-            action: PolicyCommand::History { id: 7 },
-        };
-        execute(&client(&server), cmd).await.expect("history");
-    }
-
-    #[tokio::test]
-    async fn policy_effective_sends_org_and_team() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/ai-sandbox/policies/effective"))
-            .and(query_param("organization_id", "3"))
-            .and(query_param("team_id", "9"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let cmd = AiSandboxCommand::Policy {
-            action: PolicyCommand::Effective {
-                org: Some(3),
-                team: Some(9),
-            },
-        };
-        execute(&client(&server), cmd).await.expect("effective");
-    }
-
-    #[tokio::test]
-    async fn machine_list_gets_the_machines() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "GET",
-            "/api/v1/ai-sandbox/machines",
-            json!({"data": []}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Machine {
-            action: MachineCommand::List,
-        };
-        execute(&client(&server), cmd).await.expect("machine list");
-    }
-
-    #[tokio::test]
-    async fn machine_revoke_posts_to_the_revoke_route() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "POST",
-            &format!("/api/v1/ai-sandbox/machines/{MACHINE}/revoke"),
-            json!({"data": {"status": "revoked"}}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Machine {
-            action: MachineCommand::Revoke { id: MACHINE.into() },
-        };
-        execute(&client(&server), cmd)
-            .await
-            .expect("machine revoke");
-    }
-
-    #[tokio::test]
-    async fn token_create_posts_the_body_and_prints_the_token_once_to_stdout() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/ai-sandbox/enrollment-tokens"))
-            .and(body_json(json!({
-                "label": "laptop",
-                "expires_in_hours": 24,
-                "organization_id": 3
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                "status": "success",
-                "data": {"id": 5, "expires_at": "2026-12-27T00:00:00", "token": "wase_SECRETVALUE"},
-                "meta": {}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let cmd = AiSandboxCommand::Token {
-            action: TokenCommand::Create {
-                label: "laptop".into(),
-                team: None,
-                expires_in_hours: Some(24),
-                org: Some(3),
-            },
-        };
-        let out = execute(&client(&server), cmd).await.expect("token create");
-        assert_eq!(out.stdout, "wase_SECRETVALUE");
-        assert_eq!(out.stdout.matches("wase_SECRETVALUE").count(), 1);
-        let note = out.note.expect("a note on stderr");
-        assert!(
-            !note.contains("wase_"),
-            "the note must never carry the token"
-        );
-        assert!(note.contains('5'));
-    }
-
-    #[tokio::test]
-    async fn token_list_gets_the_tokens() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "GET",
-            "/api/v1/ai-sandbox/enrollment-tokens",
-            json!({"data": []}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Token {
-            action: TokenCommand::List,
-        };
-        execute(&client(&server), cmd).await.expect("token list");
-    }
-
-    #[tokio::test]
-    async fn token_revoke_deletes_the_token() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "DELETE",
-            "/api/v1/ai-sandbox/enrollment-tokens/5",
-            json!({"data": {"id": 5, "status": "revoked"}}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Token {
-            action: TokenCommand::Revoke { id: 5 },
-        };
-        execute(&client(&server), cmd).await.expect("token revoke");
-    }
-
-    #[tokio::test]
-    async fn sandbox_list_gets_the_sandboxes() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "GET",
-            "/api/v1/ai-sandbox/sandboxes",
-            json!({"data": []}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Sandbox {
-            action: SandboxCommand::List,
-        };
-        execute(&client(&server), cmd).await.expect("sandbox list");
-    }
-
-    #[tokio::test]
-    async fn sandbox_stop_posts_to_the_stop_route() {
-        let server = MockServer::start().await;
-        reply(
-            &server,
-            "POST",
-            &format!("/api/v1/ai-sandbox/machines/{MACHINE}/sandboxes/sb-1/stop"),
-            json!({"data": {"status": "stop_requested"}}),
-        )
-        .await;
-        let cmd = AiSandboxCommand::Sandbox {
-            action: SandboxCommand::Stop {
-                machine_id: MACHINE.into(),
-                sandbox_id: "sb-1".into(),
-            },
-        };
-        execute(&client(&server), cmd).await.expect("sandbox stop");
-    }
-
-    #[tokio::test]
-    async fn audit_sends_the_filters_as_query_parameters() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/ai-sandbox/audit"))
-            .and(query_param("machine_id", MACHINE))
-            .and(query_param("allowed", "false"))
-            .and(query_param("since", "2026-12-01T00:00:00Z"))
-            .and(query_param("until", "2026-12-26T00:00:00Z"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let cmd = AiSandboxCommand::Audit {
-            machine: Some(MACHINE.into()),
-            allowed: Some(false),
-            since: Some("2026-12-01T00:00:00Z".into()),
-            until: Some("2026-12-26T00:00:00Z".into()),
-        };
-        execute(&client(&server), cmd).await.expect("audit");
-    }
-
-    #[tokio::test]
-    async fn set_reports_field_from_400() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/api/v1/ai-sandbox/policies"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-                "error": "Invalid policy document",
-                "field": "network.endpoints[0].port"
-            })))
-            .mount(&server)
-            .await;
-        let file = temp_file("bad", "{}");
-        let cmd = AiSandboxCommand::Policy {
-            action: PolicyCommand::Set {
-                scope: PolicyScope::Global,
-                org: None,
-                team: None,
-                file: file.clone(),
-                expected_revision: None,
-            },
-        };
-        let err = execute(&client(&server), cmd)
-            .await
-            .expect_err("400 is an error");
-        let _ = std::fs::remove_file(file);
-        match err {
-            CliError::Api { status, message } => {
-                assert_eq!(status, 400);
-                assert!(message.contains("Invalid policy document"), "{message}");
-                assert!(message.contains("network.endpoints[0].port"), "{message}");
-            }
-            other => panic!("expected an API error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn path_segments_are_percent_encoded() {
-        assert_eq!(encode_segment("a b/c?d"), "a%20b%2Fc%3Fd");
-        assert_eq!(encode_segment("sb-1._~"), "sb-1._~");
-    }
-}
+#[path = "ai_sandbox_tests.rs"]
+mod tests;
