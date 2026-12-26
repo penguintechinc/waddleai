@@ -7,6 +7,7 @@
 //! integration tests can drive commands without spawning a subprocess
 //! where that's more convenient than an end-to-end binary test.
 
+pub mod ai_sandbox;
 pub mod api_client;
 pub mod auth;
 pub mod browser;
