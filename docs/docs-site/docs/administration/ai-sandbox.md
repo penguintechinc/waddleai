@@ -227,7 +227,8 @@ Audit event IDs are deduplicated, so resending an accepted event is safe.
 Oversized requests return one of three shapes:
 
 - Machine routes, including enrollment, return `413` with
-  `{"error": "Request body too large", "max_bytes": <limit>}`.
+  `{"error": "Request body too large", "max_bytes": <limit>}`. Enrollment with a token that cannot
+  be used returns `401` instead, without reading the body.
 - A policy write over 300 KiB returns `413` with `{"error": "Request body too large"}` and no
   `max_bytes` field. Bodies above the application limit get the `413` described in the bullets below.
 - Other bodies over the application limit (`MANAGEMENT_MAX_BODY_BYTES`, default 2 MiB) return
@@ -292,6 +293,32 @@ To confirm that a sandbox has stopped before revoking, do the following in order
 The request and response bodies the `penguin-ai-sandbox` module uses, the time formats, the policy
 document that machines receive, and what the module does for each status code are on a separate
 page: [AI Sandbox machine API](ai-sandbox-machine-api.md).
+
+## Command-line interface
+
+The `waddleai ai-sandbox` commands wrap the administrator routes above. They need an
+administrator or resource-manager login (`waddleai login`).
+
+| Command | Route |
+|---|---|
+| `policy list` | `GET /policies` |
+| `policy set --scope global\|org\|team [--org ID] [--team ID] --file PATH [--expected-revision N]` | `PUT /policies` |
+| `policy delete ID --expected-revision N` | `DELETE /policies/{id}` |
+| `policy history ID` | `GET /policies/{id}/revisions` |
+| `policy effective [--org ID] [--team ID]` | `GET /policies/effective` |
+| `machine list` / `machine revoke ID` | `GET /machines` / `POST /machines/{id}/revoke` |
+| `token create --label L [--team ID] [--expires-in-hours N] [--org ID]` | `POST /enrollment-tokens` |
+| `token list` / `token revoke ID` | `GET` / `DELETE /enrollment-tokens/{id}` |
+| `sandbox list` / `sandbox stop MACHINE_ID SANDBOX_ID` | `GET /sandboxes` / `POST .../stop` |
+| `audit [--machine ID] [--allowed BOOL] [--since T] [--until T]` | `GET /audit` |
+
+- `policy set --file -` reads the policy document from standard input.
+- Updates and deletes need the revision you are replacing. Pass `--expected-revision`, as
+  described under Policy routes and revisions. A stale value returns `409`.
+- Administrators pass `--org` for `token create` and `policy effective`. Other roles leave it out.
+- `token create` prints the enrollment token to standard output, once. Notes, such as the token ID
+  and its expiry, go to standard error. Store the token then, since it cannot be shown again.
+- A `400` error names the field that was refused.
 
 ## Operator notes
 

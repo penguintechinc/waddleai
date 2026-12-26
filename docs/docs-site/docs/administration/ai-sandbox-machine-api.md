@@ -163,7 +163,7 @@ What each key means:
   - `last_error` may be omitted or `null`, or it may be text. Omitting it stores `null`.
   - `sandboxes` is a list of objects with `sandbox_id`, `agent`, `state` (`running` or `stopped`)
     and `started_at`. All four keys are required in each item. `sandbox_id` matches
-    `[a-z0-9][a-z0-9._-]{0,127}`.
+    `[a-z0-9][a-z0-9._-]{0,127}`. `agent` is 1 to 255 characters.
 - Refused, and the whole report is rejected: a non-string `applied_etag` or `last_error`; a bad
   `applied_etag`, `state` or `sandbox_id`; a `started_at` without an offset or more than 24 hours
   ahead; a repeated `sandbox_id`; an `agent` that is empty, over-long or has unsafe characters; a
@@ -207,7 +207,7 @@ The module decides what to do with each answer. These are the module's rules.
 |---|---|---|
 | `400` `Invalid request field` with `field` | The named field is wrong, or the body is not a JSON object (then `field` is `body`). The whole request was refused. | Do not resend the same body. Fix the field, or report the bug. |
 | `401` `Invalid enrollment token` | The enrollment token is unknown, used, expired or revoked. | Do not retry that token. An administrator must issue a new one. |
-| `401` `Invalid machine credential` | The credential is unknown, superseded or expired. | Re-enroll the machine. |
+| `401` `Invalid machine credential` | The credential is unknown, superseded or expired. | If a newer credential from a rotation is stored, use it. Otherwise re-enroll the machine. |
 | `409` `Team is no longer available for enrollment` | The token's team no longer exists in its organisation. | Permanent. Do not retry. An administrator must issue a new token without that team. |
 | `409` `Request conflicts with stored state; retry` | A transient database conflict. | Retry later. |
 | `410` `Machine revoked` | The machine has been revoked. | Stop running sandboxes and refuse new ones until an administrator re-enrolls or unenrolls the machine. |
@@ -234,10 +234,11 @@ The module decides what to do with each answer. These are the module's rules.
 - "Private" means every address that is not globally routable. A connection to one is refused unless
   the rule above allows it:
   - IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16 (includes cloud metadata),
-    172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
-    203.0.113.0/24, and 224.0.0.0 and above (multicast and reserved).
-  - IPv6: `::`, `::1`, fc00::/7, fe80::/10, ff00::/8, and any IPv4-mapped or IPv4-compatible address
-    whose IPv4 part is in the list above.
+    172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15,
+    198.51.100.0/24, 203.0.113.0/24, and 224.0.0.0 and above (multicast and reserved).
+  - IPv6: `::`, `::1`, fc00::/7, fe80::/10, fec0::/10, ff00::/8, 100::/64, 2001::/23, 2001:db8::/32,
+    2002::/16, 3fff::/20, 64:ff9b:1::/48, and any IPv4-mapped or IPv4-compatible address whose IPv4
+    part is in the list above. 64:ff9b::/96 is private when its IPv4 part is in the list above.
   Check the address that the host name resolves to and connect to that same address, so that a later
   DNS answer cannot change the result.
 - A scope that sets only `read_only` does not stop a lower scope from adding `read_write` below or

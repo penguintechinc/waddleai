@@ -353,6 +353,8 @@ def require_machine(f: Any) -> Any:
 def _token_claimable(database: Any, token_hash: str, now: datetime) -> bool:
     """Read-only: True when the stored token is unused, unrevoked and not yet expired.
 
+    It decides whether the body is read at all.
+
     Mirrors the WHERE clause of ``_claim_and_enroll``. It only decides which answer a bad body
     gets, so a race with a concurrent claim is harmless: the claim itself still decides.
     """

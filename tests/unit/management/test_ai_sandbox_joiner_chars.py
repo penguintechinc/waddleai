@@ -126,3 +126,13 @@ async def test_enroll_name_of_only_joiners_is_refused(
     resp = await _enroll(real_db_client, token, name="\u200c\u200d")
     assert resp.status_code == 400
     assert (await resp.get_json())["field"] == "name"
+
+
+BLANK_WITH_JOINERS = ["\u200c \u200d", "\u200d\t\u200c", " \u200c \u200c "]
+
+
+@pytest.mark.parametrize("text", BLANK_WITH_JOINERS)
+def test_joiners_with_only_spaces_are_refused_as_blank(text: str) -> None:
+    """A value made only of joiners and whitespace is blank, so a required text field refuses it."""
+    with pytest.raises(BadFieldError):
+        strict_text("name", text, 255)

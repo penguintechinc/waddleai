@@ -298,7 +298,7 @@ def strict_text(name: str, value: object, max_len: int) -> str:
         raise BadFieldError(name)
     trimmed = value.strip()
     if (
-        not trimmed.strip("\u200c\u200d")
+        not trimmed.replace("\u200c", "").replace("\u200d", "").strip()
         or len(trimmed) > max_len
         or UNSAFE_CHARS_RE.search(trimmed)
     ):
