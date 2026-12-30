@@ -1593,6 +1593,7 @@ jobs:
         df -h / /mnt
 
     - name: Trivy vulnerability gate
+      id: trivy_push
       if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       env:
@@ -1602,7 +1603,8 @@ jobs:
         TRIVY_SECRET_CONFIG: images/vllm-ray-trivy-secret.yaml
       with:
         image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/vllm-ray-${{ matrix.image }}@${{ steps.build.outputs.digest }}
-        format: 'table'
+        format: 'json'
+        output: 'trivy-results-vllm-ray-${{ matrix.image }}-push.json'
         severity: 'HIGH,CRITICAL'
         ignore-unfixed: true
         exit-code: '1'
@@ -1612,22 +1614,43 @@ jobs:
         timeout: '45m'
         trivyignores: images/vllm-ray-trivyignore.yaml
 
+    # The gate writes JSON; this prints every finding to the log (secrets: rule and path only) and fails
+    # if the file is missing or malformed. Runs only when the gate actually ran.
+    - name: Print Trivy results (push gate)
+      if: ${{ always() && (steps.trivy_push.outcome == 'success' || steps.trivy_push.outcome == 'failure') }}
+      run: python3 scripts/trivy_findings.py render trivy-results-vllm-ray-${{ matrix.image }}-push.json
+
+    # Only when the push gate failed: one ::error annotation per group of findings (max 10 per step).
+    - name: Annotate Trivy findings (push gate)
+      if: ${{ failure() && steps.trivy_push.outcome == 'failure' }}
+      run: python3 scripts/trivy_findings.py annotate trivy-results-vllm-ray-${{ matrix.image }}-push.json
+
     # Same gate on the locally built image so a PR proves the scan passes before merge. ROCm is built
     # cacheonly on PRs (no image in the daemon), so it is only gated after push, above.
     - name: Trivy vulnerability gate (PR, loaded image)
+      id: trivy_pr
       if: ${{ !(github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true') && matrix.image != 'rocm' }}
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       env:
         TRIVY_SECRET_CONFIG: images/vllm-ray-trivy-secret.yaml
       with:
         image-ref: ${{ steps.meta.outputs.tags }}
-        format: 'table'
+        format: 'json'
+        output: 'trivy-results-vllm-ray-${{ matrix.image }}-pr.json'
         severity: 'HIGH,CRITICAL'
         ignore-unfixed: true
         exit-code: '1'
         version: 'v0.69.3'
         timeout: '45m'
         trivyignores: images/vllm-ray-trivyignore.yaml
+
+    - name: Print Trivy results (PR gate)
+      if: ${{ always() && (steps.trivy_pr.outcome == 'success' || steps.trivy_pr.outcome == 'failure') }}
+      run: python3 scripts/trivy_findings.py render trivy-results-vllm-ray-${{ matrix.image }}-pr.json
+
+    - name: Annotate Trivy findings (PR gate)
+      if: ${{ failure() && steps.trivy_pr.outcome == 'failure' }}
+      run: python3 scripts/trivy_findings.py annotate trivy-results-vllm-ray-${{ matrix.image }}-pr.json
 
     - name: Promote floating tag (post-gate)
       if: github.event_name != 'pull_request' && needs.determine-tier.outputs.push == 'true'
