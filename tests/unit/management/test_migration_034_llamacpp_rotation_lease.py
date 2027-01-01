@@ -28,11 +28,11 @@ def _cols(engine) -> set[str]:
     return {c["name"] for c in sa.inspect(engine).get_columns("llamacpp_deployments")}
 
 
-def test_chain_034_follows_033_and_is_head() -> None:
-    """034 revises 033 and is the single head."""
+def test_chain_034_follows_033_and_035_is_head() -> None:
+    """034 revises 033; the chain's single head is now 035 (see test_migration_035)."""
     script = ScriptDirectory.from_config(_cfg("sqlite://"))
     assert script.get_revision(REV).down_revision == PREV
-    assert script.get_heads() == [REV]
+    assert script.get_heads() == ["035_ai_sandbox"]
 
 
 def test_upgrade_downgrade_and_guards(tmp_path, monkeypatch) -> None:

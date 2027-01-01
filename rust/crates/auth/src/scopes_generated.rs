@@ -2,6 +2,10 @@
 // Drift is gated by `gen-rbac-scopes.py --check` in CI.
 
 pub(crate) const ROLE_ADMIN: &[&str] = &[
+    "ai_sandbox:admin",
+    "ai_sandbox:read",
+    "ai_sandbox_machine:write",
+    "ai_sandbox_policy:write",
     "analytics:read",
     "analytics:security",
     "analytics:system",
@@ -79,6 +83,9 @@ pub(crate) const ROLE_ADMIN: &[&str] = &[
 ];
 
 pub(crate) const ROLE_RESOURCE_MANAGER: &[&str] = &[
+    "ai_sandbox:read",
+    "ai_sandbox_machine:write",
+    "ai_sandbox_policy:write",
     "analytics:read",
     "apikey:create",
     "apikey:read",

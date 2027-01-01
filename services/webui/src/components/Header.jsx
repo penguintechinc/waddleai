@@ -32,6 +32,7 @@ function Header() {
           <Link to="/routing" className="nav-link">Routing</Link>
           <Link to="/memory" className="nav-link">Memory</Link>
           <Link to="/hooks" className="nav-link">Agent Hooks</Link>
+          <Link to="/ai-sandbox" className="nav-link">AI Sandbox</Link>
           <Link to="/integrations" className="nav-link">Integrations</Link>
           <Link to="/users" className="nav-link">Users</Link>
           <Link to="/orgs" className="nav-link">Orgs &amp; Teams</Link>

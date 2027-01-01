@@ -81,16 +81,17 @@ class RateLimiterConfig:
             raise ValueError("window_seconds must be greater than 0")
 
     @classmethod
-    def from_env(cls) -> RateLimiterConfig:
-        """Build a config from ``AUTH_RATE_LIMIT_*`` environment variables.
+    def from_env(cls, prefix: str = "AUTH_RATE_LIMIT") -> RateLimiterConfig:
+        """Build a config from ``<prefix>_*`` environment variables.
 
-        Any variable that is unset, non-numeric, or non-positive falls back
-        to the safe default rather than disabling the control.
+        The prefix defaults to ``AUTH_RATE_LIMIT``. Any variable that is unset,
+        non-numeric, or non-positive falls back to the safe default rather than
+        disabling the control.
         """
         return cls(
-            max_requests=_positive_int("AUTH_RATE_LIMIT_MAX_REQUESTS", 10),
-            window_seconds=_positive_int("AUTH_RATE_LIMIT_WINDOW_SECONDS", 60),
-            enabled=os.getenv("AUTH_RATE_LIMIT_ENABLED", "true").strip().lower()
+            max_requests=_positive_int(f"{prefix}_MAX_REQUESTS", 10),
+            window_seconds=_positive_int(f"{prefix}_WINDOW_SECONDS", 60),
+            enabled=os.getenv(f"{prefix}_ENABLED", "true").strip().lower()
             not in {"0", "false", "no", "off"},
         )
 
@@ -241,3 +242,30 @@ def reset_auth_rate_limiter(limiter: RequestRateLimiter | None = None) -> None:
     global _limiter
     with _limiter_lock:
         _limiter = limiter
+
+
+_enroll_limiter: RequestRateLimiter | None = None
+_enroll_limiter_lock = threading.Lock()
+
+
+def get_enroll_rate_limiter() -> RequestRateLimiter:
+    """Return the process-wide limiter for failed AI sandbox enrollments.
+
+    Built from ``AI_SANDBOX_ENROLL_RATE_LIMIT_*`` on first use. It is separate from the auth
+    limiter so that a burst of bad enrollment tokens cannot lock out login, and the reverse.
+    """
+    global _enroll_limiter
+    if _enroll_limiter is None:
+        with _enroll_limiter_lock:
+            if _enroll_limiter is None:
+                _enroll_limiter = RequestRateLimiter(
+                    RateLimiterConfig.from_env("AI_SANDBOX_ENROLL_RATE_LIMIT")
+                )
+    return _enroll_limiter
+
+
+def reset_enroll_rate_limiter(limiter: RequestRateLimiter | None = None) -> None:
+    """Replace the enrollment limiter; ``None`` rebuilds it from env on next use. Tests use this."""
+    global _enroll_limiter
+    with _enroll_limiter_lock:
+        _enroll_limiter = limiter

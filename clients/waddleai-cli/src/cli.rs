@@ -120,6 +120,11 @@ pub enum Command {
         #[command(subcommand)]
         action: crate::routing::RoutingCommand,
     },
+    /// AI sandbox policies, enrollment tokens, machines, sandboxes and audit.
+    AiSandbox {
+        #[command(subcommand)]
+        action: crate::ai_sandbox::AiSandboxCommand,
+    },
     /// Security policies and bypass grants.
     SecurityPolicies {
         #[command(subcommand)]
@@ -392,6 +397,9 @@ pub async fn run(cli: Cli, store: &dyn TokenStore, opener: &dyn BrowserOpener) -
         }
         Command::Routing { action } => {
             crate::routing::run(&authed_client(&api_url, store).await?, action).await
+        }
+        Command::AiSandbox { action } => {
+            crate::ai_sandbox::run(&authed_client(&api_url, store).await?, action).await
         }
         Command::SecurityPolicies { action } => {
             crate::security_policies::run(&authed_client(&api_url, store).await?, action).await

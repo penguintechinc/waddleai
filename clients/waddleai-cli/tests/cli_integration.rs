@@ -218,3 +218,47 @@ async fn fleet_vllm_list_prints_a_table() {
         "stdout: {stdout:?}"
     );
 }
+
+/// `token create` must print the token on stdout exactly once, and never on stderr.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_create_prints_token_once_to_stdout() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/ai-sandbox/enrollment-tokens"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_raw(
+                r#"{"status":"success","data":{"id":5,"expires_at":"2026-12-27T00:00:00","token":"wase_E2E_SECRET"},"meta":{}}"#,
+                "application/json",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = Command::new(binary_path())
+        .args(["ai-sandbox", "token", "create", "--label", "laptop"])
+        .env("WADDLEAI_API_URL", server.uri())
+        .env("WADDLEAI_API_KEY", "wa-test-key")
+        .output()
+        .expect("failed to run waddleai binary");
+
+    assert!(
+        output.status.success(),
+        "token create exited non-zero: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stdout.matches("wase_E2E_SECRET").count(),
+        1,
+        "stdout: {stdout}"
+    );
+    assert_eq!(stdout.trim_end(), "wase_E2E_SECRET");
+    assert!(
+        !stderr.contains("wase_E2E_SECRET"),
+        "stderr leaked the token: {stderr}"
+    );
+    assert!(stderr.contains("shown once"), "stderr: {stderr}");
+}

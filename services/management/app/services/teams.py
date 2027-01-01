@@ -10,7 +10,9 @@ Decisions encoded here (each has a test in ``test_team_service.py``):
   ``UNIQUE(user_id, organization_id)`` constraint, which also closes a concurrent-add race.
 * No explicit rollback after a caught ``IntegrityError``: penguin-dal runs every statement in
   its own ``engine.begin()`` transaction (``DB`` has no ``rollback()``), so the failed statement
-  is already rolled back and no aborted transaction can leak into the next call.
+  is already rolled back and no aborted transaction can leak into the next call. The exception
+  is ``delete_team``, which runs every statement it issues on one connection in one transaction
+  (see its docstring); other mutators still commit statement by statement.
 * D3 -- joining a team adopts the user's unbound (NULL-team) keys; leaving or deleting unbinds.
 * A team that has an owner always keeps one; only an owner (or org admin) may grant, hold, edit
   or remove ``owner`` -- a team Admin cannot escalate.
@@ -20,9 +22,17 @@ from datetime import datetime
 from typing import Any
 
 from penguin_dal.db import DB
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from shared.auth.rbac import ROLE_PERMISSIONS, Permission, Role, TeamRole
+
+from ..models_ai_sandbox import (
+    AISandboxEnrollmentToken,
+    AISandboxMachine,
+    AISandboxPolicy,
+    AISandboxPolicyRevision,
+)
 
 _ROLES = frozenset(r.value for r in TeamRole)
 _MAX_NAME = 255
@@ -130,15 +140,104 @@ def update_team(database: DB, team: Any, *, name: object | None, enabled: bool |
     return member_user_ids(database, team.id) if "enabled" in fields else []
 
 
-def delete_team(database: DB, team: Any) -> list[int]:
-    """Delete ``team``: unbind its keys, drop memberships; return the members it staled."""
+def _live_machine_count(conn: Any, team_id: int) -> int:
+    """Count ``team_id``'s machines that are not revoked, on the caller's connection."""
+    # Local import: the API package's __init__ imports the route modules, which import this one.
+    from ..api.v1._ai_sandbox_common import model_table
+
+    machines = model_table(AISandboxMachine)
+    query = select(func.count()).select_from(machines).where(
+        machines.c.team_id == team_id, machines.c.revoked_at.is_(None)
+    )  # fmt: skip
+    return int(conn.execute(query).scalar_one())
+
+
+def _refuse_while_machines_live(conn: Any, team_id: int) -> None:
+    """Raise a 409 TeamError when ``team_id`` still has an enrolled, unrevoked machine."""
+    live = _live_machine_count(conn, team_id)
+    if live:
+        raise TeamError(
+            f"This team still has {live} enrolled sandbox machine(s); revoke them before "
+            "deleting the team",
+            409,
+        )
+
+
+def _unbind_sandbox_for_team(conn: Any, team_id: int, changed_by: int | None) -> None:
+    """Detach the AI sandbox rows that point at ``team_id``, before the team itself goes.
+
+    No-op when the team has no sandbox rows, and it never reads the feature flag, because rows
+    can outlive the flag. Order: refuse while a live machine exists; delete the team's
+    enrollment tokens so nothing new can enroll; re-check, because an enrollment may have raced
+    the token delete; detach only the revoked machines (live ones never reach here) so their audit
+    history survives; then tombstone (recording ``changed_by``) and delete the team policy, if
+    any. Runs on ``conn`` so the whole delete is one transaction, which is why it uses SQLAlchemy
+    Core rather than the DAL.
+    """
+    _refuse_while_machines_live(conn, team_id)
+    # Local import: the API package's __init__ imports the route modules, which import this one.
+    from ..api.v1._ai_sandbox_common import model_table
+
+    tokens = model_table(AISandboxEnrollmentToken)
+    conn.execute(delete(tokens).where(tokens.c.team_id == team_id))
+    _refuse_while_machines_live(conn, team_id)
+    machines = model_table(AISandboxMachine)
+    conn.execute(
+        update(machines)
+        .where(machines.c.team_id == team_id, machines.c.revoked_at.is_not(None))
+        .values(team_id=None)
+    )
+    policies = model_table(AISandboxPolicy)
+    policy = conn.execute(select(policies).where(policies.c.team_id == team_id)).mappings().first()
+    if policy is None:
+        return
+    revisions = model_table(AISandboxPolicyRevision)
+    conn.execute(
+        insert(revisions).values(
+            policy_id=policy["id"],
+            organization_id=policy["organization_id"],
+            scope_key=policy["scope_key"],
+            revision=policy["revision"] + 1,
+            document=None,
+            deleted=True,
+            changed_by=changed_by,
+            created_at=datetime.utcnow(),
+        )
+    )
+    conn.execute(delete(policies).where(policies.c.id == policy["id"]))
+
+
+def delete_team(database: DB, team: Any, *, changed_by: int | None = None) -> list[int]:
+    """Delete ``team``; return the members it staled.
+
+    Runs as one transaction on one connection (``database.engine.begin()``), so a failure at any
+    step rolls back every earlier step. The team's AI sandbox rows are handled first (see
+    ``_unbind_sandbox_for_team``), which can raise ``TeamError`` 409 before anything is written.
+    Then keys are unbound, memberships and quotas dropped, and the team row deleted. A database
+    ``IntegrityError`` (for example a row that appeared between the checks and the final delete)
+    rolls the whole block back and is reported as ``TeamError`` 409 asking the caller to retry.
+    ``changed_by`` is the acting user id, recorded on the policy's deleted revision.
+
+    Only SQLAlchemy Core statements on this connection belong in this block: a penguin-dal
+    call here would open a second connection outside the rollback and can lock SQLite.
+    """
     stale = member_user_ids(database, team.id)
-    database(database.api_keys.team_id == team.id).update(team_id=None)
-    database(database.team_members.team_id == team.id).delete()
-    database(database.quota_user_reservation.team_id == team.id).delete()
-    database(database.quota_team_pool.team_id == team.id).delete()
-    database(database.teams.id == team.id).delete()
-    database.commit()
+    tables = database.metadata.tables
+    try:
+        with database.engine.begin() as conn:
+            _unbind_sandbox_for_team(conn, team.id, changed_by)
+            api_keys = tables["api_keys"]
+            conn.execute(update(api_keys).where(api_keys.c.team_id == team.id).values(team_id=None))
+            for name in ("team_members", "quota_user_reservation", "quota_team_pool"):
+                table = tables[name]
+                conn.execute(delete(table).where(table.c.team_id == team.id))
+            teams_table = tables["teams"]
+            conn.execute(delete(teams_table).where(teams_table.c.id == team.id))
+    except IntegrityError as exc:
+        raise TeamError(
+            "The team could not be deleted because it changed while deleting; retry the request",
+            409,
+        ) from exc
     return stale
 
 

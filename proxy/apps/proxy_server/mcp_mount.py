@@ -35,6 +35,7 @@ from shared.mcp.adapters import (
     DbUsageService,
     require_db_engine,
 )
+from shared.mcp.ai_sandbox_adapter import DbAiSandboxAdminService
 from shared.mcp.server import build_admin_server, build_user_server
 from shared.mcp.tools import AdminTools, ToolContext, WaddleAITools
 from shared.utils.feature_flags import is_feature_enabled
@@ -67,6 +68,7 @@ class McpServiceFactory:
     admin_config_factory: Callable[[], Any]
     hub_user_factory: Callable[[], Any]
     hub_admin_factory: Callable[[], Any]
+    ai_sandbox_factory: Callable[[], Any] | None = None
 
     @classmethod
     def from_db(
@@ -89,6 +91,7 @@ class McpServiceFactory:
             admin_config_factory=lambda: DbAdminConfigService(db),
             hub_user_factory=lambda: DbHubUserService(db),
             hub_admin_factory=lambda: DbHubAdminService(db),
+            ai_sandbox_factory=lambda: DbAiSandboxAdminService(db),
         )
 
     @classmethod
@@ -122,6 +125,7 @@ class McpServiceFactory:
             usage=self.usage_factory(),
             config=self.admin_config_factory(),
             hub=self.hub_admin_factory(),
+            ai_sandbox=(self.ai_sandbox_factory() if self.ai_sandbox_factory else None),
         )
 
 

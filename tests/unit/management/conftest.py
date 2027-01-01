@@ -17,6 +17,7 @@ import pytest
 
 from shared.auth.penguin_auth import create_oidc_provider, issue_token
 from shared.auth.rbac import ROLE_PERMISSIONS, Role, UserContext, expand_team_permissions
+from tests.unit.management.ai_sandbox_fixtures import rm_headers  # noqa: F401 -- registers fixture
 from tests.unit.management.team_fixtures import (  # noqa: F401 -- registers fixtures
     SharedValkey,
     _teamless_tokens_for_mock_db_tests,
@@ -372,6 +373,13 @@ ROUTE_MODULES = [
     "services.management.app.api.v1.fleet_chargeback",
     "services.management.app.api.v1.proxy_keys",
     "services.management.app.api.v1.teams",
+    "services.management.app.api.v1.ai_sandbox_policies",
+    "services.management.app.api.v1.ai_sandbox_machines",
+    "services.management.app.api.v1.ai_sandbox_agent",
+    "services.management.app.api.v1.ai_sandbox_agent_sync",
+    "services.management.app.api.v1.ai_sandbox_agent_reports",
+    "services.management.app.api.v1.ai_sandbox_sandboxes",
+    "services.management.app.api.v1.ai_sandbox_audit_admin",
 ]
 
 

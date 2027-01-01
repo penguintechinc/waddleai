@@ -487,11 +487,15 @@ impl ApiClient {
 
 fn extract_error_message(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    value
+    let message = value
         .get("error")
         .or_else(|| value.get("message"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+        .and_then(|v| v.as_str())?;
+    // A 400 names the offending field; keep it so the user can fix the right input.
+    match value.get("field").and_then(|v| v.as_str()) {
+        Some(field) => Some(format!("{message} (field: {field})")),
+        None => Some(message.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

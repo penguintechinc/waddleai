@@ -1773,7 +1773,7 @@ class AuditLog(Base):
 
     __tablename__ = "audit_log"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     # server_default is load-bearing: the middleware inserts through PyDAL
     # against get_db()'s reflected Table, where the Python-side default never
     # fires (same rationale as ContentFilterAuditLog.timestamp, gh-207).
@@ -1908,3 +1908,8 @@ def init_schema(database_url: str):
             conn.commit()
 
     return engine
+
+
+# AI sandbox tables share ``Base``; imported last so ``Base`` exists when the module loads and
+# either module can be imported first (see models_ai_sandbox). Registers them for init_schema().
+from . import models_ai_sandbox  # noqa: E402, F401

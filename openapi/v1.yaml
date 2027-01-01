@@ -4097,6 +4097,265 @@ paths:
       responses:
         '200': *id001
       summary: Return the OIDC discovery document for this issuer.
+  /api/v1/ai-sandbox/agent/audit:
+    post:
+      description: ''
+      operationId: post_audit
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Store a batch of sandbox proxy decisions and count the machine's dropped
+        events.
+  /api/v1/ai-sandbox/agent/credential/rotate:
+    post:
+      description: '
+
+        A caller that presented its pending credential has just promoted it, so this
+        call stores the
+
+        next pending credential as well. ``activate_by`` is the current credential''s
+        expiry, after
+
+        which an unused pending credential is refused.'
+      operationId: post_rotate_credential
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Issue a pending credential. The presented credential is the one that
+        must still be current.
+  /api/v1/ai-sandbox/agent/enroll:
+    post:
+      description: '
+
+        Order: a read-only lookup of the token. A stored token identifies its organisation
+        in any
+
+        state (used, revoked, expired), and that organisation''s flag decides; an
+        unknown or malformed
+
+        token falls back to the constant agent id. Off gives 503 with nothing written
+        and the token
+
+        untouched. Then the body is checked, so a bad body is 400 only while the flag
+        is on. A token
+
+        that cannot be claimed is the uniform 401. The claim takes its own timestamp
+        and remains one
+
+        conditional transaction.'
+      operationId: post_enroll
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Exchange a single-use enrollment token for a machine and its first
+        credential.
+  /api/v1/ai-sandbox/agent/status:
+    post:
+      description: ''
+      operationId: post_status
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Record what the machine is running, and the policy etag it has applied.
+  /api/v1/ai-sandbox/agent/sync:
+    get:
+      description: ''
+      operationId: get_sync
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Return the machine's merged policy and stop list, or 304 when the ETag
+        still matches.
+  /api/v1/ai-sandbox/audit:
+    get:
+      description: ''
+      operationId: get_search_audit
+      parameters: []
+      responses:
+        '200': *id001
+      summary: 'Search audit events in the caller''s scope. Filters: machine_id, allowed,
+        since, until.'
+  /api/v1/ai-sandbox/enrollment-tokens:
+    get:
+      description: ''
+      operationId: get_list_enrollment_tokens
+      parameters: []
+      responses:
+        '200': *id001
+      summary: List enrollment tokens, paginated. Never a token or a hash.
+    post:
+      description: ''
+      operationId: post_create_enrollment_token
+      parameters: []
+      responses:
+        '200': *id001
+      summary: Issue a single-use enrollment token. The token is shown in this response
+        only.
+  /api/v1/ai-sandbox/enrollment-tokens/{token_id}:
+    delete:
+      description: ''
+      operationId: delete_revoke_enrollment_token
+      parameters:
+      - in: path
+        name: token_id
+        required: true
+        schema:
+          type: number
+      responses:
+        '200': *id001
+      summary: Revoke an enrollment token. Repeating the call is harmless.
+  /api/v1/ai-sandbox/machines:
+    get:
+      description: ''
+      operationId: get_list_machines
+      parameters: []
+      responses:
+        '200': *id001
+      summary: List machines, paginated, filtered by ``team_id`` and ``status``.
+  /api/v1/ai-sandbox/machines/{machine_id}/revoke:
+    post:
+      description: ''
+      operationId: post_revoke_machine
+      parameters:
+      - in: path
+        name: machine_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200': *id001
+      summary: Revoke a machine. Its credentials stop working at once, with 410. Idempotent.
+  /api/v1/ai-sandbox/machines/{machine_id}/sandboxes/{sandbox_id}/stop:
+    post:
+      description: ''
+      operationId: post_request_stop
+      parameters:
+      - in: path
+        name: machine_id
+        required: true
+        schema:
+          type: string
+      - in: path
+        name: sandbox_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200': *id001
+      summary: Ask a machine to stop one sandbox. The machine acts on its next sync.
+  /api/v1/ai-sandbox/policies:
+    get:
+      description: ''
+      operationId: get_list_ai_sandbox_policies
+      parameters: []
+      responses:
+        '200': *id001
+      summary: List the policies the caller may read, paginated. Admins see every
+        organisation.
+    put:
+      description: ''
+      operationId: put_put_policy
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              description: 'Body of ``PUT /policies``.
+
+
+                ``document`` is typed ``Any`` on purpose: a wrong shape must reach
+                ``parse_policy`` and
+
+                come back as a field-level 400, not as a schema error that could echo
+                the submitted value.'
+              properties:
+                document:
+                  title: Document
+                expected_revision:
+                  default: null
+                  title: Expected Revision
+                organization_id:
+                  default: null
+                  title: Organization Id
+                scope_type:
+                  title: Scope Type
+                  type: string
+                team_id:
+                  default: null
+                  title: Team Id
+              required:
+              - scope_type
+              - document
+              title: PolicyWriteRequest
+              type: object
+      responses:
+        '200': *id001
+      summary: Create or update the policy at one scope. 201 on create, 200 on update,
+        409 when stale.
+  /api/v1/ai-sandbox/policies/effective:
+    get:
+      description: '
+
+        Non-admins are confined to their token''s organisation. Admins must pass
+
+        ``organization_id``. ``unset_fields`` lists the fields that neither the global
+        nor the org
+
+        layer sets.'
+      operationId: get_effective_policy
+      parameters: []
+      responses:
+        '200': *id001
+      summary: The merged policy for an organisation, optionally narrowed to a team.
+  /api/v1/ai-sandbox/policies/{policy_id}:
+    delete:
+      description: '
+
+        The revision is checked before the lookup, so a bad request gets the same
+        400 whether the
+
+        policy exists, is missing or is foreign. Missing and foreign policies both
+        answer 404.'
+      operationId: delete_delete_ai_sandbox_policy
+      parameters:
+      - in: path
+        name: policy_id
+        required: true
+        schema:
+          type: number
+      responses:
+        '200': *id001
+      summary: Delete one policy, keeping its history. Needs ``expected_revision``;
+        stale is 409.
+  /api/v1/ai-sandbox/policies/{policy_id}/revisions:
+    get:
+      description: '
+
+        Visibility is decided per revision row by its own ``organization_id``. Admins
+        see all
+
+        rows. Other callers see their organisation''s rows and the global rows. An
+        unknown or
+
+        forbidden id answers the same 404.'
+      operationId: get_list_revisions
+      parameters:
+      - in: path
+        name: policy_id
+        required: true
+        schema:
+          type: number
+      responses:
+        '200': *id001
+      summary: List a policy's revisions, newest first.
+  /api/v1/ai-sandbox/sandboxes:
+    get:
+      description: ''
+      operationId: get_list_sandboxes
+      parameters: []
+      responses:
+        '200': *id001
+      summary: 'List sandboxes in the caller''s scope. Filters: ``state`` and ``machine_id``.'
   /api/v1/auth/change-password:
     post:
       description: ''

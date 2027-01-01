@@ -397,10 +397,17 @@ def create_app(config_class=Config):
 def register_blueprints(app):
     """Register API blueprints."""
     from .api.v1 import (
+        ai_sandbox_agent_reports,  # noqa: F401 -- registers /agent/status and /agent/audit
+        ai_sandbox_agent_sync,  # noqa: F401 -- registers /agent/sync
+        ai_sandbox_audit_admin,  # noqa: F401 -- registers GET /audit onto ai_sandbox_bp
+        ai_sandbox_machines,  # noqa: F401 -- registers machine routes onto ai_sandbox_bp
+        ai_sandbox_sandboxes,  # noqa: F401 -- registers sandbox reads and stop onto ai_sandbox_bp
         api_v1_bp,
         hook_metrics,  # noqa: F401 -- registers GET /hooks/metrics onto hooks_bp
         hook_rules,  # noqa: F401 -- registers admin CRUD routes onto hooks_bp
     )
+    from .api.v1.ai_sandbox_agent import ai_sandbox_agent_bp
+    from .api.v1.ai_sandbox_policies import ai_sandbox_bp
     from .api.v1.hooks import hooks_bp
     from .api.v1.manifests import manifests_bp
     from .api.v1.model_access_policies import model_access_policies_bp
@@ -426,6 +433,8 @@ def register_blueprints(app):
     app.register_blueprint(routing_decisions_bp)
     app.register_blueprint(routing_dry_run_bp)
     app.register_blueprint(security_policies_bp)
+    app.register_blueprint(ai_sandbox_bp)
+    app.register_blueprint(ai_sandbox_agent_bp)
     app.register_blueprint(hooks_bp)
 
     app.logger.info("Registered API v1 blueprints")

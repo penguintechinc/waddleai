@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from shared.mcp.ai_sandbox_arguments import install_ai_sandbox_argument_guard
 from shared.mcp.gateway.aggregator import ExternalToolBinding
 from shared.mcp.tools import AdminTools, WaddleAITools
 
@@ -102,6 +103,11 @@ ADMIN_READ_TOOL_NAMES: frozenset[str] = frozenset(
         "get_cilium_status",
         "get_usage_breakdown",
         "get_pooled_quota",
+        "list_ai_sandbox_policies",
+        "get_ai_sandbox_effective_policy",
+        "list_ai_sandbox_machines",
+        "list_ai_sandboxes",
+        "search_ai_sandbox_audit",
     }
 )
 
@@ -129,6 +135,9 @@ ADMIN_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_ollama_deployment",
         "reconcile_cilium",
         "apply_manifest",
+        "manage_ai_sandbox_policy",
+        "revoke_ai_sandbox_machine",
+        "stop_ai_sandbox",
     }
 )
 
@@ -243,4 +252,5 @@ def build_admin_server(tools: AdminTools, *, instructions: str | None = None) ->
     mcp = FastMCP(ADMIN_SERVER_NAME, instructions=instructions, stateless_http=True)
     for name in sorted(ADMIN_TOOL_NAMES):
         mcp.tool(name=name)(getattr(tools, name))
+    install_ai_sandbox_argument_guard(mcp, tools)
     return mcp

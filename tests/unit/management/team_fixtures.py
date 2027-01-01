@@ -19,6 +19,13 @@ _REAL_DB_ROUTE_MODULES = (
     "proxy_keys",
     "teams",
     "quota_pools",
+    "ai_sandbox_policies",
+    "ai_sandbox_machines",
+    "ai_sandbox_agent",
+    "ai_sandbox_agent_sync",
+    "ai_sandbox_agent_reports",
+    "ai_sandbox_sandboxes",
+    "ai_sandbox_audit_admin",
 )
 
 
@@ -34,7 +41,10 @@ async def real_db_client(flask_app, team_world, monkeypatch) -> AsyncGenerator:
     import importlib
 
     from services.management.app.services.login_throttle import reset_login_throttle
-    from services.management.app.services.rate_limiter import reset_auth_rate_limiter
+    from services.management.app.services.rate_limiter import (
+        reset_auth_rate_limiter,
+        reset_enroll_rate_limiter,
+    )
     from services.management.app.services.token_denylist import reset_token_denylist
 
     for name in _REAL_DB_ROUTE_MODULES:
@@ -42,11 +52,13 @@ async def real_db_client(flask_app, team_world, monkeypatch) -> AsyncGenerator:
         monkeypatch.setattr(module, "db", team_world.db)
     reset_login_throttle()
     reset_auth_rate_limiter()
+    reset_enroll_rate_limiter()
     reset_token_denylist()
     async with flask_app.test_client() as client:
         yield client
     reset_login_throttle()
     reset_auth_rate_limiter()
+    reset_enroll_rate_limiter()
     reset_token_denylist()
 
 

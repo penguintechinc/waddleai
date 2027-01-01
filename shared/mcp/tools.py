@@ -37,11 +37,16 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from shared.mcp.ai_sandbox_tools import AiSandboxAdminMixin
 from shared.utils.feature_flags import is_feature_enabled
 
+if TYPE_CHECKING:
+    from shared.mcp.ai_sandbox_tools import AiSandboxAdminService
+
 MCP_V2_FLAG = "waddleai.mcp_v2"
+AI_SANDBOX_FLAG = "waddleai.ai_sandbox"
 
 # §11.5 Authentication: "On expiry, write tools fail before read tools."
 # Write actions (add/remove model or destination, quota/provider config
@@ -843,7 +848,7 @@ class WaddleAITools:
         )
 
 
-class AdminTools:
+class AdminTools(AiSandboxAdminMixin):
     """`/mcp/admin` administrator-scoped tools (§11.5).
 
     Explicit ``user_id``/``org_id`` subject parameters are the point --
@@ -862,12 +867,14 @@ class AdminTools:
         usage: UsageService,
         config: AdminConfigService,
         hub: HubAdminService | None = None,
+        ai_sandbox: AiSandboxAdminService | None = None,
     ) -> None:
         """Bind this tool set to one resolved admin identity and its collaborators."""
         self._ctx = ctx
         self._usage = usage
         self._config = config
         self._hub = hub
+        self._ai_sandbox = ai_sandbox
 
     def _require_hub(self) -> HubAdminService:
         """Fail loudly if the admin Hub collaborator is not wired."""
@@ -879,6 +886,31 @@ class AdminTools:
         """Raise ``ToolDisabledError`` unless ``waddleai.mcp_v2`` is on for this org."""
         if not is_feature_enabled(MCP_V2_FLAG, distinct_id=str(self._ctx.org_id)):
             raise ToolDisabledError(MCP_V2_FLAG)
+
+    def _require_ai_sandbox_enabled(self) -> None:
+        """Raise ``ToolDisabledError`` unless ``waddleai.ai_sandbox`` is on for this org."""
+        if not is_feature_enabled(
+            AI_SANDBOX_FLAG, distinct_id=str(self._ctx.org_id), default=False
+        ):
+            raise ToolDisabledError(AI_SANDBOX_FLAG)
+
+    def _ai_sandbox_read(self) -> AiSandboxAdminService:
+        """Gate an AI sandbox read tool: both flags, the read ceiling, then the wired service."""
+        self._require_enabled()
+        self._require_ai_sandbox_enabled()
+        self._require_fresh_read_session()
+        if self._ai_sandbox is None:
+            raise ServiceUnavailableError("AiSandboxAdminService is not wired")
+        return self._ai_sandbox
+
+    def _ai_sandbox_write(self) -> AiSandboxAdminService:
+        """Gate an AI sandbox write tool: both flags, the short write ceiling, then the service."""
+        self._require_enabled()
+        self._require_ai_sandbox_enabled()
+        self._require_fresh_write_session()
+        if self._ai_sandbox is None:
+            raise ServiceUnavailableError("AiSandboxAdminService is not wired")
+        return self._ai_sandbox
 
     def _require_fresh_read_session(self) -> None:
         """Raise ``StaleSessionError`` past the (long) read re-auth ceiling."""
