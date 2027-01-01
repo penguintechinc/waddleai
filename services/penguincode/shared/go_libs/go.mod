@@ -1,6 +1,6 @@
 module github.com/penguintechinc/project-template/shared/go_libs
 
-go 1.24.2
+go 1.25.0
 
 require (
 	github.com/gin-gonic/gin v1.11.0
@@ -37,7 +37,7 @@ require (
 	golang.org/x/arch v0.23.0 // indirect
 	golang.org/x/net v0.49.0 // indirect
 	golang.org/x/sys v0.40.0 // indirect
-	golang.org/x/text v0.33.0 // indirect
+	golang.org/x/text v0.39.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260120221211-b8f7ae30c516 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
